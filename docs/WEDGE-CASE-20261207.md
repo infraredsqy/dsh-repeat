@@ -369,3 +369,18 @@
 - **工单E（对照实验）搁置**：①层位证据早已把结果丢失锁定进程内（非网络）；②用户观察内网 Linux 也有类似卡顿——两分支大概率同坏，失去鉴别力；疑点再现再启。
 - token 事项按用户裁决降级不再催办（fine-grained 7 天自过期）。
 - 剩余待办池：Feature F 中间件级单测、MANIFEST 重生成、PR#1 处置（用户拿主意）。
+
+#288 [统筹 12-17 17:07] training12 远程全套部署完成：v2.2.0 插件 + skill + tests 六文件 md5 三重对账全绿（PRE 49b8ec35/371L 断言✅）
+- PRE：md5 前 8=49b8ec35 ✅（#287 POST 即本条 PRE，物理 371L）。本条 POST 做下次 PRE。
+- 部署目标：training12 `/wh-barn2/dsh_repeat`（JumpServer koko CDP 通道，CDP 端口 9222/Edge 159，用户已点开资产终端页；目标 `Web终端` `/luna/?login_to=39c84472…`，iframe #0 koko）。范围=用户指定「v2.2.0 和 skill」全套：plugin 两文件 + skill/dsh-pairing-hotfix 两文件 + tests 两文件（tests 目录远程新建）。
+- 部署终态（远程 md5sum 与本地源逐字一致）：plugin/index.js=`45c39f761d61b4506a92389a1a98f289`/128611B（v2.2.0）；plugin/package.json=`1f4039e748b8972b3d98ace23d5bfbcc`/1608B（ver 2.2.0 grep 确认）；skill/…/SKILL.md=`efdfb08a819f9c6aaa7bb4d5050660bd`/10382B；skill/…/scripts/apply-hotfix.mjs=`3532fa8b44741447ab977cfdadf27427`/7916B；tests/pairing-safety.test.mjs=`a0e47dc1f8b4dc10154c145930d7ca91`/7930B；tests/hotfix-verify.test.mjs=`24bfd41ade107b7a1e8c5d60135eb35f`/10390B。
+- 传输链：本地 stage→tar.gz 51896B（sha256=42ae414e…584880）→base64 69196B→**25×2800 分块单次 cdp.mjs eval 循环注入**（260ms/块，`echo -n '…' >> /tmp/deploy.b64`，约 7s 发完，SENT-25 一次过零重传；对比 #279 的 58+1 块逐块 cdp-sh，效率翻倍）→远程 wc -c 69196 精确一致→base64 -d→sha256 对账一致→tar tzf 清单 11 项→tar xzf 落位→六 md5 对账。回滚备份：远程 plugin/ 下 index.js.bak-v212-20261217、package.json.bak-v212-20261217（v2.1.12 = f6ed151a/b87f5788，还原 cp 即可）。
+- 远程环境备忘：training12 shell 无 node（PATH 无）——语法校验以本地 node --check（exit 0）+ md5 对账为验收依据，远程不做 node --check；插件生效需内网 DSH 重启（用户自行执行，`coveredByHotfix` 标注 + 启动日志 `sideEffect=fold@600000ms` 为生效标志）。
+- 传输工具沉淀：D:\bst\code\sync-commit.sh（仓库同步+commit）、deploy-verify.sh（远程校验解包脚本）、eval-deploy.js 生成法（pwsh 内建 base64+分块+JS 载荷模板，__CHUNKS__ 占位替换）——下次部署复用。
+- 部署同日第二幕：注入后远程三处文档/案卷编辑调用的网关迟滞副本（call_8abd76bc/call_8ce82918/call_a4dda2a8）全部被 v2.2.0 Feature F 副作用折叠接住（`side-effect fold: NOT re-executed` 横幅），零重复写入；另一处问 2 重发因 old_string 已消失被 edit 原子性拒绝（error 零写入）——error-never-fold 红线 + edit 原子性 + Feature F 三层在同一批里各司其职。
+
+#289 [统筹 12-17 17:55] 「未发射」分类对账 + lint 裁决（先测量后决定）+ v2.2.0 实施报告入仓 push（PRE 1d4d4146/380L 断言✅）
+- PRE：md5 前 8=1d4d4146 ✅（#288 POST 即本条 PRE；物理 380L/非空 370，口径差 10）。本条 POST 做下次 PRE。
+- 用户问「进场后调用没发出来还会不会有、能否一起修」→ 分类对账定稿：①迟滞结算（多数案：已结算正文晚 1-3 轮到，表现为「宣布未发射」）——已无害化闭环：回执可见+守卫折叠+占位覆盖；今日 09:38-09:39Z 四联标本（glob 正文晚一轮达 call_d27faa7a、同签名重发 call_c5387d4e 被 replayed NOT re-executed+freshness verified、复读 repeat-capped、错路径 grep error os3 call_2ba8d88d 正文晚达 coveredByHotfix）。②真·生成事故（L59/L76/L353 在册：楔死期长上下文+回执洪流形态；纪律=短文本+显式调用；未发射无结算条目→重发即正确动作，迟到原件被 Feature F 折叠，双执行风险闭环）。③发射侧结构上够不到（生成流/截断在流解析层，中间件看不见不存在的调用）。裁决：不加「宣告未跟单」lint，先以回执测量真·未发射频率攒数据再定（用户确认）。
+- 实施报告 docs/V2.2.0-IMPLEMENTATION-REPORT-20261217.md 入仓（朋友 pull 阅读，回应三轮评审），与 case #287-#289 快照同 commit；sync-commit.sh 批注更新为本批；HEAD 以 gh-push.sh 内建 ls-remote 对账。
+- 本会话双投标本：三调用批（读×2+pwsh 指纹）6s 后双投到达——两 read 守卫重放（横幅+内联正文），pwsh 被 Feature F side-effect fold 接住（first 09:44:49Z→folded 09:44:55Z，首个结果为准）——读写两闸同批各司其职，Feature F 对 pwsh 判副作用实证。
