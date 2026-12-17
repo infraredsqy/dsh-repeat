@@ -361,3 +361,11 @@
 - 测试缺口（诚实记录）：既有套件只覆盖纯函数（annexReceiptToMessages/校验器复刻），Feature F 中间件行为（exec/ctx mock）未单测——列 follow-up 小批；行为验收=重启后活体观察（重复副作用调用见 `[tool-ledger-guard] side-effect fold: NOT re-executed` 横幅 + via=side-effect-window 日志）。live specimen：本条 append 前一次读尾即现第二次到达被守卫折叠（call_54014a6b→call_dccd3acf，replayed 横幅）——重复到达与折叠机制持续在场。
 - index.js 内 2.1.13 字样 11 处均历史注释（#280-A/B 等）不改；版本唯一锚=package.json。
 - 待用户动作：重启 DSH → 双验收（hotfix：≥25 行读取内联到达/占位符可见即补丁工作；Feature F：启动日志 sideEffect=fold@600000ms 行 + 副作用折叠横幅）。剩余 goal 项：C 工单（三问回应文档+REFINED 入仓+push）。
+
+#287 [统筹 12-17 16:55] 重启双验收✅ + 三问之二出处闭环 + 工单E搁置（PRE 0da7e463/363L 断言✅）
+- PRE：md5 前 8=0da7e463 ✅（#286 POST 即本条 PRE，物理 363L）。本条 POST 做下次 PRE。
+- 重启验收（用户 16:51 重启后）：①≥25 行读取（案卷头 30 行）**正文内联完整到达**——skill 步骤 6 基准过；②回执条目新增 `| coveredByHotfix |` 标注（重启前无此标注）= 插件探测到 wire 补丁在场；③replay 守卫跨重启工作（验收读取的迟滞副本 call_6ade2a92 被折叠，replayed 横幅+freshness verified）；④Feature F v2.2.0 已随重启加载，副作用折叠横幅留持续观测（不人为触发写操作）。
+- **三问之二出处闭环**（用户当日复述）：「模型开一个子智能体冒出三个」源自 12-07 reader-probe 丢失事故——调子代理→结果无回执→模型重发→**第一次其实已成功**。⇒ 多胞胎=结果丢失→失明→诚实重发的下游症状，非网关字节级放大；重复执行与结果丢失不是独立故障。回应文档 §问2 改写（出处已闭环版）、§三旁证段补层位证据、§表格对照实验改搁置，随本条一起重新推送。
+- **工单E（对照实验）搁置**：①层位证据早已把结果丢失锁定进程内（非网络）；②用户观察内网 Linux 也有类似卡顿——两分支大概率同坏，失去鉴别力；疑点再现再启。
+- token 事项按用户裁决降级不再催办（fine-grained 7 天自过期）。
+- 剩余待办池：Feature F 中间件级单测、MANIFEST 重生成、PR#1 处置（用户拿主意）。
