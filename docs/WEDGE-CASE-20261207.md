@@ -330,3 +330,34 @@
 - **新工单板**：①仓库同步（本次）；②提示语协调（回执文案豁免信号 vs repeat-tool-reminder，中成本）；③显式 A/B receiptCheck off（若隐式证据不足）；④布尔量形状监听（只读不出机器，v2.1.13 最终判据，半天）；⑤REPRODUCE.md 局限性声明（测试自洽+推断边界）。原待办②dsh-pairing-hotfix 重打、③training12 部署、④probeHotfixPresence 小修不变。
 - 安全事项：GitHub fine-grained token（legndy，Contents RW，7 天期）已进命令行/文件多处，用完即吊销；gitee faac0fbc… 吊销仍未确认；本地 token.md/gh.token 待删。
 - 压缩后恢复入口=本条。工作目录 D:\bst\方案\问题分析\6v。
+
+#284 [统筹 12-17 16:18] 压缩恢复 + REFINED-20261217 消化 + replay 活体标本（PRE d254a44a/332L 断言✅）
+- 压缩恢复：goal-c39bd745-a321-4d91-84e5-775a7239043e 已立（v2.2.0 开工批次：消化 REFINED 建议+三问回答+滤嘴/兜底融合施工+落卷+push；12 轮上限，armed）。PRE：md5 前 8=d254a44a ✅，物理 332L / 非空 327（口径差 5 空行）。本条 POST 做下次 PRE。
+- 第三轮建议入册：朋友《REFINED-20261217》125L（附件 sha256 前 8=6dfb0b10，副本待入仓 docs/）。框架换轨：投递可靠→**动作幂等**。五事实（编号模型生成全程不变；执行层无跨批去重；会话写入不拒重号；出站校验只管一对一配对、重号仅同消息内报；恢复机制按编号键天然折叠）；唯一岔路=放大副本编号同异（同→纯去重半天；异→内容+时间窗两周）；滤嘴=挂执行前闸、只拦副作用、按轮记窗；定位表（编号幂等=主线；配对+补占位=兜底保留；上游修请求=不做，与我们 deep-frozen 证据一致；插件拦序列化抛错=不做——插件层够不到，我们 wire 热修在包内部不受此限，保留；意图级幂等=暂缓）；对照实验=Windows 走网关 vs WSL 绕网关同构对跑；朋友收回「补占位治本」→兜底，与我们对 wire 热修定位吻合。
+- **活体标本（金子级）**：call_f454c767（read REFINED 附件）结算后 ~2.8s 第二到达 call_5a85093d：同工具同参数、**编号不同**；守卫按签名折叠，横幅逐字 `replayed: NOT re-executed | original_call_id: call_f454… | freshness verified: unchanged since capture`，未重复执行。推论：①朋友 §4「执行前有闸、插件可挂」被 v2.1.x 自证（守卫即在闸上）；②重复到达形态=同签名不同编号→**按编号去重会漏、按签名才接住**，滤嘴键应选签名（编号降为记录字段）；③混杂因素：该标本可能是模型诚实重发（重发必换新编号）而非网关字节复制；字节级同编号重复未抓到标本，布尔量监听续验证。
+- 守卫机制精读（grep index.js 两轮 95+36 命中）：签名=[toolName, canonicalArguments]（L338）；账本=WeakMap 挂 agent、LRU 256（L194/L1351），每步从会话事件流折叠 foldSessionLedger（L699，无独立状态文件）；**重放窗=read-window 仅读类**（L2016 via chain|read-window）；新鲜度门：有 targetPath 锚→验证未变才重放（L767/L2075），无锚→降级「新鲜重读+注记」（L2003 v2.1.0 downgrade / L2186 read-repeat unanchored）；**副作用调用现不拦**：replayed:false 仅计数（L2068）+re-anchor 唠叨（L1484 同调用第 N 次）。⇒ v2.2.0 真实缺口=**副作用侧幂等完全缺失**（读侧已完备）；朋友滤嘴主张恰填补之。
+- v2.2.0 施工增量定稿：①工具副作用分类表（读=维持现行为；写/子智能体/发消息/后台=同轮窗折叠不重执行）；②折叠横幅模型可见（first_executed_at+original_call_id+折叠计数+「你只有一个该智能体」式明示，防朋友场景「开了几个」的混乱）；③回执/账本审计标记（spawn X：1 执行 2 折叠）；④配置开关 sideEffectPolicy=fold|allow-log|off；⑤五套件新增重复到达场景（同 id 重发、异 id 同签名、跨轮、新鲜度变化）。
+- 三问初步答案：①重复到达=同签名不同编号（标本如上；字节级同编号待证）→去重键=签名；②**案卷无子智能体三胞胎记录**（grep 三胞胎/子智能体/三份 仅 L205「三份打点」无关命中）——朋友「最糟场景」出处待其指认，属推演非实害；可搜 DSH 会话数据目录重复 spawn 落盘证据再排除；③有案卷实害=结果丢失（WEDGE 失明→自锁）；重复执行=推演。滤嘴仍先做：直接补齐副作用缺口，顺带治本会话「重发错位」噪声。
+- 修订工单板：A.hotfix 重打（最便宜、直指实害，最优先）；B.滤嘴 v2.2.0（主线施工）；C.三问回应文档+REFINED 副本入仓+push；D.布尔量监听→并入滤嘴账本 observe 模式；E.对照实验（WSL 侧装 DSH+插件+同路由，需用户协同）；F.常设：提示语协调/MANIFEST 重生成/REPRODUCE 局限声明/PR#1/token 清理。
+- 施工批内待核实：serialize.ts 对迟到 tool_result 引旧 call id 的接受规则；守卫 ToolExecution 闸 hook 名与超时/重试共生语义；ToolCallRecovery rc.2 有无（朋友事实五源码版本）。
+- 本条 append 首发因单行锚「压缩后恢复入口=本条…」两处命中被 edit 拒（error: matched 2 times，零写入），本条以「安全事项行+恢复入口行」双行锚重发。
+
+#285 [统筹 12-17 16:26] hotfix 重打完成：活体 0.3.0-rc.3 已补丁、rc.2 旧缓存安全 ABORT + 版本谱系修正（PRE 41f03ded/343L 断言✅）
+- PRE：md5 前 8=41f03ded ✅（#284 POST 即本条 PRE；物理 343L/非空 337 口径差 6）。本条 POST 做下次 PRE。
+- **工单 A 执行完毕**（dsh-pairing-hotfix skill v1.1 流程，goal-c39bd745 第 3-4 轮）。幂等预检：全 npx 缓存 grep `dsh-pairing-hotfix` → No matches（两份缓存均未打补丁确认）。
+- 目标一（活体）b86ed90107c62dab：包版本 **0.3.0-rc.3**，PRE=`e5b6f21a`/136337B → **PATCHED** → POST=`456bbaa2`/136827B；自动备份 `lib\index.js.bak-hotfix-20261217082233`；DRIFT none（校验器区域与 v0.2.2-rc.5 基线逐字一致）；LINES 3088→3094（pristine 预期 +6）；MARKER 3/预期 3；node --check exit 0；独立验证 grep `_dshHotfixPlaceholder` 3 命中（L1868 占位定义+L1880 E3 消息内填充+L1883 E4 尾部填充）与金样结构逐项吻合 ✓。
+- 目标二（旧缓存）1e7f6d9597241db0：包版本 0.1.5-rc.2，PRE=`8ffe35ce`/92373B → **ABORT**（anchor E1-helper 0 命中=版本漂移勿盲改；dump 显示 rc.2 序列化器为 serializeMessagesWithImages 图片处理另一套结构），**零写入**——脚本四层反 ABA 防御按设计工作。watch item：若 DSH 回退该缓存放大器复活；为 rc.2 移植补丁需新锚点，仅在需要时另开小批。
+- **谱系修正**：活体运行时=0.3.0-rc.3（非 rc.2——压缩摘要记载过时；DSH 升级缓存刷新即补丁丢失的原因）。⇒ ToolCallRecovery（朋友事实五按编号待应表）在活体存在，朋友读的源码版本正确，#284 待核实点三解除；serialize.ts 迟到 tool_result 接受规则、守卫 ToolExecution 闸 hook 名两项仍在（滤嘴施工批内核实）。
+- 测试基建踩点：dsh_repeat\tests\ 两个套件=hotfix-verify.test.mjs + pairing-safety.test.mjs（滤嘴 v2.2.0 重复到达场景加进 pairing-safety 或新增第五套件，施工时定）。
+- 待用户动作：**重启 DSH**（模块启动时加载，不重启不生效）→ 行为验收：≥25 行读取正文应内联完整到达；若见 `[dsh-pairing-hotfix] ... was lost` 占位符=补丁工作但网关仍在丢（可见丢失替代无声失明，设计目标）。回滚：备份文件还原。
+- 纪律注记：①同签名 grep 会被守卫重放回陈旧结果（新鲜度门对 grep 无锚可验），复验必须实质换调用（本条示范：换标识符+锚定路径）；②「文本宣布调用但实际未发射」本批再现两次（读尾、独立 grep 首发，均下轮短文本补发成功）——**长文本+尾部挂调用形态不稳定，短文本+显式调用可靠**，入册。
+
+#286 [统筹 12-17 16:38] 滤嘴 v2.2.0 Feature F 施工完成：11 hunks 零失败、语法+回归全绿、POST=45c39f76/2499L（PRE 3183cb3a/353L 断言✅）
+- PRE：md5 前 8=3183cb3a ✅（#285 POST 即本条 PRE，物理 353L）。本条 POST 做下次 PRE。
+- **工单 B 施工本体完成**（goal-c39bd745 第 5-17 轮）。设计定稿修正一处 #284 记载：replayMode 默认='all'+replayAfter=2 ⇒ **连续同签名重复（含副作用工具）今天已由 P1a chain 路径折叠**——「副作用侧幂等完全缺失」说法过重；真实缺口收窄为 **chain 断裂（交错调用）后的副作用重复**（A-B-A 形状：读类当年由 Feature B 补窗，副作用类无对应物）。
+- **Feature F = side-effect window fold（副作用轮窗折叠）**：同签名副作用调用（sideEffectTools+shell+fs mutators），其首次结算在 sideEffectFoldWindowMs（默认 600s）内且晚于本 agent 最近用户插话（interjection 门——新鲜用户输入之后的重复=意图，不折叠），无论链条断否，折叠到首次结果不再执行；error 结算永不折叠；chainReplay 优先（行为不变）。语义要点：折叠是「已做过」语义（非读类缓存内容语义），P1b 指纹随 entry.value 原样携带（L2103 不变量自动保持）；re-anchor 唠叨经 chains.replayStreak 照常升级。
+- 施工：11 hunks edit 工具零失败——E1 头部 F 条目；E2 Config schema（sideEffectPolicy 默认 fold｜sideEffectTools 默认 [subagent,subagent_fork,send_message,schedule_create,schedule_edit,team_task_create/update/delete]｜sideEffectFoldWindowMs 600000）；E3 cfg 读取+校验（policy∈{off,fold}，window 正整数）；E4 sideEffectPatterns 装配；E5 sideEffectFoldBanner（5 行+`>> outcome:` 终止符，stripReplayBanner 契约一致）；E7 state.sideEffectFolded WeakSet（answeredReplayed 模板）；E8 闸判定+canReplay 三分支；E8b via='side-effect-window' 标签；E9 post-execute 独立横幅分支（先于 replayed 检测防双贴）；E10 启动日志 sideEffect=@；E11 package.json→2.2.0。设计裁决：只发 fold|off（annotate 推迟；验证 grep annotateSideEffectFold=0 确认无残留）。
+- 验证：node --check exit 0；回归套件（node --test 显式文件列表——node 24 目录形态报 MODULE_NOT_FOUND）pairing-safety **9 checks 9 pass** + hotfix-verify，合计 pass 2 fail 0 exit 0；结构 grep sideEffectFold* 18 命中与设计图一致。指纹：index.js PRE=`0f468fc1`/123587B → **POST=`45c39f76`/128611B/2499L**（bak=index.js.bak-v220-pre）；package.json PRE=`2de526d6` → **POST=`1f4039e7`**/1608B。
+- 测试缺口（诚实记录）：既有套件只覆盖纯函数（annexReceiptToMessages/校验器复刻），Feature F 中间件行为（exec/ctx mock）未单测——列 follow-up 小批；行为验收=重启后活体观察（重复副作用调用见 `[tool-ledger-guard] side-effect fold: NOT re-executed` 横幅 + via=side-effect-window 日志）。live specimen：本条 append 前一次读尾即现第二次到达被守卫折叠（call_54014a6b→call_dccd3acf，replayed 横幅）——重复到达与折叠机制持续在场。
+- index.js 内 2.1.13 字样 11 处均历史注释（#280-A/B 等）不改；版本唯一锚=package.json。
+- 待用户动作：重启 DSH → 双验收（hotfix：≥25 行读取内联到达/占位符可见即补丁工作；Feature F：启动日志 sideEffect=fold@600000ms 行 + 副作用折叠横幅）。剩余 goal 项：C 工单（三问回应文档+REFINED 入仓+push）。

@@ -46,6 +46,15 @@
  *        the window path, the freshness gate still releases externally
  *        changed targets, and a user interjection after the settlement makes
  *        a repeat intent instead of a lost loop.
+ *   F    side-effect window fold (v2.2.0, 副作用轮窗折叠): a same-signature
+ *        call on a side-effect tool (shell + fs mutators + spawn/send/
+ *        schedule/task-board tools) whose FIRST settlement is inside the
+ *        fold window AND after this agent's latest user interjection folds
+ *        to the first outcome WITHOUT re-execution, even when the P1a chain
+ *        was broken by interleaved calls — the amplifier-duplicate shape
+ *        (one model intent, N arrivals in one round) now executes exactly
+ *        once. 'fold' stamps a model-visible "already ran" banner; 'off'
+ *        records only.
  * Pairing guarantees for dangling tool_use (crash/fork/step-failure) are
  * NATIVE to DSH via @deepseek-ai/dsh-session repair (ToolCallRecovery,
  * interruptedTurnClosers, buildForkSeed) — this plugin does not duplicate them.
@@ -251,6 +260,29 @@ export const Config = z.object({
    * stamps a read-repeat warning; 'off' disables the window path entirely
    * (consecutive-chain P1a semantics remain untouched by this switch).
    */
+  /**
+   * Feature F (v2.2.0) — side-effect window fold. A same-signature call on a
+   * side-effect tool (sideEffectTools + shell + fs mutators) whose FIRST
+   * settlement is inside sideEffectFoldWindowMs AND after this agent's
+   * latest user interjection folds to the first outcome without
+   * re-execution — the amplifier-duplicate shape (one model intent, N
+   * arrivals in one round) executes exactly once. 'fold' stamps a
+   * model-visible "already ran" banner onto the first outcome; 'off'
+   * records only.
+   */
+  sideEffectPolicy: z.string().default('fold'),
+  /**
+   * Tool-name wildcards treated as side-effect tools beyond shell + fs
+   * mutators: spawn/send/schedule/task-board mutations where one execution
+   * per intent is the whole point of the fold.
+   */
+  sideEffectTools: z.array(z.string()).default([
+    'subagent', 'subagent_fork', 'send_message',
+    'schedule_create', 'schedule_edit',
+    'team_task_create', 'team_task_update', 'team_task_delete',
+  ]),
+  /** Window (ms) in which a prior side-effect settlement stays fold-eligible. */
+  sideEffectFoldWindowMs: z.number().default(600000),
   readReplayMode: z.string().default('replay'),
   /** Wildcard tool-name patterns eligible for the read-class window path. */
   readReplayTools: z.array(z.string()).default(['read', 'grep', 'glob']),
@@ -1356,6 +1388,8 @@ export function createGuardState() {
     destructive: new WeakMap(),
     /** ToolExecution objects whose outcome was served from the ledger. */
     replayed: new WeakSet(),
+    /** Feature F — ToolExecution objects folded via the side-effect window. */
+    sideEffectFolded: new WeakSet(),
     /** exec -> prior destructive dispatch, for the post-execute annotation stamp. */
     annotateDestructive: new WeakMap(),
     /** Global recent-activity ring for diagnostics (not model-facing). */
@@ -1439,6 +1473,20 @@ function replayBanner(entry, nowIso) {
     '[tool-ledger-guard] replayed: NOT re-executed.',
     `first_executed_at: ${entry.firstAtIso} | original_call_id: ${entry.firstCallId} | replayed_at: ${nowIso}`,
     freshnessNote(entry),
+    '>> outcome:',
+  ].join(' ')
+}
+
+/**
+ * The Feature F banner prepended to a folded side-effect duplicate's result:
+ * the first outcome stands; the duplicate was NOT re-executed.
+ */
+function sideEffectFoldBanner(entry, nowIso) {
+  return [
+    '[tool-ledger-guard] side-effect fold: NOT re-executed — this exact action already ran in this round.',
+    `first_executed_at: ${entry.firstAtIso} | original_call_id: ${entry.firstCallId} | folded_at: ${nowIso}`,
+    'The outcome below is the FIRST execution\'s result and stands as the only effect.',
+    'Do not re-issue this call; for a genuinely new action change the arguments materially or wait for fresh user input.',
     '>> outcome:',
   ].join(' ')
 }
@@ -1541,6 +1589,9 @@ export function apply(ctx, config) {
   const staleWriteHint = String(cfg.staleWriteHint ?? 'annotate')
   const staleWriteWindowMs = Number(cfg.staleWriteWindowMs ?? 600000)
   const readReplayMode = String(cfg.readReplayMode ?? 'replay')
+  const sideEffectPolicy = String(cfg.sideEffectPolicy ?? 'fold')
+  const sideEffectTools = StringArray(cfg.sideEffectTools, ['subagent', 'subagent_fork', 'send_message', 'schedule_create', 'schedule_edit', 'team_task_create', 'team_task_update', 'team_task_delete'])
+  const sideEffectFoldWindowMs = Number(cfg.sideEffectFoldWindowMs ?? 600000)
   const readReplayTools = StringArray(cfg.readReplayTools, ['read', 'grep', 'glob'])
   const readReplayWindowMs = Number(cfg.readReplayWindowMs ?? 300000)
   const receiptCheck = String(cfg.receiptCheck ?? 'annotate')
@@ -1606,6 +1657,12 @@ export function apply(ctx, config) {
   if (!['off', 'annotate', 'replay'].includes(readReplayMode)) {
     throw new Error(`tool-ledger-guard: invalid readReplayMode "${readReplayMode}" — must be off | annotate | replay`)
   }
+  if (!['off', 'fold'].includes(sideEffectPolicy)) {
+    throw new Error(`tool-ledger-guard: invalid sideEffectPolicy "${sideEffectPolicy}" — must be off | fold`)
+  }
+  if (!Number.isInteger(sideEffectFoldWindowMs) || sideEffectFoldWindowMs <= 0) {
+    throw new Error(`tool-ledger-guard: invalid sideEffectFoldWindowMs ${sideEffectFoldWindowMs} — must be a positive integer (ms)`)
+  }
   if (!Number.isInteger(readReplayWindowMs) || readReplayWindowMs < 1000) {
     throw new Error(`tool-ledger-guard: invalid readReplayWindowMs ${readReplayWindowMs} — must be an integer >= 1000`)
   }
@@ -1637,6 +1694,7 @@ export function apply(ctx, config) {
   const fingerprintPatterns = WildcardArray(fingerprintTools, null)
   const cardPatterns = WildcardArray(cardTools, null)
   const mutatingPatterns = WildcardArray(['bash', 'pwsh', ...fingerprintTools], null)
+  const sideEffectPatterns = WildcardArray(['bash', 'pwsh', ...fingerprintTools, ...sideEffectTools], null)
   const readReplayPatterns = WildcardArray(readReplayTools, null)
   const createGuardPatterns = new Set(createGuardTools)
 
@@ -1986,7 +2044,23 @@ export function apply(ctx, config) {
       && modeAllowsReplay(replayMode, exec.name, mutatingPatterns)
       && entry !== undefined
       && freshnessOk(entry)
-    const canReplay = chainReplay || (readWindowEligible && readReplayMode === 'replay')
+    // Feature F (v2.2.0) — side-effect window fold: a same-signature call on
+    // a side-effect tool whose FIRST settlement is inside the fold window AND
+    // after this agent's latest user interjection folds to the first outcome
+    // even when the P1a chain was broken by interleaved calls (the
+    // amplifier-duplicate shape). Error settlements never fold; the
+    // interjection gate keeps a repeat after fresh user input as intent.
+    const sideEffectFold = sideEffectPolicy === 'fold'
+      && matchAny(sideEffectPatterns, exec.name)
+      && entry !== undefined
+      && !entry.isError
+      && Number.isFinite(settledAtMs)
+      && Date.now() - settledAtMs <= sideEffectFoldWindowMs
+      && (interjectedAtMs === undefined || settledAtMs > interjectedAtMs)
+    const canReplay = chainReplay
+      || (readWindowEligible && readReplayMode === 'replay')
+      || sideEffectFold
+    if (sideEffectFold && !chainReplay) state.sideEffectFolded.add(exec)
 
     if (readWindowEligible && !canReplay) {
       // annotate mode: run fresh, stamp the read-repeat warning post-execute.
@@ -2011,11 +2085,12 @@ export function apply(ctx, config) {
       entry.lastAtIso = nowIso
       state.replayed.add(exec)
       state.chains.set(exec.agent, { key, count, replayStreak: replayStreak + 1 })
+      const via = chainReplay ? 'chain' : (sideEffectFold ? 'side-effect-window' : 'read-window')
       noteActivity({
         agent: agentTag(exec.agent), tool: exec.name, callId: exec.callId,
-        replayed: true, count, via: chainReplay ? 'chain' : 'read-window',
+        replayed: true, count, via,
       })
-      log('info', `replay ${exec.name} (${exec.callId}) count=${count} original=${entry.firstCallId} via=${chainReplay ? 'chain' : 'read-window'}`)
+      log('info', `replay ${exec.name} (${exec.callId}) count=${count} original=${entry.firstCallId} via=${via}`)
       if (entry.isError) {
         return {
           isError: true,
@@ -2095,6 +2170,17 @@ export function apply(ctx, config) {
       state.answerReplayInfo.delete(exec)
       const banner = answeredReplayBanner(info, nowIso)
       log('info', `answered-replay result stamped (${exec.callId})`)
+      return stampDecision(decision, result, { prefix: [{ type: 'text', text: banner }] })
+    }
+
+    if (state.sideEffectFolded.has(exec)) {
+      // Feature F (v2.2.0): the duplicate side-effect call was folded to the
+      // first outcome. Stamp the fold banner; the P1b fingerprint suffix of
+      // the replay branch needs no re-check (entry.value already carries it).
+      state.sideEffectFolded.delete(exec)
+      const foldEntry = ledgerFor(exec.agent).get(key)
+      const banner = sideEffectFoldBanner(foldEntry ?? { firstAtIso: 'unknown', firstCallId: 'unknown' }, nowIso)
+      log('info', `side-effect fold result stamped (${exec.callId})`)
       return stampDecision(decision, result, { prefix: [{ type: 'text', text: banner }] })
     }
 
@@ -2378,7 +2464,7 @@ export function apply(ctx, config) {
     }
   })
 
-  log('info', `active: replayAfter=${replayAfter} mode=${replayMode} reanchorAfter=${reanchorAfter} destructiveGuard=${destructiveGuard} cardAnswerReplay=${cardAnswerReplay}@${cardAnswerSimilarity} labelMap=${cardLabelMapping}@${cardLabelMapSimilarity} staleWriteHint=${staleWriteHint} readReplay=${readReplayMode}@${readReplayWindowMs} receiptCheck=${receiptCheck}(basis=decision.messages) createGuard=${createGuard}@${createGuardSimilarity}@${createGuardWindowMs}ms`)
+  log('info', `active: replayAfter=${replayAfter} mode=${replayMode} reanchorAfter=${reanchorAfter} destructiveGuard=${destructiveGuard} cardAnswerReplay=${cardAnswerReplay}@${cardAnswerSimilarity} labelMap=${cardLabelMapping}@${cardLabelMapSimilarity} staleWriteHint=${staleWriteHint} readReplay=${readReplayMode}@${readReplayWindowMs} receiptCheck=${receiptCheck}(basis=decision.messages) createGuard=${createGuard}@${createGuardSimilarity}@${createGuardWindowMs}ms sideEffect=${sideEffectPolicy}@${sideEffectFoldWindowMs}ms`)
 }
 
 function agentTag(agent) {
