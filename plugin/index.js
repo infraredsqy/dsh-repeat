@@ -55,6 +55,16 @@
  *        (one model intent, N arrivals in one round) now executes exactly
  *        once. 'fold' stamps a model-visible "already ran" banner; 'off'
  *        records only.
+ *   G    declaration stream observability (v2.2.1, 宣告流观测):
+ *        component A watches agent/assistant-stream and classifies every
+ *        attempt per the SEND-SIDE-20261217 five-silence taxonomy (empty
+ *        shell / stream cut / unclosed or orphan blocks / abandoned /
+ *        healthy) into ~/.dsh/logs/tool-ledger-guard-stream.log (JSONL);
+ *        component B lints the declaration-tail shape (declared action +
+ *        zero tool calls — the #290/#295 shapes) at agent/turn-stopping and
+ *        steers ONE rate-limited continuation reminder (the documented
+ *        objection path — the machine re-reads its inbox and continues);
+ *        component C injects ONE persistent pre-step discipline notice.
  * Pairing guarantees for dangling tool_use (crash/fork/step-failure) are
  * NATIVE to DSH via @deepseek-ai/dsh-session repair (ToolCallRecovery,
  * interruptedTurnClosers, buildForkSeed) — this plugin does not duplicate them.
@@ -69,7 +79,7 @@
  */
 
 import { createHash } from 'node:crypto'
-import { statSync, readFileSync, readdirSync } from 'node:fs'
+import { statSync, readFileSync, readdirSync, appendFileSync, mkdirSync } from 'node:fs'
 import { join as pathJoin } from 'node:path'
 import { createRequire } from 'node:module'
 import { homedir as osHomedir } from 'node:os'
@@ -283,6 +293,22 @@ export const Config = z.object({
   ]),
   /** Window (ms) in which a prior side-effect settlement stays fold-eligible. */
   sideEffectFoldWindowMs: z.number().default(600000),
+  /**
+   * Feature G (v2.2.1) — declaration stream observability (SEND-SIDE
+   * 20261217). observe: component A — the agent/assistant-stream five-silence
+   * classifier; per-attempt records append to
+   * ~/.dsh/logs/tool-ledger-guard-stream.log (JSONL) and feed the lint.
+   */
+  observe: z.boolean().default(true),
+  /**
+   * Feature G (v2.2.1) — declaration-tail lint. true: component B checks the
+   * closing turn for a declared action with zero tool calls (agent/
+   * turn-stopping, serial) and component C injects the ONE persistent
+   * pre-step discipline notice. false disables both.
+   */
+  declarationLint: z.boolean().default(true),
+  /** Gate for the lint's steered continuation reminder; detection stays observe-only when false. */
+  autoNudge: z.boolean().default(true),
   readReplayMode: z.string().default('replay'),
   /** Wildcard tool-name patterns eligible for the read-class window path. */
   readReplayTools: z.array(z.string()).default(['read', 'grep', 'glob']),
@@ -1414,6 +1440,16 @@ export function createGuardState() {
     /** Feature B annotate mode — exec -> prior settlement for the post-execute stamp. */
     annotateReadReplay: new WeakMap(),
     /**
+     * Feature G component A — in-flight assistant-stream attempt records,
+     * keyed `${attemptId}#${revision}`; finalized (and removed) on the end
+     * frame, with the winner archived into lastAttemptByTurn.
+     */
+    streamAttempts: new Map(),
+    /** Feature G — `${agentTag(agent)}|${turn}` -> latest finalized attempt record. */
+    lastAttemptByTurn: new Map(),
+    /** Feature G component B — Agent -> ms timestamp of the last steered nudge (rate limit). */
+    declNudgeAt: new WeakMap(),
+    /**
      * v2.1.0 create guard — exec -> { sim, settledAt, callId, text } for the
      * post-execute stamp, when a near-identical earlier creation was found at
      * dispatch time (annotate mode only).
@@ -1607,6 +1643,10 @@ export function apply(ctx, config) {
   ])
   const createGuardSimilarity = Number(cfg.createGuardSimilarity ?? 0.35)
   const createGuardWindowMs = Number(cfg.createGuardWindowMs ?? 600000)
+  // Feature G (v2.2.1) — declaration stream observability switches (defaults on).
+  const observeEnabled = cfg.observe !== false
+  const declarationLintEnabled = cfg.declarationLint !== false
+  const autoNudgeEnabled = cfg.autoNudge !== false
 
   // Fail-loud validation (mirrors repeat-tool-reminder's contract).
   if (!Number.isInteger(replayAfter) || replayAfter < 2) {
@@ -2405,8 +2445,18 @@ export function apply(ctx, config) {
       state.chains.delete(agent)
       state.interjections.set(agent, Date.now())
     }
-    const decision = await next()
+    let decision = await next()
     if (decision.kind !== 'enter') return decision
+    // Feature G (v2.2.1) — Component C: ONE persistent declaration-discipline
+    // notice via the official pre-step injection shape. Only when the outgoing
+    // basis is already an array (never fabricated — the receipt basis fallback
+    // semantics must stay intact); the [tlg-declaration-notice] marker makes
+    // dedup mechanism-self-healing and restart-safe, like receipts.
+    if (declarationLintEnabled && signal?.aborted !== true && Array.isArray(decision.messages)
+      && !decision.messages.some(isDeclarationNoticeMessage)) {
+      decision = { ...decision, messages: [...decision.messages, buildDeclarationNoticeMessage()] }
+      log('info', 'declaration notice injected (persistent; marker [tlg-declaration-notice])')
+    }
     if (receiptCheck === 'off' || signal?.aborted === true) return decision
     const session = agent?.session
     if (session === null || typeof session !== 'object') return decision
@@ -2464,7 +2514,45 @@ export function apply(ctx, config) {
     }
   })
 
-  log('info', `active: replayAfter=${replayAfter} mode=${replayMode} reanchorAfter=${reanchorAfter} destructiveGuard=${destructiveGuard} cardAnswerReplay=${cardAnswerReplay}@${cardAnswerSimilarity} labelMap=${cardLabelMapping}@${cardLabelMapSimilarity} staleWriteHint=${staleWriteHint} readReplay=${readReplayMode}@${readReplayWindowMs} receiptCheck=${receiptCheck}(basis=decision.messages) createGuard=${createGuard}@${createGuardSimilarity}@${createGuardWindowMs}ms sideEffect=${sideEffectPolicy}@${sideEffectFoldWindowMs}ms`)
+  // -- Seam 6: agent/assistant-stream (Feature G observe) ---------------------
+  // @mode emit, synchronous. SEND-SIDE 3.1/3.2: the protocol already reports
+  // how each interaction ended — finish chunk, end outcome, block closure.
+  // Fail-soft with visible scars: an observer error is logged and suppressed,
+  // never allowed to break the stream it watches.
+  if (observeEnabled) {
+    ctx.on('agent/assistant-stream', ({ agent, frame }) => {
+      try {
+        observeAssistantStreamFrame(agent, frame, state.streamAttempts, state.lastAttemptByTurn, log)
+      } catch (error) {
+        log('warn', `stream observer suppressed: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    })
+  }
+
+  // -- Seam 7: agent/turn-stopping (Feature G declaration lint) ----------------
+  // @mode serial, awaited before the boundary commits (dsh-agent-loop
+  // dispatches when turnEnds && inbox.nextStep is empty). The documented
+  // objection path is agent.steer(...) — the machine re-reads its inbox and
+  // runs another step, so the reminder AUTO-CONTINUES the turn. Rate-limited
+  // per agent; autoNudge=false keeps the lint observe-only; environments
+  // without agent.steer degrade to log-only.
+  if (declarationLintEnabled) {
+    ctx.on('agent/turn-stopping', ({ agent, turn, signal }) => {
+      if (signal?.aborted === true) return
+      try {
+        const verdict = lintDeclarationTail(agent, turn, state, { autoNudge: autoNudgeEnabled }).verdict
+        if (verdict === 'steered') log('info', `declaration lint: steered continuation reminder (turn=${turn})`)
+        else if (verdict === 'would-nudge') log('info', `declaration lint: HIT, observe-only (autoNudge=off, turn=${turn})`)
+        else if (verdict === 'rate-limited') log('info', `declaration lint: HIT but rate-limited (turn=${turn})`)
+        else if (verdict === 'no-stream') log('info', `declaration lint: no stream attempt observed (turn=${turn}; silence family 2.1/2.5)`)
+        else if (verdict === 'steer-unavailable') log('warn', `declaration lint: HIT but agent.steer unavailable (turn=${turn}; observe-only)`)
+      } catch (error) {
+        log('warn', `declaration lint suppressed: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    })
+  }
+
+  log('info', `active: replayAfter=${replayAfter} mode=${replayMode} reanchorAfter=${reanchorAfter} destructiveGuard=${destructiveGuard} cardAnswerReplay=${cardAnswerReplay}@${cardAnswerSimilarity} labelMap=${cardLabelMapping}@${cardLabelMapSimilarity} staleWriteHint=${staleWriteHint} readReplay=${readReplayMode}@${readReplayWindowMs} receiptCheck=${receiptCheck}(basis=decision.messages) createGuard=${createGuard}@${createGuardSimilarity}@${createGuardWindowMs}ms sideEffect=${sideEffectPolicy}@${sideEffectFoldWindowMs}ms declarationLint=${declarationLintEnabled} autoNudge=${autoNudgeEnabled} observe=${observeEnabled}`)
 }
 
 function agentTag(agent) {
@@ -2496,4 +2584,231 @@ function PatternArray(value, fallback) {
     throw new Error('tool-ledger-guard: expected an array of regex-source strings')
   }
   return sources.map(source => new RegExp(source, 'i'))
+}
+
+// ---------------------------------------------------------------------------
+// Feature G (v2.2.1) — declaration stream observability (SEND-SIDE-20261217)
+// Five-silence classifier (component A), declaration-tail lint with steered
+// continuation (component B), persistent pre-step notice (component C).
+// All helpers are exported pure-first so tests/declaration-lint.test.mjs can
+// exercise them without a harness context.
+// ---------------------------------------------------------------------------
+
+/** Model-visible marker for the persistent Component C notice (dedup key). */
+export const DECLARATION_NOTICE_MARKER = '[tlg-declaration-notice]'
+
+/** Component C — the ONE persistent pre-step discipline line. */
+export const DECLARATION_NOTICE_TEXT = '[tlg-declaration-notice] 勿以未兑现的宣告收尾：宣告后要么紧跟 tool_use 调用，要么把宣告改成陈述句。'
+
+/** Component B — the steered continuation reminder (autoNudge). */
+export const DECLARATION_NUDGE_TEXT = '[tool-ledger-guard] 你上一轮宣告了动作但未发射 tool_use；确需执行请现在补发，签名折叠会防重复。'
+
+/** Component B — per-agent rate limit for steered nudges (ms). */
+export const DECLARATION_NUDGE_WINDOW_MS = 300000
+
+/** Text accumulation cap per attempt (memory bound; classification needs the tail only). */
+const STREAM_TAIL_CHARS = 4000
+
+/** Distinct tool-call id cap per attempt. */
+const STREAM_TOOLCALL_ID_CAP = 16
+
+/** Concatenate the text blocks of one message (defensive across shapes). */
+export function extractMessageText(message) {
+  if (message === null || typeof message !== 'object' || !Array.isArray(message.content)) return ''
+  let text = ''
+  for (const block of message.content) {
+    if (block?.type === 'text' && typeof block.text === 'string') text += block.text
+  }
+  return text
+}
+
+/** Marker-or-source test used for the Component C dedup (mechanism-self-healing). */
+export function isDeclarationNoticeMessage(message) {
+  if (message === null || typeof message !== 'object') return false
+  if (message.source?.form === 'declaration-notice') return true
+  return extractMessageText(message).includes(DECLARATION_NOTICE_MARKER)
+}
+
+/** Component C — persistent notice user-message (official createUserMessage shape). */
+export function buildDeclarationNoticeMessage() {
+  return createUserMessage({
+    content: [{ type: 'text', text: DECLARATION_NOTICE_TEXT }],
+    source: { kind: 'tool-ledger-guard', form: 'declaration-notice', summary: 'persistent declaration-tail discipline' },
+  })
+}
+
+/** Component B — steered continuation reminder user-message. */
+export function buildDeclarationNudgeMessage() {
+  return createUserMessage({
+    content: [{ type: 'text', text: DECLARATION_NUDGE_TEXT }],
+    source: { kind: 'tool-ledger-guard', form: 'declaration-nudge', summary: 'declaration-tail without tool_use' },
+  })
+}
+
+// Declaration-tail heuristic (WEDGE-CASE #290/#291 shapes): the model announced
+// an action and the turn ended without any tool call.
+// Tier 1 — colon tail (the canonical 12-17 shape: 中文长文本+尾部「：」), tolerating
+//          trailing quote/bracket dress.
+// Tier 2 — sentence-final punctuation with a forward-looking first-person verb
+//          in the tail window (句号照断 shape, #291 形状排除).
+export const DECLARATION_COLON_TAIL_RE = /[：:]\s*['"」』）)）》\]]*$/
+export const DECLARATION_FORWARD_VERB_RE = /(我将|我会|我将要|我准备|我这就|让我|让我来|接下来|马上|立即|先[来去读查写跑改]|即将|准备|尝试)/
+
+export function isDeclarationTail(text) {
+  if (typeof text !== 'string') return false
+  const trimmed = text.replace(/\s+$/, '')
+if (trimmed.length === 0) return false
+  if (DECLARATION_COLON_TAIL_RE.test(trimmed)) return true
+  if (!/[。.！!？?]['"」』）)）》\]]*$/.test(trimmed)) return false
+  return DECLARATION_FORWARD_VERB_RE.test(trimmed.slice(-120))
+}
+
+/**
+ * Component A — the five-silence classifier (SEND-SIDE §2/§3). Pure: maps one
+ * finalized attempt record to a category string carrying its evidence:
+ *   empty-shell:2.2                  — committed end, zero content (gateway mask)
+ *   stream-cut:*:2.3                 — chunks seen, no finish (mid-stream cut)
+ *   finish-*-unclosed-blocks(n)      — finish arrived but blocks stayed open
+ *   finish-*-orphan-closures(n)      — closures without openings (corruption)
+ *   finish-tool-calls-no-deltas      — protocol claims tool-calls, none streamed
+ *   finish-*-no-end-frame            — finish without the publication end
+ *   healthy:<finish>:<end>           — everything closed as advertised
+ */
+export function classifyStreamAttempt(record) {
+  const unclosedBlocks = Math.max(0, record.blockStarts - record.blockEnds)
+  const orphanClosures = Math.max(0, record.blockEnds - record.blockStarts)
+  if (record.textChunks === 0 && record.reasoningChunks === 0 && record.toolCallChunks === 0) {
+    if (record.end === null) return 'start-orphan:no-content-no-end:2.1/2.5'
+    if (record.end === 'abandoned') return 'abandoned-empty'
+    return 'empty-shell:2.2'
+  }
+  if (record.finish === null) {
+    if (record.end === null) return 'stream-cut:no-finish-no-end:2.3'
+    return record.end === 'abandoned' ? 'stream-cut:abandoned:2.3' : `stream-cut:${record.end}:2.3`
+  }
+  if (unclosedBlocks > 0) return `finish-${record.finish}-unclosed-blocks(${unclosedBlocks}):2.3/2.4`
+  if (orphanClosures > 0) return `finish-${record.finish}-orphan-closures(${orphanClosures}):2.4`
+  if (record.finish === 'tool-calls' && record.toolCallChunks === 0 && record.toolCallIds.length === 0) {
+    return 'finish-tool-calls-no-deltas:protocol-anomaly'
+  }
+  if (record.end === null) return `finish-${record.finish}-no-end-frame:2.3`
+  return `healthy:${record.finish}:${record.end}`
+}
+
+/** JSONL sink for finalized attempt records; fail-soft, never breaks the stream. */
+export function defaultStreamLogPath() {
+  return pathJoin(osHomedir(), '.dsh', 'logs', 'tool-ledger-guard-stream.log')
+}
+
+export function appendStreamLog(record, log, logPath = defaultStreamLogPath()) {
+  try {
+    mkdirSync(pathJoin(osHomedir(), '.dsh', 'logs'), { recursive: true })
+  } catch {
+    /* the append below reports its own failure */
+  }
+  try {
+    appendFileSync(logPath, JSON.stringify({ ts: new Date().toISOString(), ...record }) + '\n', { flag: 'a' })
+  } catch (error) {
+    log?.('warn', `stream log append failed (suppressed): ${error instanceof Error ? error.message : String(error)}`)
+  }
+}
+
+/**
+ * Component A seam handler (agent/assistant-stream, @mode emit). Builds the
+ * per-attempt record from start/chunk/end frames, classifies on the end frame,
+ * archives the winner into lastAttemptByTurn (`${agentTag}|${turn}`) and
+ * appends one JSONL line to the stream log. Safe to call with an unknown
+ * attempt (mid-stream plugin start): unknown keys are ignored.
+ */
+export function observeAssistantStreamFrame(agent, frame, streamAttempts, lastAttemptByTurn, log, logPath) {
+  if (frame === null || typeof frame !== 'object') return
+  const attemptKey = `${String(frame.attemptId)}#${String(frame.revision)}`
+  if (frame.type === 'start') {
+    streamAttempts.set(attemptKey, {
+      agent: agentTag(agent),
+      attemptId: String(frame.attemptId),
+      revision: frame.revision,
+      turn: frame.turn,
+      step: frame.step,
+      textChunks: 0,
+      reasoningChunks: 0,
+      toolCallChunks: 0,
+      toolCallIds: [],
+      blockStarts: 0,
+      blockEnds: 0,
+      finish: null,
+      end: null,
+      tail: '',
+      startedAt: Date.now(),
+    })
+    return
+  }
+  const record = streamAttempts.get(attemptKey)
+  if (record === undefined) return
+  if (frame.type === 'chunk') {
+    const chunk = frame.chunk
+    if (chunk === null || typeof chunk !== 'object') return
+    switch (chunk.type) {
+      case 'text-delta':
+        record.textChunks += 1
+        record.tail = (record.tail + String(chunk.text ?? '')).slice(-STREAM_TAIL_CHARS)
+        break
+      case 'reasoning-delta':
+        record.reasoningChunks += 1
+        break
+      case 'tool-call-delta':
+        record.toolCallChunks += 1
+        if (chunk.id && record.toolCallIds.length < STREAM_TOOLCALL_ID_CAP && !record.toolCallIds.includes(chunk.id)) {
+          record.toolCallIds.push(chunk.id)
+        }
+        break
+      case 'block-start':
+        record.blockStarts += 1
+        break
+      case 'block-end':
+        record.blockEnds += 1
+        break
+      case 'finish':
+        record.finish = typeof chunk.reason === 'string' ? chunk.reason : (chunk.reason?.kind ?? null)
+        break
+      default:
+        break
+    }
+    return
+  }
+  if (frame.type === 'end') {
+    record.end = frame.outcome?.kind === 'committed'
+      ? `committed:${frame.outcome.eventType ?? 'assistant/message'}`
+      : 'abandoned'
+    record.class = classifyStreamAttempt(record)
+    record.durMs = Date.now() - record.startedAt
+    lastAttemptByTurn.set(`${record.agent}|${record.turn}`, record)
+    streamAttempts.delete(attemptKey)
+    appendStreamLog(record, log, logPath)
+    log?.('info', `stream observed: ${record.agent} turn=${record.turn} step=${record.step} class=${record.class} text=${record.textChunks} reasoning=${record.reasoningChunks} toolCall=${record.toolCallChunks} blocks=${record.blockStarts}/${record.blockEnds} finish=${record.finish} end=${record.end} durMs=${record.durMs}`)
+  }
+}
+
+/**
+ * Component B lint core (agent/turn-stopping, @mode serial). Reads the latest
+ * finalized attempt record for `${agentTag}|${turn}` and, when the turn ended
+ * declaration-tail with zero tool calls, steers ONE rate-limited continuation
+ * reminder. Verdicts: no-stream | has-tool-calls | not-declaration |
+ * rate-limited | would-nudge | steer-unavailable | steered. The rate-limit
+ * timestamp is stamped only on the actual steer path.
+ */
+export function lintDeclarationTail(agent, turn, state, options = {}) {
+  const { autoNudge = true, now = Date.now() } = options
+  const tag = agentTag(agent)
+  const record = state.lastAttemptByTurn.get(`${tag}|${turn}`)
+  if (record === undefined) return { verdict: 'no-stream' }
+  if (record.toolCallChunks > 0 || record.toolCallIds.length > 0) return { verdict: 'has-tool-calls' }
+  if (!isDeclarationTail(record.tail)) return { verdict: 'not-declaration' }
+  const lastNudgeAt = state.declNudgeAt.get(agent) ?? 0
+  if (now - lastNudgeAt < DECLARATION_NUDGE_WINDOW_MS) return { verdict: 'rate-limited' }
+  if (!autoNudge) return { verdict: 'would-nudge' }
+  if (typeof agent?.steer !== 'function') return { verdict: 'steer-unavailable' }
+  state.declNudgeAt.set(agent, now)
+  agent.steer(buildDeclarationNudgeMessage())
+  return { verdict: 'steered' }
 }
