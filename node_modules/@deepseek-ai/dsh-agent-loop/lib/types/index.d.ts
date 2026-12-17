@@ -1,0 +1,113 @@
+/**
+ * Concrete agent-loop plugin: creates scoped ReactLoopAgents, publishes them
+ * through the agent/session registries, and owns their ordered teardown.
+ *
+ * @module @deepseek-ai/dsh-agent-loop
+ */
+import type { Volatile } from '@deepseek-ai/cosmokit';
+import { Context, Service } from '@deepseek-ai/cordis';
+import z from '@deepseek-ai/schemastery';
+import type { Agent, AgentOptions } from '@deepseek-ai/dsh-agent';
+import type { SessionHeader, SessionId } from '@deepseek-ai/dsh-session';
+import { DEFAULT_MAX_PARALLEL_TOOL_CALLS } from './constants.ts';
+declare module '@deepseek-ai/cordis' {
+    interface Context {
+        agentLoop: AgentLoop;
+    }
+}
+export { DEFAULT_MAX_PARALLEL_TOOL_CALLS };
+/** Agent-loop plugin configuration. */
+export interface Config {
+    /**
+     * Maximum parallel-safe calls in flight per agent step. `1` is serial;
+     * omission defaults to {@link DEFAULT_MAX_PARALLEL_TOOL_CALLS}.
+     */
+    maxParallelToolCalls: Volatile<number>;
+    /**
+     * Ignored at startup. Falsy values and empty arrays are silent. Other values produce one warning per load.
+     * @deprecated Create and resume Agents through `ctx.agents`.
+     */
+    agents?: unknown;
+}
+/** Concrete agent driver service that registers its creation factory on `ctx.agents`. */
+export declare class AgentLoop extends Service {
+    static inject: string[];
+    /** Runtime schema for the parallel-call budget and the deprecated startup configuration. */
+    static Config: z<{
+        maxParallelToolCalls?: number;
+        agents?: unknown;
+    }, Config>;
+    /** Validated configuration owned by the agent-loop service. */
+    readonly config: Config;
+    private readonly ownership;
+    /** Plain holder prevents Cordis from re-tracing the factory's dependency context through a caller shadow. */
+    private readonly runtime;
+    /** Plain factory registered on `ctx.agents`; delegates to the loop's private creation paths. */
+    private readonly factory;
+    private modelProjectionHandle;
+    private inboxProjectionHandle;
+    constructor(ctx: Context, config: Config);
+    protected [Service.init](): Promise<void>;
+    /**
+     * Own initialization and teardown from an acquired Session to a published Agent.
+     * Registers factory teardown and caller cancellation before constructing the scope.
+     * Failed initialization drains cleanup while retaining stored events and inbox input.
+     * @param ownerCtx - caller context that owns the Agent lifecycle.
+     * @param options - acquired Session and its data, loop options, start source, setup, and cancellation.
+     * @returns the initialized Agent and its shared disposer.
+     */
+    private initializeAgent;
+    /**
+     * Create an agent and session under one caller-supplied identity, owned by
+     * the accessing fiber. Delegates to `ctx.agents.create()`. When a persistence
+     * backend is mounted, the session's durable identity and any seed are stored
+     * before publication.
+     * @param id - shared agent/session identity.
+     * @param options - concrete loop options.
+     * @param meta - optional fresh-session workspace metadata.
+     * @returns the published running agent.
+     */
+    create(id: SessionId, options?: AgentOptions, meta?: Pick<SessionHeader, 'cwd'>): Promise<Agent>;
+    /**
+     * Create a fresh session's data, which takes write ownership when persistence is mounted.
+     * The constructor seed is stored before Session store entry. Setup then
+     * appends through the live event feed; creation failure retains any events
+     * already written to the handle.
+     * @param id - the new session's identity.
+     * @param meta - optional storage metadata folded into the new header.
+     * @param options - seed, inherited cut, fork parent (whose log is stored at creation), and cancellation.
+     * @returns the owned data.
+     */
+    private createStoredSession;
+    /**
+     * Durably store the session events appended since the data's last write.
+     * @param data - the session's owned data.
+     */
+    private appendUnstoredSuffix;
+    /**
+     * Create an owned agent on a caller-supplied session id.
+     * @param ownerCtx - caller context that structurally owns the lifecycle.
+     * @param options - identities, optional live parent, session seed/metadata, loop options, setup, and cancellation.
+     * @returns the published handle.
+     */
+    private createAgent;
+    /**
+     * Create an owned agent on writable data handed over by the caller.
+     * @param ownerCtx - caller context that structurally owns the lifecycle.
+     * @param data - writable data that no Session was constructed from; closed on failure and at teardown.
+     * @param options - mode, loop options, setup, and cancellation.
+     * @returns the published handle.
+     */
+    private createFromData;
+    /**
+     * Resume an owned agent from the configured persistence service.
+     * @param ownerCtx - caller context that owns load, setup, and the live lifecycle.
+     * @param options - persisted identity, optional live parent, loop options, setup, and cancellation.
+     * @returns the published handle.
+     */
+    private resume;
+    /** Resume through the SessionData service after the caller has found a mounted persistence backend. */
+    private resumeWith;
+}
+export default AgentLoop;
+//# sourceMappingURL=index.d.ts.map

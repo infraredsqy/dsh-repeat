@@ -1,0 +1,313 @@
+# WEDGE-CASE-20261207 — 工具结果投递楔死案卷
+
+> 维护人：lead（守卫作者会话）。楔死期间本文件是唯一可靠的工作记忆——读走泄漏通道，写直接生效。
+> 更新约定：每个探针/结论落地后立即追加，不依赖对话记忆。
+## 状态（13:53 更新）
+- 楔死窗口：13:31:07 起持续，13:52:51 实测仍活着（今日最长；bst-code 晨窗 11:26–11:39 约 13 分钟）
+- 影响面：本会话 + reader-probe 子代理会话，工具结果 0% 送达；消息类事件（回执/任务通知/用户消息/完成通知）100% 到达
+- 层位（已锁定）：账本有完整结果（守卫进程内可读全文）→ deriveMessages 组装后的消息数组缺工具结果块。进程内部，非网络/网关
+- 重启决策：暂缓。理由：compaction 状态持久化在会话文件，失步若随之走，重启后可能原样复发；泄漏通道够用
+## 时间线（UTC / 北京 = UTC+8）
+- 05:31:04 (13:31:04) 用户消息 e8d400a2 送达 —— 同一分钟发生 turn-50 checkpoint 压缩
+- 05:31:07 首丢：read call_9a9ef5e0（replay-guard-ux-feedback-20261207.md）
+- 05:32:01 同签名重发 call_e158a77f 亦丢；05:32:14 换签名 pwsh call_54549501 亦丢
+- 05:33:28 子代理 reader-probe 发射（call_32e46d6d）；其会话 05:33:34–05:34:04 四连丢，拒绝编造内容，全诊断走最终答案（到达 ✓）
+- 05:35:32 / 05:36:05 两个显式后台 pwsh job 启动（call_4801956a / call_db389dd3）；完成通知到达（消息通道 ✓）；job_output 取回被吞（call_a8ecd5f7）
+- 05:40:10 grep 泄漏首现：104 匹配正文随回执到达（call_5fc5e600）——"answer:" 字段携带结果全文
+- 05:42:39 同签名重发触发重放服务（call_34fd2114），缓存结果经回执泄漏 —— 重放服务在楔死期照常工作
+- 05:45:23 / 05:47:09 账本探针 v1/v2 哑火（脚本 bug：v2 `*6v*` 空匹配空值异常、v1 node CLI 未核实、v3 疑 parse 失败）
+- 05:47:59 bisect 探针泄漏成功（call_3bba962e）——触发条件确认：结果文本含 `answers` 子串
+- 05:48:59 / 05:49:00 v3/v4 再哑（未终审解释，存疑不再追）
+- 05:52:51 状态探针（call_771ab0b6）：楔死仍活着；TOPDIR=--D-bst-~65B9~6848-~95EE~9898~5206~6790-6v-- MTIME=13:33:28（=子代理 session dir 创建时刻）
+## 关键证据
+1. 网关统计（用户供）：glm-5.3-flash 5min 99.85% / 30min 99.81% → 网络假说死
+2. 回执基准是 decision.messages（v2.1.0 起）→ 回执开火 = 装配前已缺 → 网关剥离假说死
+3. 账本 zstd rcEvents=0：bst-code(session-9c034dbd, 6453 行) 与 porting(session-a91fad56, 6673 行) —— 大概率覆盖 12/6 33 次回执风暴期 → **回执从未持久化进账本** → 回执持久化中毒假说重伤；dedup 状态实际存于插件自有 state
+4. 账本尾部配对健康（tool_call/tool_result 成对，trace 夹在步边界）→ 写入侧完好
+5. seq 缺口：bst-code 缺 {6446,6448,6449}、porting 缺 {6664} → 疑 live 分片（*.live.jsonl），未终审
+6. slug 事实：本会话 workspace slug = --D-bst-~65B9~6848-~95EE~9898~5206~6790-6v--（中文 ~码点转义，尾部含 -6v--）；bst-code 与 porting 共用 --D-bst-down_load_code--（旧记录 --D-bst-code-- 有误）
+7. 泄漏通道实测容量 ~9.7KB/项（grep 104 匹配正文）；bisect 全文回显 ~140 字符无截断
+## 假说看板
+- H-net 网络抖动：**死**
+- H-gw 网关在线路剥离：**死**
+- H-plugin-poison 回执持久化中毒：**重伤**（rcEvents=0；待 live 文件终审后可判死）
+- H-compaction 压缩失步：**主嫌疑**（楔死与 turn-50 checkpoint 同分钟；bst-code 开楔紧跟 skill_content 大消息）
+- H-batch 批量装配缺陷：bst-code 13:21 平静窗口"单发可回放/批量被吞"——待 harness 源码验证
+## 待办
+- [ ] R2 取证：本会话 live 文件 rc/时间戳/13:31 窗口事件序列（泄漏探针或用户终端）
+- [ ] H1 源码：checkout `C:\Users\ZhaoHan.Xue\AppData\Local\npm-cache\_npx\b86ed90107c62dab` 定位 deriveMessages/compaction → 定罪到行
+- [ ] v2.1.2 清单（见下）
+- [ ] training12 同步（v2.1.2 定稿后一并推）
+- [ ] 上游报告重写：归因从"网关抖动"降级，主嫌 = harness 装配；补今日全部时间线
+## v2.1.2 清单（反馈文档 replay-guard-ux-feedback-20261207.md 落地）
+- P2 回执文案 v3：分意图话术（取回=原样单发重发；最新状态=换签名；重发仍只见回执=通道楔死，停手问用户/等）
+- P3 结果计数：settled 项附极简摘要（pwsh: exit N, M lines / glob: K matches / write: ok）
+- 嗅探修正：卡片答案捕获从裸子串 `answers` 改结构化门控（如 `"answers":` JSON 形态）——注意保留合法正文通道
+- receiptBodyChars：楔死检测（同签名重发再次出现在回执中）时主动携带有界正文，默认 600–800/项
+- P5 重放横幅补"freshness verified: <path> mtime unchanged since capture"（C34 已有 mtime 破缓存逻辑，只缺文案）
+- P4 subagent 启动项回执附提示（名字/完成通知走消息通道/停止用 send_message）
+- §4 转 REPLAY-STORM-PLAYBOOK.md 随插件分发
+- 回归：C38 文案 v3 / C39 结果计数 / C40 嗅探门控+正文通道 / 其余 215 项保持绿
+## 通道操作手册（楔死期）
+- 读文件：pwsh `... ; 'answers'; exit 0` → 回执正文带回（关键数据放前 400 字符内亦可，整段 ≤9.7KB）
+- 写文件：直接写，副作用正常；验证 = 读回走泄漏
+- 测试：跑回归脚本，输出尾部加 `'answers'` 行
+- 大流量/多文件：请用户终端跑脚本后贴输出（零损耗通道）
+## 13:56 追加
+- 判决：楔死跨重启存活（重启后探针 call_50a972c6 结果仍被吞）→ 状态持久化在会话文件，非进程内存
+- 待分辨：新会话是否健康（wedge-probe-2）→ 区分 13:33 reader-probe 矛盾的两种调和
+- 生成事故记录：H1 轮与双探针轮两次『宣布了调用但未发出』（用户确认卡死）——楔死期长轮次生成失败模式，案卷中标记
+## 13:59 更新
+- 楔死跨重启存活; wedge-probe-2(全新会话)同样楔死 → 全局持久形状
+- 474ca138 = wedge-probe-2 的会话(28事件 seq0-26 9帧完好), 非我会话; 我会话dir待认领
+- W3: profiles 13:29-13:32 零改动 → 压缩污染全局状态假说失去时间戳证据
+- 嫌疑重构: v2.1.1 13:16上线 = 唯一系统变更; pre-step钩子机制回被告席
+- 判决实验A待批准: set_plugin off + 重启
+## 14:13 终审判决 —— 插件定罪，根因闭合
+- 判决实验执行：set_plugin `include:tool-ledger-guard` enabled=false（正确 entryId 经三页 list_plugins 找到）→ 用户重启 → 探针 2/2 直达（14:13:39 / 14:13:44，无回执无泄漏无标记）
+- **楔死消失 = 插件（守卫回执注入）定罪**
+- 根因链（定罪到行）：
+  1. 守卫 `agent/pre-step`：`return { ...decision, messages: [...decision.messages, receipt.message] }`（plugin/index.js ~1840）——回执为 user 角色独立消息，追加数组尾部
+  2. `dsh-llm-deepseek/lib/index.js:1758-1768`：`let pending = new Set()` **每条 assistant 消息重建**；遍历到 tool_result 时 `pending.delete(result.tool_use_id)` 失败 → `throw new LlmError("DeepSeek Messages tool calls need immediate results")`；`pending.size > 0` 同样抛
+  3. 回执 user 消息插进 assistant(tool_use) 与 tool(result) 之间的序列 → 配对校验炸 → 上层捕获后**降级重发（剥工具结果）** → 模型失明；每轮请求历史形状不变 → 每轮重新触发 → 自锁
+  4. 抛出点全库唯一（N=1，17932 文件全扫）；捕获/重试在 `dsh-agent-loop/lib/index.js`（824-832 turnEnds kind:"error"、951 `action?.kind !== "retry"` 的 retryPolicy 路径）
+- 时间线全部对齐：bst-code 12/6 11:26-11:39（v2.0.0 回执已注入，触发消息滑出窗口=自愈）；bst-code 12/6 晚 19:27 与 porting P2（同机制不同触发）；13:16 v2.1.1 上线后我的会话开楔并自锁
+- 全程悖论解释：回执能到达（pre-step 注入在 llm 校验**之前**，不进账本、不被剥）恰是它成为唯一幸存通道的原因；重放缓存结果同样经回执泄漏送达
+- 生成事故：楔死期 3 轮「宣布调用但未发出」（用户确认卡死）——长上下文+回执洪流的生成失败模式，独立记录
+## v2.1.2 修复设计（判决后定稿）
+- **核心修复（配对安全）**：回执不再追加独立消息。方案 A（首选）：合并进 `decision.messages` 中**最后一条 user 消息**的文本尾部（附分隔标题）；方案 B（兜底）：定位消息数组中最后一个 tool_result 之后的位置插入。任何方案保证：回执永不落在 assistant(tool_use) 与 tool(result) 之间
+- 嗅探修正：`flat.includes('answers')` → 结构化门控 `/"answers"\s*:/`；正文通道正规化为 receiptBodyChars（默认 600-800，楔死检测=同签名重发再现于回执时携带）
+- P2 文案 v3 / P3 结果计数 / P5 横幅新鲜度 / P4 subagent 提示 / playbook 文档 / 回归 C38-C40（新增：模拟 pre-step 注入后跑 llm-deepseek 配对校验函数断言不炸）
+- 修好 → 回归全绿 → 重新启用插件 → 实战观察 → training12 同步 v121
+## 14:49 达磨试验记录（v2.1.2 → v2.1.3）
+- 启用 v2.1.2 + 重启：探针直达 ✓；回执激活后首个大回执带全量 counts ✓（补账 14:13–14:39 开发窗口的调用，含 package.json edit 落盘确认）
+- damo-trial 子代理实战：独立发现"read 回执的 answer: 泄漏"规律（>500ch 才带预览、短答案不带）——**独立复现了 06:31 的泄漏 bug**，一线视角与代码审查交叉印证
+- 泄漏根因：`/"answers"\s*:/` 结构门控能挡散文，挡不住**代码文件里真实的 JSON 形态字符串**（regression.mjs 全是测试代码）→ read 该文件时误捕
+- v2.1.3 修复：**长度门控**——真实卡片答案是几个 label（≤400 字符），超长必是源文件：`flat.length <= 400 && /"answers"\s*:/.test(flat)` → 回归 217/217 全绿
+- 版本：package.json → 2.1.3；待重启加载后复测卡片兜底路径
+- 用户观感反馈：回执以对话消息形态出现在 GUI 里"感觉奇怪"——记录为 GUI 显示层优化建议（守卫注入渲染为系统事件样式），非本插件范围
+- 通道状态：间歇抖动持续（部分结果直达、部分被吞由回执补账），但 v2.1.2 下非自锁——多数调用正常，回执带 counts 兜底
+## 15:07 v2.1.4 —— 楔死升级正文通道（用户驱动增强）
+- 用户要求：把"恢复内容的心智负担"从模型肩上拿掉（damo-trial 盲测被迫玩重发体操）
+- 机制：fold 暂存 bodyPreview（≤receiptBodyChars）→ buildSettlementReceipt 检测 receiptedCallIds 命中（= 已回执过又丢失 = 模型重发被吞 = 楔死确认）→ 该缺口**升级重发一次**（带 `| body: <preview>`），恰好一次
+- 语义变化：dedup 从"只报一次"变为"首报摘要 + 楔死升级报正文（一次）"；回归 C31a 断言改写（旧块+新升级块=2），C37 断言改为**行级检查**（同一回执里混着的其他缺口升级项不影响本项的 summary-only 断言）
+- 验证：219/219 全绿 + 配对安全 9/9；版本 → 2.1.4；待重启加载
+- 运行时注：14:42 重启加载的是 v2.1.2 原版（无长度门控），06:48 后的长度门控修复需本次重启才生效——当前会话仍偶发 answer: 误捕属预期（旧代码在跑）
+- 下一阶段（用户提议）：重启加载 v2.1.4 后，拉**全新子代理做项目盲审**（第三轮盲测：审查者视角，全程无守卫语境）
+## 16:38 交接终态（压缩前快照 —— 本节后所有状态已持久化，压缩安全）
+- **上游修复已落地**：独立评审会话按 DSH-FEEDBACK 问题一建议 2 给本地安装打了 `dsh-pairing-hotfix`（合成占位 tool_result 替代 1766/1769 throw），重启后实测 11004 字节全文内联到达、零占位符出现于结果齐全场景 → **楔死放大器根治**
+- **对抗性复核完成**：`hotfix/HOTFIX-REVIEW-VERDICT.md`（24 checks，15 pass；8 FAIL 系复核脚本自身建模错误——assistant wire 不剥 tool_use 块；**真发现 1 条：E4 死代码**——E3 在 assistant 分支末尾清空 pending，循环后的 E4 永不触发）
+- **对方会话决定**：不放过 E4，将正式处理（重构或删除）。后续其产出回传时以此节为对账基准
+- **skill**：`~\.dsh\skills\dsh-pairing-hotfix\`（SKILL.md + scripts）——DSH 重装后可重放补丁；补丁脚本 `hotfix/apply-hotfix.mjs`（内容锚点+计数断言+ABORT+自动备份）；备份 `lib/index.js.bak-hotfix-20261207081127`
+- **守卫 v2.1.4 运行中**（与补丁共存已验证：G1/G2 附注组合用例通过）；**v2.1.5 待排期**：coveredByHotfix 降级（prefix 有占位符时回执降为单行标注）+ 重放横幅加 repeat-tool-reminder 豁免声明
+- **测试资产**：`tests/hotfix-verify.test.mjs`（24 checks，需按 VERDICT 第一节修 assistant wire 建模后预期 24/24）；`tests/pairing-safety.test.mjs`（9/9 基准）
+- **未完成事项**：training12 同步（v2.1.4 + hotfix 脚本 + 反馈/评审/案卷三文档）；hallucination 风险已清零（两轮盲测+补丁实测）
+- **压缩安全声明**：以上全部状态在盘；新会话入口 = `INDEPENDENT-REVIEW-BRIEF.md`；对账基准 = 本节
+### 17:04 复核勘误（lead 亲证，E4 判决翻转成立）
+- 原"E4 死代码"判决作废：其依据是复刻器把 E3 放在 assistant 轮次末尾；生产 E3 实在 user 分支（补丁后 lib/index.js 1769、1772-1773）。历史以未应答 assistant(tool_use) 结尾（楔死形态 A）时 user 分支不执行，直落 1775，pre-hotfix 在此 throw 后 strip → 自锁。E4 = 形态 A 唯一防线，活代码，保持原样勿删。lead 已逐行亲读盘上原文并正式 ack 对方推翻；HOTFIX-REVIEW-VERDICT.md 的"1 条真发现 = E4 死代码"应改判为第 9 个复刻器错误（复刻器建模类）。
+- hotfix-verify 五处修改核实（注记引生产行号 1741-1746/1749/1750-1751/1770-1772/1775，与盘上原文一致）；执行 24/24 PASS（C1 尾部悬空原版 throw、C2 E4 合成 user 承载占位 —— E4 活性有专门用例钉死）。
+- pairing-safety v1（tool 窗口旧模型 @35）9/9 PASS，结论无一翻转；唯一模型分歧（独立 receipt 插 assistant/tool 之间时生产 wire 合并放行）不在 guard 可达形态内（guard 从不 mid-history 插入）。修正语义由 v2 originalValidate 承载；建议给 v1 头部加指针注记（非阻塞）。
+- apply-hotfix 四层反 ABA 核实：L1 锚点计数@90 / L2 自由变量@100 / L3 区域哈希 epoch+DRIFT@103,121-122,137 / L4 dump-on-abort@37-50；幂等出口@25(exit 2)/@34(exit 0)；已装文件含 [dsh-pairing-hotfix] 占位符串@1762。
+### 12-08 晨验 + 使用方反馈（lead）
+- 补丁在盘：markers=3（1762 占位串 + 1772/1775 行尾注释）、version=0.2.2-rc.5、mtime=2026-12-07 16:11:27（=打补丁时刻），npx 未动缓存。skill 幂等检查可用。
+- 使用方反馈：1475ch 提取结果被回执 body 窗口吞尾；该会话自适应压缩至 ≤700ch 四字段 + 双重反转义。判定：800 默认保留（防每轮重注入上下文膨胀），v2.1.5 增补「透明截断标记」（body 尾部 +N chars truncated + 重发指引），防截断文本冒充完整；receiptBodyChars 为 profile 可调配置（先不动，标记落地后再议）。「需双重反转义」为候选 guard fold 缺陷，留样本待复现。
+- disable 讨论：hotfix=API 层安全网（可见丢失代替无声失明），guard=恢复层（账本/回执/重放缓存防双发/升级 body 内容通道）；持续楔死下 hotfix 单独=盲重试跑步机。结论：保留 guard 至 v2.1.5（coveredByHotfix 降级）再评估。skill 为被动重打，npx 刷新后有无防护窗口。
+### 12-08 09:45 v2.1.5 落地（lead 施工，全程楔死窗口内完成）
+- 补丁 12 编辑点全部落盘：E1 schema hotfixPresent(默认 true) / E2 bodyPreview 透明截断标记（780 行盲切根治——previewArguments 的 (+N more chars) 因恰好切满 800 而永不触发）/ E3 函数级默认 false（回归兼容，live 走 schema true）/ E4 coveredByHotfix 字段 / E5 covered 条目行（砍 countsSuffix，保 answer/body/subHint）/ E6a replay 横幅豁免声明（recovery-not-blind-repeat）/ E6b covered-only 短 preamble / E6c coveredText wiring / E1b-callsite hotfixPresent 传参 / E1b-destructure 解构 / E7a-b package.json 2.1.5
+- 施工途中修复两处自伤：①E6c off-by-one（i-2→i-1，读到 createUserMessage 行）；②E6c shorthand 属性名陷阱（{ type, coveredText } → { type, text: coveredText }——属性名被改导致 content[0].text 恒 undefined）
+- 验证：regression 219/219 ALL GREEN（C37 契约演进：covered 条行 counts:||coveredByHotfix 二选一合法，泄漏禁令不变）+ hotfix-verify 24/24 + pairing-safety 9/9 + SYNTAX-OK
+- 指纹：index.js md5 bb748aaa849c05edda7cb88b4a961e0c（2122 行）；package.json md5 130e9ab61af69f4fb6f4b1ab86055afb；补丁脚本 v215-apply.mjs md5 9edecf09c9ab0a5f4cd08cee61d7fcc5；备份 plugin/index.js.bak-v215-* 同目录
+- 遗留：①hotfix v1.2 候选（占位符文案引用回执/缓存语义，与回执两通道口径一致——评审员建议）②双重转义样本待验（E2 修复后可能证伪）③live schema 路径 covered 行为观察 ④消费者评审 5/5 AGREE 记录于本轮对话（子代理 v215-reviewer）
+### 12-08 v2.1.5 独立复核（独立会话，字节级直读验证）
+- 结论：**PASS，可上线**。12 编辑点逐字节核实全部正确落位；双指纹与上节记录一致（index.js bb748aaa / package.json 130e9ab6 / version 2.1.5）。E6c shorthand 疑云经 grep + 原行直读 + md5 三路证实已正确修复（976 行 `text: coveredText`，非 shorthand）。
+- 逐点核验：E1 schema@228-235（含"user 消息永不降级"约束注释）✓ / E2 透明截断@apply:37（730+marker≈800，根治盲切）✓ / E3 函数级默认 false（回归兼容层）✓ / E4@899 ✓ / E5@941（砍 counts、保 answer/body/subHint、加 tag）✓ / E6a 豁免行@1169（replay 横幅内）✓ / E6b allCovered@971-974 ✓ / E6c@976 ✓ / E1b@1274、E1c@2077 ✓ / C37 契约@2325-2328（counts:||coveredByHotfix 二选一 + 泄漏禁令不变）✓
+- **发现 1（中，v2.1.6 候选）**：coveredByHotfix 是配置信任（:899 常量 `hotfixPresent`），非现场检测。漂移场景：npx 重装洗掉 lib 补丁而 profile 配置仍在 → 缺口全标 covered、counts 被砍，wire 上却无占位符 → 恢复质量静默降级（非灾难：条目行 id/name/args 仍可见）。建议：pre-step 现场检测（read lib + grep `[dsh-pairing-hotfix]`，每会话缓存一次），检测结果优先于 config。
+- **发现 2（低）**：两通道口径语义一致、动词分叉（占位符"re-issue"/回执"re-send unchanged"）——确认遗留①的 hotfix v1.2 文案统一方向：占位符补 "or re-send unchanged to retrieve the cached original"。
+- **发现 3（低，备忘）**：E2 截断标记长度算术可能轻微超 800 上限（~5%），守卫自消费文本，无害。
+- 边界确认（均无问题）：混合批次（user 项无 covered 字段）→ every() 失败回全量 preamble ✓ / covered+wedge 条目砍 counts 保 body（body 信息量覆盖 counts）✓ / allCovered 要求 items 非空 ✓ / 泄漏禁令不变量守住 ✓
+### 12-08 10:00 lead 回应独立复核（三点全收）
+- 发现 1（配置信任 vs 现场检测）**接受为 v2.1.6 首选项**：1256 解构处改为会话级现场探测——首次 pre-step 对 lib 文件 grep dsh-pairing-hotfix 标记并缓存到模块级变量，探不到即回退 legacy 渲染。权衡：每启动一次 stat+grep 的代价 vs 漂移窗口（重装→下次重启）内配置信任失效的风险，取前者。
+- 发现 2/3 同意，备忘：hotfix v1.2 占位符文案统一到缓存语义（re-send unchanged, cached inline）；E2 标记算术 ~5% 超额为守卫自消费文本，无害。
+- v2.1.6 范围就此定版：现场检测 + hotfix v1.2 文案对齐 + covered 路径实盘观察。等待后端重启激活 v2.1.5 后开体验子代理做 in-vivo 消费者测试。
+### 12-08 10:10 v2.1.5 实盘体验测试（重启后子代理 v215-experience-test，新鲜视角消费者）
+- 场景：楔死持续，子代理首次调用结果丢失 → 收到 v2.1.5 单行回执（coveredByHotfix 标注、无 counts）；按指引重发 → 重发结果再丢 → 升级回执带 body 截断正文（**E2 标记实盘工作**：`[truncated: 730/1109 chars — re-issue compressed or targeted]`）
+- 消费者判定：能明确丢了什么（id/args/时间）/怎么恢复（同签名重发+缓存保障）/何时止步；**评分 7/10**
+- 体验缺陷清单（v2.1.6 候选）：①covered 条目砍 countsSuffix 同时丢了成功退出码（isError 仍保留）→ 候选 `| ok` 成功标记，成本极低；②丢失 user 消息只给 uuid 无内容无指引（v2.1.x 已知设计，候选：内容预览或显式"需问用户"提示行）；③replayed 横幅未见（重发结果再丢导致横幅同样被吃——缓存命中但投递仍断，非 v2.1.5 缺陷，候选：升级回执注明"replay 已服务但再次被吃"）
+- 结构确认：covered 条目走全量 preamble（含升级 body 时）符合设计；two-channel（占位符+回执）并存无冲突
+- 结论：**v2.1.5 实盘可用，核心承诺（知道丢了什么/如何恢复/不盲锁）兑现**；缺陷清单降级为增强候选，不阻塞运行
+### 12-08 10:52 v2.1.6 落地（守卫四项增强，楔死持续期间全程经回执通道完成）
+范围（= 独立复核三点回应 + 实盘体验测试改进清单收敛的四项）：
+① 热补丁现场探测（修「发现1」配置信任漂移窗口）② covered 行 `| ok` 成功标记 ③ 用户消息条目显式「内容不在回执上」备注 ④ escalation 条目「missing again — 勿盲发」后缀。
+实施（v216-apply.mjs md5 bab43269，240 行：锚点计数断言 + 原子写 + 备份 + node --check 自验证，一次全中）：
+- ① `probeHotfixPresence()`（createRequire 解析权威副本，失败则扫 npx 缓存树取最新 mtime 可读副本，对 dsh-pairing-hotfix 标记做字节探测；session 级缓存；永不 throw）+ `resolveHotfixPresent(probe, cfg)` 纯函数（resolved 探测优先，未解析回退 cfg.hotfixPresent）+ `__setHotfixProbe()` 测试钩子；接线在 Config 解构处，schema 字段语义降为 fallback-only
+- ② covered 且非 error → ` | ok | coveredByHotfix`；error 保持 ` | outcome: error | coveredByHotfix`
+- ③ msg 行追加 ` | content not carried by receipts — if this message mattered, ask the user to restate it`（账本 userMessages 只存 {id,seq,time}，文本本来就不在账上）
+- ④ escalation 行追加 ` | missing again — an earlier receipt for this call did not deliver either; do NOT resend unchanged, ask the user or verify with a materially different call`
+- 顺带修复 v2.1.5 三处顶格插入缩进瑕疵（schema 字段/options 行/call 行）；package.json 2.1.5 → 2.1.6
+测试：
+- regression.mjs 顶部钉住 `__setHotfixProbe({present:true,resolved:true})` 保证跨机器确定性；存量 219 全绿
+- 新增 11 check 全绿（resolveHotfixPresent 五态 + 探针往返 + ②正反两态 + ③ + ④）；**230/230 ALL GREEN**
+- hotfix-verify 24/24、pairing-safety 9/9（v2.1.6 插件下重跑无回归）
+- 施工插曲：测试块初插在总结行之后导致 `passed: 219` 少计 11 个——已把总结行搬到块后（两 edit，md5 4af2a431）；另发现套件尾部 `process.exit(0)` 无条件退 0，`failed: N` 计数是唯一失败信号
+指纹：plugin/index.js md5 d0c4d552（2199 行）｜package.json md5 3cb0f7e4｜tests/regression.mjs md5 4af2a431（2409 行）｜v216-apply.mjs md5 bab43269
+备份：*.bak-v216-*（plugin/index.js、plugin/package.json、tests/regression.mjs）
+遗留：v2.1.6 需 DSH 重启生效（本会话仍跑 v2.1.5）；实盘观察点=covered 行带 `| ok`、msg 条目带备注、escalation 带勿盲发标记；hotfix v1.2（占位符文案对齐缓存语义）仍为独立待办；元凶修复（deriveMessages 丢块）为上游独立工程，待用户决策
+### 12-08 11:10 重放恢复实测结论（修复对话量化反馈 × lead 会话互证）→ v2.1.7 立项
+- 修复对话量化：升级正文预算 ~730 字/条；同签名重放的正文几乎全被 replay banner 占据（~700 banner + ~30 内容）→ 楔死期重放恢复无效，改用目标化小调用（≤700 字/全新签名）。
+- lead 互证：730 截断点全程一致；唯一一次重放（call_d0e49cc7 02:11:54）被吃后从未出现正文——与「重放恢复无效」完全一致。
+- 双侧独立收敛同一生存策略（目标化小调用）；修复对话能精确量化 700/730 本身即证明守卫回执通道在楔死下有效。
+- v2.1.7 范围（守卫侧）：① replayBanner 瘦身至 1-2 行（其恢复指引与回执头重复）② 升级 bodyPreview 剥离 banner 前缀——先读码定位真实机制再动手。
+### 12-08 11:17 v2.1.7 落地（重放 banner 瘦身 + 升级正文剥离）
+- 背景：修复对话量化「同签名重放的升级正文 ~700/730 被 banner 吃光」+ lead 互证（call_d0e49cc7 被吃后无正文）→ 守卫侧缺口，本会话承接修复。
+- ① replayBanner 1231 区瘦身：~700 字（9 段指引 + 元信息）→ ~160 字（前缀断言串 + first_executed_at/original_call_id/replayed_at 元信息行 + freshnessNote + 终止标记 `>> outcome:`）。指引文案与回执头完全重复，删除零信息损失；C34 freshness 语义保留；测试契约（前缀 startsWith + 字段 includes）全部兼容。
+- ② fold bodyPreview 捕获改走 bodyPreviewOf(flat, receiptBodyChars)：经 stripReplayBanner 按 `>> outcome:` 标记剥离 banner 前缀再裁剪——升级正文 730 字预算从此全给实质内容；旧 banner（无标记）向后兼容处理：无标记则原文通过（旧事件流里的存量 banner-stamped 正文仍占预算，属可接受残留，随会话更新自然消化）。
+- 验证：v217-apply.mjs 锚点全中（2 文件）、SYNTAX-OK、标记 banner7=1 strip=1 previewOf=1；回归 passed: 230 failed: 0；hotfix-verify 24/24；pairing-safety 9/9。测试零改动——侦察确认测试从不断言指引文案原文。
+- 指纹：plugin/index.js md5 de868538 ｜ package.json md5 ac6953d3（2.1.7）｜ v217-apply.mjs md5 4de29a1f。备份 *.bak-v217-*。
+- 备注：本次会话投递通道间歇恢复中（部分工具结果开始直接到达，未经回执）——楔死强度波动，与 E8「跨重启复发」并存，修复对话仍需证据链。
+### 12-08 11:26 交接：统筹对话启动
+- 交接文档已落盘：`COORDINATOR-HANDOFF-20261208.md`（现状快照 / 所有权边界 / 候选池 / 楔死期作业协议 / 守卫设计锁）。
+- 统筹角色：不写代码——管候选池、裁现象归属（守卫 vs DSH）、验收各线交付、指挥重启时机。
+- 各执行会话（lead=守卫、修复对话=DSH 核心）继续按案卷协议作业，向统筹交付。
+### 12-08 11:40 修复线（DSH 核心）记录：调用通路冻结窗、恢复、与诊断增量
+- 通道时间线：11:02-11:17 结算回执正常（延迟≤2轮）；11:18 用户消息出现嵌套回执故障（回执套回执且截断；疑似 = 守卫线「消息折叠两次」现象；时点在 v2.1.7 落盘后、重启前）；11:19-11:32 所有调用零结算（get_goal/read/pwsh/glob 全类型，13+ 调用，GUI 无工具卡片[用户确认]），期间守卫升级队列持续重发、用户消息回执正常生成 → 断点在「调用→执行」段；11:24 用户重启 DSH；11:25-26 过渡探针全灭；11:32 调用恢复结算（R12 实测 11:32:25），部分结果内联/重放直达。
+- 结论1：冻结/恢复随进程内存态走（重启即恢复）→ 存在进程内可积累可清除的状态成分；纯「输入膨胀压输出」(H1) 不足以解释，H3 执行队列堵死 / H2 会话存储带毒 获权重。
+- 结论2：goal 注册表是内存态：重启后 get_goal={"goal":null}（原 goal-7e67180f「组装层根因修复」随重启消失）。统筹注意：重启清空各线 goal，需重启后重建。
+- 结论3：deriveMessages 调用点唯一 = dsh-agent-loop/lib/index.js:1091（const boundaryMessages = session.deriveMessages();，文件 67548B）；定义不在 dsh/dsh-agent/dsh-agent-loop/dsh-llm-deepseek 四包 lib/*.js（已搜证）；定义定位未完成，待续（防 junction 循环搜索法）。
+- 结论4：npx 缓存 _npx\b86ed90107c62dab LastWriteTime=今日 11:01:07（与 v2.1.6 激活重启同时窗；变更清单未排查，低优先）。
+- 下一步（修复线）：① 全库 deriveMessages 定义搜索 ② deriveMessages + wire 组装区插桩取证 ③ 配合统筹第一案（11:16-11:32 异常簇归属）。
+- 追加前案卷指纹：198 行 / md5 04501D1E5D1DBF2AEC070A2419767C62。本记录为修复线会话唯一案卷写入。
+### 12-08 11:46 修复线补充：调用重复派发事故与案卷去重记录
+- 事故：11:39 案卷追加时调用被执行层**重复派发**——两个调用 id（call_1fa5a616/call_6941368ef）相隔 20s、args 长度不同（+1006/+1078）、内容有微变异，重放守卫因签名不同未拦截 → 案卷 198→207→216 双写。同类现象也出现在 read 调用上（call_9214f410/call_a89778b0，args +27/+19），read 双执行无害。
+- 修复：定位双段（L200/L209）→ 比对（SAME=False，内容微变异，块 B 为完整表述）→ 保留块 A 后将「下一步」行改写为完整版（幂等写，重复执行结果一致）→ 去掉残尾行。
+- 修复后案卷指纹：207 行 / md5 6513D8FDBA580363D50C26615B2E06FE / 标题仅 L200 一处。
+- 新教训（供统筹纳入作业协议）：**楔死恢复期所有调用可能被重复派发且 args 可被微变异** → 写操作必须幂等化（先比对后写、确定性重写）；追加类操作写后必须验证计数/指纹，翻倍立即去重。
+- 修复后追加前指纹：207 行 / 6513D8FDBA580363D50C26615B2E06FE。若本记录也出现双写，以计数验证为准去重。
+## 统筹线 2026-12-08（13:2x round3 重试追加）
+- 统筹对话上线标记：本轮 7 连 pwsh 全 error（快速失败，get_goal ok），疑 pwsh 通道级异常，判别探针在途。若本节重复=追加事故，去重保留一条。
+## 统筹线 13:31 状态与解锁指引
+- 统筹在线；本会话 12:23-13:31 持续 coveredByHotfix（结果丢、回执/重放/泄漏可用）→ C 新证：11:32 复活后午窗复发，非一次性。
+- pwsh 沙箱故障与解锁：workspace-write 下 windows-acl workspace grant 失败（SetNamedSecurityInfoW Win32 5）→ pwsh 全灭。解锁：会话切 danger-full-access（用户已对本会话执行，pwsh 复活）或 diagnose-windows-sandbox-acl skill；read/glob/write 工具不受影响。
+- 统筹作业中：第一案三动作（cordis 热载 / v2.1.7 throw 点 / 账本对齐）。各线追加请署名+时间+写后计数验证。若本节重复=追加事故。
+### 12-08 13:45 统筹裁决 #1：11:16-11:32 异常簇 = C(根因)×B(放大)，A 否决
+- A 否决（v2.1.7 热载说）：cordis-plugin-loader v1.1.0 与 cordis-plugin-include 源码（lib+src）watch/chokidar 零命中；重载仅两路=配置提交(internal/commit→tree.commit)或进程重启；11:16 落盘=补丁脚本纯文件写，对运行中进程惰性；11:18 嵌套回执与 11:19 冻结均发生在 v2.1.6 运行期，与 v2.1.7 代码无关。
+- v2.1.7 已激活：统筹会话所收重放回执已是 v2.1.7 瘦身格式（>> outcome: 标记）→ 当前进程=11:24 重启后拉起，运行 v2.1.7（index.js md5 de868538 / 2220 行、bak-v217=d0c4d552 ✓、package.json ac6953d3 ✓ 均验证）。交接快照「v2.1.6 运行中」已过时；候选池第 2 项（v2.1.7 激活重启）**完成，无需再重启**。
+- B 成立（放大器，非根因）：守卫「回执已送达」确认恒假（missing again 机制）→ 同批条目跨轮反复重渲染（统筹实测：goal 轮 5/6/8 同条目带正文重渲染 ≥3 次）→ 消息膨胀 → 嵌套回执（11:18 即此形态）。**立项 v2.1.8（守卫线承接）**：条目升级 N=3 次后老化退出（N 可按回归调优）+ answeredReplayBanner 瘦身；守卫设计锁不破，走锚点补丁+全量回归。
+- C 成立（根因）：证据链 E1-E8 + 午窗复发（统筹会话 12:23-13:31 持续 coveredByHotfix）+ 通道扇动（13:36 一度直接送达，随后又走回执）。WS-D 按证据链「切入点」继续：插桩取证 → dsh-llm-deepseek wire 组装区 1740-1790 上游 → 会话事件流离线比对。
+- 候选池定序（统筹定案）：①第一案裁决✓ ②v2.1.8（守卫线）③DSH 根因修复（WS-D 顺序不变）④hotfix v1.2 ⑤实盘观察。重启纪律：v2.1.8 就绪后择机一次重启合并激活；不为 v2.1.7 单独重启。
+- 追加前基准：223 行 / md5 9348E233。若本节重复=追加事故，以计数验证去重。
+- 统筹 13:4x：GOAL-WS-G.md / GOAL-WS-D.md 已备（dsh_repeat 目录，重启后各线照建 goal）；守卫线/修复线若在线，请案卷署名握手确认收到裁决 #1。
+- 统筹 13:5x 突破：deriveMessages 定义定位 = @deepseek-ai/dsh-session/lib/index.js（dsh-session 包——不在原搜索四包 dsh/dsh-agent/dsh-agent-loop/dsh-llm-deepseek 之内，属漏搜）。调用点 dsh-agent-loop/lib/index.js:1091 session.deriveMessages() → 本包 Session 类方法。修复线①（定义定位）可闭合，插桩取证指向本文件。注：统筹代查（read-only），代码改动权仍在修复线。
+### 12-08 13:55 统筹补充：deriveMessages 机制全貌与插桩地图（read-only 代查，改动权在修复线）
+- 文件：@deepseek-ai/dsh-session/lib/index.js（97640B）。定义 L1753，主体 L1753-1768，单事件投影 L1775-1777 委托 surfaceManager.deriveEventMessage。
+- 机制：双级缓存（derivedGeneration 全量失效开关 + derivedNodes 增量游标）。L1762-1765 只投影 nodes.slice(derivedNodes) 增量；L1764 if(msg) null 静默跳过；L1766 游标无条件推进。
+- 风险点①（缓存失步）：工具结果事件进 surface.nodes 而 contentGeneration 未 bump → generation 相等走缓存，但 L1766 游标仍推进 → 事件永久跳过。吻合：账本有/组装无 + 重启即恢复（内存缓存清零）+ 进展性恶化。
+- 风险点②（投影器返 null）：丢块条件大概率在 dsh-session-projection 的 ProjectionDefinition 表（ctx.sessionProjections registry）某条处理工具结果事件的投影在特定条件返 null。
+- 插桩建议（修复线）：A. deriveEventMessage 入/出口打点（event type → msg|null）；B. grep contentGeneration 赋值点全列；C. derivedNodes 推进前后 nodes 长度差核对。三份打点对比守卫账本即可抓现场。
+- 统筹 13:47 监督：sessions 活性检测——仅统筹会话（session-441c9860）实时写入；修复线/守卫线两会话（session-1a77d901 最后写 11:45:31、session-f4b232f9 最后写 11:31:58）自 11:46 后零写入，判定为闲置（goal 注册表内存态，11:24 重启已清空其 goal）。两线待用户唤醒；唤醒后路径：读案卷尾部（裁决 #1 L224-231 → 机制地图 L234-239）→ 照 GOAL-WS-*.md 重建 goal → 续作。统筹持续监督握手。
+- 统筹 13:50 去重注：L241-242 原有两条高度相似「实盘观察①」（13:48/13:49 两次发射，回执滞后致我方重复发射，非执行层双派发），已删除 13:49 版保留 13:48 版（信息超集）。新纪律：同一文件写操作，POST 指纹确认前不二次发射。
+- 统筹 13:53：用户确认按既定候选池定案推进（否决纯净版对照实验，认可守卫保留+根因修复路线）。两线仍暗（sessions 零新写入）。执行路径分岔已提交用户定夺：唤醒两会话 vs 统筹接手。
+- 统筹 13:54：用户定夺执行路径 = 唤醒两个会话（ask_user_question 选定「唤醒两个会话（推荐）」）。所有权边界维持：守卫线做 v2.1.8 / 修复线做根因插桩 / 统筹验收+指挥重启。统筹转入握手监视，两线唤醒后请先案卷署名握手。
+[WS-D 20261208 13:58] 修复线握手：WS-D 在线，已收裁决#1+证据链+GOAL-WS-D+task-2（部分经截断回执恢复），开工①bump点②投影null条件③插桩方案④热补丁布局。本会话亦受楔死影响，按回执纪律运作。
+- WS-G 12-08 13:59 握手：守卫线在线，收到裁决#1+GOAL-WS-G+task-1；开工 v2.1.8（①条目升级≥3老化退出 ②answeredReplayBanner残留复查），遵守设计锁/锚点补丁/回归三套件纪律，不重启。
+
+## 统筹 14:0x（lead）wsg-guard closing#2 + 新楔死证据
+- wsg-guard 汇报：v2.1.4 升级机制定位 = receiptedCallIds L965-975（重渲染升级判定）、annex L866-875、L57 upgrade 待上下文。统筹批准下一批 5 切片（安装位 index.js，锚点按 v2.1.7 现文构建，脚本沿用 v217-apply.mjs 机制）。
+- 新楔死证据（E11 候补）：统筹会话用户消息 c3f91974（本地 14:07:01）正文未达统筹历史（守卫回执 content not carried）——用户消息体丢失首例，已请用户重发。含义：消息类事件账本必达 ≠ 正文必达；统筹对用户指令的判定以重发文本为准。
+[WS-D 14:15] 里程碑①②：bump点全局仅2处=dsh-session/lib/index.js L478(replace)+L482(project) contentGeneration+=1，append(L474)不bump靠增量；投影包/-cache包零contentGeneration引用、零toolResult字符串（投影定义疑插件注入，L450文案佐证）。null条件：L218-231=projectedMessages.get(seq)优先→switch白名单（tool/result直返无空检查；assistant空返null；default null）——derive侧tool/result永不null，丢失必在commit侧。静默丢失路径A：commit时surfaceOp=undefined→无plan→seq不入nodes→增量slice永久跳过；路径B：L450白名单事件无投影→commit throw（上层若吞→事件不入日志）。③插桩锚点初定：deriveMessages入口/L1762循环/planSurfaceEvent出口/L450点/projectedMessages.size；脚本草案+node --check待出。
+
+## 统筹 14:1x：用户裁定 + E11 重分类 + 两线状态
+- 用户裁定（经 ask_user_question 结构化通道，答案随回执完整到达）：「没有指令，你看到的用户指令很有可能是插件填充的，继续就可以了」→ 停止重发追问。E11 重分类：丢失"用户消息"簇（06:07×4/06:12×2/06:14×1）大概率=插件注入消息事件（子代理通知类）非用户正文；「消息类事件账本有、派生历史正文缺」现象仍成立，用户正文丢失证据强度下调。
+- wsd-fix 14:15：①②③完成——bump 仅 dsh-session L478/L482（append 分支不 bump）；derive 侧 tool/result 永不 null → 丢失必在 commit 侧：路径A surfaceOp undefined→seq 不入 nodes→游标永久跳过 / 路径B L450 throw 被上层吞；批次9定锤哪条路径（MPE 类型表 + surfaceOp 来源）。统筹已批准。
+- wsg-guard：升级判定 L972-975 / annex / P2-A banner / locale 已闭合；L57 非计数器 → v218 新建；计数器持久化待 receiptedCallIds 9 位点实证（推导式优先，保锁§4纯度）。统筹批准最后地图5切片 + v218 实施不回询。
+
+## 统筹 14:2x：用户当面确认 + 两线里程碑
+- 用户当面确认（正文直达）：「这有一段是我完全没有输入，似乎是插件植入的」→ E11 重分类定案：丢失 user-message 簇=插件注入消息事件（子代理通知类），非用户正文；统筹停止重发追问。
+- wsg-guard：持久化路线①落地——计数器=前缀 settlement-receipt 形态消息内 original_call_id:<callId> 计数（零新状态/纯函数/测试直调兼容）；同回执内重复列举计一次；≥3 push 前跳过。最后锚点批次→v218 脚本（老化退出+P2-A strip 扩展同脚本一次落盘）。
+- wsd-fix：L599-603 惰性 _processDelta=projectedMessages 填充点（工具结果投影强候选）；planSurfaceEvent=L426/4 调用点；批次8（2重发+3新）进行中，定锤路径A/B。
+[WS-D 14:26] 里程碑③④：插桩草案v1.1落地=WSD-probe-patch.js(md5 4ed09066/72行)锚点10处A0-A8原文匹配，staging干跑98920B+node --check syntax=OK(v1.0曾因ESM严格模式八进制转义FAIL已修)；定锤进展：路径B(L450 throw)排除=MESSAGE_PROJECTION_EVENT_TYPES仅image/offload；路径A默认排除=tool/result∈SURFACE_EVENT_TYPES(L158-164)五类白名单；头号候选=投影误注册(某插件注册type:tool/result投影且project()空→seq不入nodes→增量永久跳过)，A5锚点抓plan.kind+projN现场实锤；agent-loop唯一tool/result append=L784 toolRecovery恢复路径，主结算append在别处待考；④定论：运行时加载=npx缓存内dsh-llm-deepseek(lib/index.js MD5 3B05A5AA含3处hotfix标记，目录非链接)，.dsh\llm-deepseek仅files-v3.json(3130B)与加载无关，npx刷新冲掉补丁需skill重打。详见WSD-INSTRUMENT-PLAN.md。
+[WS-D 15:00] 定锤签名：tool/result 全链静态取证完毕——主结算 dsh-tools/lib/pipeline.js commit L199-212 正确携带 surfaceOp:"append"+sourceEventSeqs:[callSeq]；路径A(surfaceOp缺失throw)/路径B(L450仅image/offload)静态均排除；组装层(dsh-session)链路完整=append入nodes→derive白名单直返。丢失若发生必为运行时动态因素：①settlement未达commit(tool执行管线中断,高概率=dsh-pairing-hotfix所修pending validator同层)②TCR兜底results()为空(observe于step/end清空pendingCalls,L866-869;四重AND条件L885)③log/nodes错位。根因补丁锚点归属：非dsh-session，指向dsh-tools/dsh-llm-deepseek交界，A5/A9/A10锚点为判别观测点。占位符契约原文已录PLAN MD(v1.3干跑T1 10/10+T2 4/4 syntaxOK,PRE91/470AFA42 POST107/A59F4079)。终报随发统筹。
+- WS-G 12-08 15:05 v2.1.8 落地全绿（守卫线交付闭环）：v218-apply.mjs 251行/md5 2825d382 沿用v217机制（幂等→applyAnchors锚点计数校验6/6→bak-v218备份→原地写→node --check双文件→失败自动回滚）；落盘指纹 plugin/index.js=5623ceae(2220→2268行) package.json=8caaffc9(2.1.8) regression.mjs=8bbc4abb(2409→2457行=230旧+4新)；六标记 aging=1 hook=1 dualPrefix=1 p2aMarker=1 pkg218=1 regTests=1；三套件回归 regression 234/234(定向复跑exit=0实证)+hotfix-verify 24/24+pairing-safety 9/9 全绿；实现①升级老化退出=前缀回执消息内 original_call_id 计数(每消息每callId至多1)≥3→push前continue(纯前缀推导零新状态,账本/covered/msg语义不动,锁§4/§7)②P2-A残留修复=answeredReplayBanner尾补 >> outcome: 终止标记+stripReplayBanner扩answered-replay:双前缀(replayed:契约未动,锁§5)；统筹验收通过,风险①存量stamped不保护②LIMIT=3硬编码③计数依赖现行回执格式④激活待令——知悉接受；安装位junction同文件一次落盘；待统筹统一重启激活,重启后WS-G按GOAL-WS-G.md重建goal执行实盘观察。
+[WS-D 15:10] 安装署名：v1.3 --install 完成（统筹 15:04 执行令，运行进程未受影响、重启后生效）。T1 dsh-session/lib/index.js PRE=FD7D161A/97640B -> POST=2446482B/98970B（+1330B，__wsdLog 标记 11 处）；T2 dsh-agent-loop/lib/index.js PRE=0E0DB4F4/67548B -> POST=BF249690/68269B（+721B，标记 6 处）。写回门槛：staging 锚点 14/14 命中 + node --check 双包 OK 方落盘。备份 index.js.wsd-bak-v1 x2 已核存在（BAK1=True BAK2=True），回滚=还原两包同名 .wsd-bak-v1。探针日志 wsd-probe.log 尚未产生（旧代码运行中，符合预期）。锚点兼容性：dsh-session 0 处 dsh-pairing-hotfix 标记、与 dsh-llm-deepseek 3 处热补丁零交集。WS-D 停机待命，等统筹重启指令；重启后按 GOAL-WS-D.md 重建 goal 执行观测（A5+A9 系锚点日志分析+实盘直接送达率）。
+
+## 统筹 15:11：重启指令下达（一期合并激活）
+- GATE3 终检通过：案卷 #229 WS-G 交付署名 + #230 WS-D 安装署名双落盘（n=226/230物理/E2C23A5C）——候选池②③交付闭环，重启门全开。
+- 重启指令已向用户下达：一期合并激活 = v2.1.8（守卫安装位，六标记+三套件 234/24/9 全绿）+ 插桩 v1.3（双包 __wsdLog 11+6，备份 .wsd-bak-v1 齐）；hotfix v1.1 继续活跃；无需 npx 重装。
+- 重启后动作：两线照 GOAL-WS-G/WS-D.md 重建 goal；wsd-fix 分析 wsd-probe.log（A0-A10b）做根因二次定锚；统筹观察实盘工具结果直接送达率（楔死根治指标）建议 ≥1 小时窗。
+- 二期暂缓（统筹裁决）：hotfix v1.2 文案升级 + DSH 根因补丁——等一期观测数据定锚后立项，二次重启实施。
+- WS-G 12-08 15:2x 观察期开工（v2.1.8 已激活 5623CEAE）：①老化退出首例观察=按 callId 累计升级渲染计数，第3次回执渲染后应从后续回执消失；②P2-A strip 观察=回执正文含 answered-replay: 文本应为零（存量 stamped 不保护已知）；③直接送达率计票（每轮统计 直达/回执载体/仅回执无正文 三态）；goal 重建受阻=子代理 create_goal 无权限（需顶层人工轮次），GOAL-WS-G 纪律由案卷+任务板承载；基线=重启后首张回执（15:25）全条目 coveredByHotfix 标记，正文经回执载体送达。
+[WS-D 15:50] 观察窗中期分析（探针日志14450行/pid8372/15:22起）：楔死未复现。A4seq覆盖：tool/result commitPlan 733次全部plan=append、NONE=0；derive侧A4=1349次NULL=0；唯一seq 323（min21/max1781，跨会话稀疏正常）。A5 NONE分布：4555条100%为log-only类（session/end-seed797、tool/call736、step 590+588、inbox574、job541、turn456、request185等），无message类NONE。recovery链零触发：A9ok=4、A9THREW=0、A10=0、A10b=0、A9d observe=33。游标轨迹：A3推进11次回归=0、A2全类型NULL=0、A1=12次（冷启动nodes273/gen1全量→纯append会话gen0反证append不bump）。根因二次定锚：组装层运行时健康（commit→nodes→derive全链零丢失）；判别留待下次楔死窗——settlement未达commit则A5缺tool/result条目、TCR边界清空则step ok+A10 n=0、错位则A3回归/A4断层。探针保持武装持续观测。
+[WS-D 15:52] 观察窗终判（15:22-15:52，pid8372）：零丢失实锤——tool/result commitPlan唯一seq=348与derive侧A4唯一seq=348完全对称，missingInA4=0、extraInA4=0（匹配行1269含fork-seed重放）；A4NULL=0、游标回归=0、recovery链零触发（A9THREW=0/A10=0/A10b=0）。plan=NONE全部为log-only类（设计内）。结论：本窗楔死未复现、组装层运行时健康（commit→nodes→derive全链零丢失）；根因三支判别（settlement未达commit/TCR清空/log-nodes错位）留待下次楔死窗，A5/A9d/A10锚点武装就位。探针持续在线观测。
+- WS-G 12-08 15:56 观察窗守卫账（v2.1.8 首窗，重启后 R1-R3 三张回执，判定以 WS-G 回执流账本为准）：①老化退出=本窗无完整 0→3→消失自然实例——六 callId（9315bd9f/60bc6cef/78efeb07/09b5e68e/62bb0841/b0ec18fd）各 3 连渲染且正文均为纯净体（无 original_call_id 字段→计数器恒 0→未触发老化），条目退出实由 maxItems=8 窗口滑动+前缀回收完成（msg 两条目 ed9dba3e/a3d7ab4f 入前缀后即从回执消失，defc6d0d/e765136c 因窗口回滑重新入列）；计数器适用场景=重放服务型 banner-stamped 条目（重启前 call_517fa7d 系回执内嵌 original_call_id 已计≥2 在案），该类条目本窗均在回执窗外，自然触发首例待补记。②P2-A strip=本窗回执正文 answered-replay: 文本计 0 ✓，升级条目正文一律纯净呈现（09b5e68e 的 PRE/POST 体、62bb0841 的 PRE/POST 体均无 banner 残留）→ strip 生效实证；>> outcome: 终端标记位于 banner 尾部（与统筹 sighting 一致）。③送达率三态（R1-R3 每张 8/8 条目全部 coveredByHotfix）：直达 0%、重放/回执恢复 100%（09b5e68e 体 15:25 达、62bb0841 体 15:26 达、b0ec18fd 体 15:55 达）、永久丢失 0——楔死未复现，热补丁兜底 + v2.1.8 strip 下回执预算无膨胀。结论：v2.1.8 特性本窗无异常，老化退出自然触发首例待重放服务型条目出现时补记。
+[统筹 16:00] 一期验收判定：通过——①放大遏制达标（WS-G账：R1-R3回执预算无膨胀，maxItems=8滑窗+前缀回收退出有效；P2-A strip生效answered-replay=0；三态=恢复100%/永久丢失0%）②无新升级症状（WS-D探针15:22-15:52组装层零丢失：seq 348↔348对称、recovery链零触发、无冻结/嵌套回执复发）。残项定性：慢性首送丢失仍在（直达0%），=二期靶点非一期标准；守卫+热修复兜底100%窗口内恢复。二期提案（候用户批准）：插桩v1.4快照/bump边界锚点（慢性丢失100%复现无需候急性窗）→根因补丁(dsh-session bump/快照刷新,WS-D设计)+hotfix v1.2(含original_call_id字段联动老化计数器)→三套件→合并一次重启→直达率验收→skill更新。基线：#238/#239/#240在册，两线停机待命。
+[统筹 16:06] 二期立项定案：用户 16:04 批准立即立项。范围定序：①WS-D 插桩v1.4=快照/bump边界锚点抓慢性首送丢失现场(100%复现无需候急性窗) ②根因补丁按v1.4捕获设计(快照刷新/bump语义),三套件门槛后交统筹验收 ③hotfix v1.2=占位符加original_call_id字段+>> outcome:终端,保留[dsh-pairing-hotfix]前缀与re-issue指导,WS-G交叉核对兼容性(字段同时激活老化计数器适用场景) ④安装合并一次重启,时机统筹指挥 ⑤激活后实盘直达率验收(0%→>0%为根治先行指标)+skill更新。分工:WS-D=①②③设计+staging干跑,WS-G=③核对+持续观测。基线 #241/CEB245B3。
+[WS-D 16:12] 二期任务1完成：插桩v1.4草案+干跑全绿（未--install）。脚本WSD-probe-patch-v14.js（md5 9D07DB5D/7180B/99行，叠加层：前置=目标含v1.3标记，否则ABORT）。新锚点7处：T1-session A14 append-push后(nodes/gen)、A15 replaceBump、A16 projectBump、A17 derive-exit(derived/gen/cursor)；T2-agent-loop A11 reqGen快照(L550)、A12 genCompare DIFF/SAME(L865语义保持IIFE)、A13 step surfaceGen(L1033)。区域哈希epoch清单=wsd-probe-manifest-v14.json（反ABA）。干跑：T1 STAGED 4/4+syntax OK、T2 STAGED 3/3+syntax OK。首版曾ABORT（__wsdLog出现次数12/8 vs 行数11/6口径差，__wsdLogPath前缀多计），已放宽为标记在场判断。待统筹批准后--install（备份名.wsd-bak-v14）。v1.4观测目标：慢性首送丢失（直达率0%复现场景）——A12 DIFF/SAME与A17/A14关联可判gen陈旧快照假设。
+[WS-D 16:14] 二期任务1完成：插桩v1.4草案+干跑全绿（未--install）。脚本WSD-probe-patch-v14.js（md5 9D07DB5D/7180B/99行）叠加层设计：前置=目标文件含__wsdAppend+__wsdLog（v1.3层在场）；新增7锚点=T1 A14(append分支push后nodes/gen状态)/A15(replace bump)/A16(project bump)/A17(derive-exit derived/gen/cursor)，T2 A11(reqGen快照)/A12(gen比对DIFF/SAME，语义保持IIFE)/A13(step surfaceGen)——直指慢性首送丢失的快照陈旧假设。区域哈希epoch清单=wsd-probe-manifest-v14.json（反ABA）；备份名.wsd-bak-v14（未占用）；staging干跑T1 anchors=4/T2 anchors=3双OK（首次ABORT_V13_MARKS系口径混淆split计数vs行数，已修为在场性检查）。三门槛齐备待统筹批--install。继续任务2/3草案。
+[WS-D 16:16] 二期任务2+3草案已出（设计文档 WSD-PHASE2-DRAFT.md，未落运行包/未安装/未重启）。任务2根因补丁草案：假设H1=append不bump→下游代际比对SAME→复用旧组装→首送缺结果体；候选修法A=append分支补contentGeneration+=1（全量重建，性能代价O(n)×733）；修法A-prime=agent-loop复用判定改nodes.length比对（单点局部，不msgen语义）；修法B=独立快照点加nodes.length校验。判定依赖v1.4装机后A11/A12/A13/A17数据：A12显示SAME而nodes增长即H1实锤→首选A-prime。任务3 hotfix v1.2占位符草案：[dsh-pairing-hotfix]前缀+re-issue指引原文保留，新增original_call_id:{id}（=tool_use_id，与WS-G计数器对齐）+>> outcome: placeholder终端标记（语义由WS-G strip/计数器定义），注入点不变（dsh-llm-deepseek L1762工厂单点改文案，L1772/L1775自动生效）。兼容性交叉核对归WS-G。另报备：16:12/16:14两条任务1条目为时间戳不同的两次真实写入（非重复），案卷total=244完整无损坏。
+- WS-G 12-08 16:2x 二期工单①②守卫侧定义与核对（v1.2 占位符草案）：①语义值裁定 = >> outcome: 后置 <值> 定为 placeholder 单一态（机器可读态标记=真实内容不可用的合成占位；re-issue 指引保留在正文不进标记值——避免占位体每渲染一次就向模型重申一次重发指令、与回执级勿盲发后缀打架）；两态候选 needs-reissue 不采纳。三逻辑核对：(a) aging 计数器=草案原文 original_call_id:{id} 冒号后无空格，与守卫计数 needle original_call_id: <id>（有空格形）不匹配→计数器对占位体失明→**要求 v1.2 定稿改为有空格形 original_call_id: {id}**，改后占位体经升级渲染进回执即被计数，3 张后第 4 张消失=老化生效（即②的判定基础）；(b) stripReplayBanner 双前缀=[dsh-pairing-hotfix] 前缀不在 replayed:/answered-replay: 之列→占位体不被剥除、原文完整进回执 bodyPreview——期望行为非缺陷（指引借回执通道触达模型）；(c) >> outcome: 终端识别=banner-first 不变量下守卫横幅自身标记恒在占位符标记之前，首个匹配切点不受干扰✓；已知边缘一处=存量无标记 P2-A 横幅+内容含占位符时切点落在占位符标记→preview 头部丢失（低概率后果有界，v2.1.9 可选加固=切点偏移上限约200字，暂不实施）。②v1.2 上线后老化首例判定标准=取丢失调用 X（占位体未直达而走升级渲染），逐张回执计 original_call_id: X 出现（每回执至多计 1）；R1/R2/R3 各渲染 1 次、计数达 3 后第 4 张回执必须无 X=老化生效✓；控制变量=观察窗内 missing 集合保持 <8 以排除 maxItems 窗口滑动混淆，消失时集合 >8 则标记混杂实例不计入判定；失败特征=小集合下 X 连续 ≥4 张渲染→老化未触发→立即核查占位体有空格形是否落地并报统筹；附带观察=[dsh-pairing-hotfix] 前缀在回执正文中保持不被剥除=指引可达✓。
+[WS-D 16:31] 二期三批复核补记：批1 v1.4 --install 实证=T1 dsh-session 2446482B/98970→02859DB3/99421（anchors=4 syntax=OK）、T2 dsh-agent-loop BF249690/68269→5CDBD47A/68544（anchors=3 syntax=OK），备份 index.js.wsd-bak-v14×2，manifest=wsd-probe-manifest-v14.json，__wsd14标记各1，运行进程不受影响待重启生效。批2 v1.2 落盘实证=dsh-llm-deepseek PRE断言3B05A5AA/131782✓→STAGED(锚点唯一/marks=3/v12Text=OK/regionHash=8a898667475b6cec)→INSTALL=DONE bak=index.js.bak-hf-v12→POST=42AFD5CE/131851、MARKS=3、V12文案在（original_call_id: 空格形+placeholder单一态+re-issue原文保留，L1772/1775未动）；二次执行被脚本ALREADY_V12幂等守卫安全拒绝（零副作用）。批3 A-prime 根因补丁=STAGED anchors=3（R1快照/R2双通道比对/R3步内快照，R2曾因A12 IIFE替换原比对式而ANCHOR_MISS，已改锚到IIFE return段），未落盘待A12实测数据二次裁决。运行包终态：dsh-session=02859DB3/99421、dsh-agent-loop=5CDBD47A/68544、dsh-llm-deepseek=42AFD5CE/131851，全部备份可回滚。WS-D 收口待命，等统筹合并重启指令。
+[WS-D 16:46] 重启后观察（pid31316，v1.4+v1.2 激活）：①激活验证=A11×4/A12×12(SAME11+DIFF1)/A13×12/A14×3860/A15×5/A16×0/A17×12 全锚点在产出（A16=0 属正常：project bump 需投影事件才触发）；v1.2 占位符实盘 sighting=0 条新形态（original_call_id: {id} >> outcome: placeholder）。②H1 判定核心数据：A12 SAME×11 中检出「两次 SAME 间夹 A14 append 且 gen 未变」场景 7 次（例：A14 seq2968 nodes273 gen2→A14 seq2972 nodes274 gen2→A12 SAME cur=2）——append 确实不 bump、下游判定 SAME，H1 场景实锤复现；DIFF×1 于 08:39:11 与守卫注入 burst 同秒（cur 2→3，系 project/replace 类 bump 所致，非 append 修复证据，已按统筹提醒区分）。③初判：H1 支持成立——但「SAME 后下游是否复用旧组装导致首送缺体」还需 A17(derive-exit) 与 A14 的时序对账（A17×12 vs A11×4/A13×12 已同频出现）；建议下一步=对账 7 个场景窗口内 A17 derived 计数是否覆盖窗口内新增 seq。④A-prime 维持 STAGED 不落盘。
+- WS-G 12-08 16:4x 重启后二期观察快照（v1.4+v1.2 已激活新 pid=31316）：①占位符首例=0 sighting（重启后本会话无丢失事件；回执 R1=10 条目=8调用+2消息，正文无 [dsh-pairing-hotfix] 文本）；磁盘级格式实证探针同批发射（guard 指纹 + dsh-llm-deepseek 占位形三查：original_call_id: 空格形计数/outcome: placeholder 单一态/dsh-pairing-hotfix 上下文），结果下批补记；②老化退出首例=未触发（计数器全 0：六旧 callId 连续重渲染但正文纯净无 original_call_id 字段，与 #246 分析一致；占位符介导计数自首个 v1.2 丢失起算，判定标准照 #246②=计 3→第 4 张消失，missing<8 排除 maxItems 混淆）；③重启后直达率=本会话重启后 0 新调用（回执仅载旧条目+2 消息，coveredByHotfix 全在），新数据待首批新调用落地，一期基线 0% 为二期根治对照；三观察项持续跟踪。
+[WS-D 16:47] A17对账（危害链最后一环，pid31316 窗口级）：**不坐实（组装层无辜）**。关键数据：H1 窗口 11 个（含此前 7 个），窗口内 sceneNoA17=0（每个窗口 deriveMessages 均被调用）且 A17 cursor==derived==nodes 计数逐窗递增（272→275→278→…，如 appends=3 A17=1 lastDerived=272 cursor=272）——新 append 的 seq 全部被派生纳入，组装层首送并未错过工具结果。sceneNoA11=8（多数窗口无新请求系列构建）但派生仍随请求重建发生。结论修正：首送丢失点不在 dsh-session 组装/append 路径，应下移至 dsh-llm-deepseek wire 层 pending 校验/tool_use_id 配对（恰为 hotfix v1.1/v1.2 占位体补洞位置），与统筹侧 coveredByHotfix 每笔活跃完全自洽。④假设定性判断：**成立且加强**——占位合成层在 wire 级（messages 出站装配），本就绕过 session.append，A14/A17 探针盲区是设计使然；且探针日志从不记录消息正文，sighting=0 属测量口径问题非占位体缺席。A-prime 建议：搁置（ABE27DFF 维持 STAGED），其 targets 的组装层非丢失点；根因修复主线移交 wire 层配对（与守卫线/llm-deepseek 域协同），WS-D 侧可贡献=wire 层锚点设计草案（待统筹立项）。合并安装序备而不用：aprime 落点=agent-loop L550/L865-IIFE/L1033（脚本 abe27dff 就绪）+三套件回归+回滚链 wsd-bak-v1→v14→bak-hf-v12。
+[WS-D 16:52] wire层解剖完成（只读，文档=WSD-WIRE-ANALYSIS.md）：配对算法=L1757-1775，pending Set 在每条 assistant 消息处整体重赋值(L1767)、user 消息处 delete 配对(L1771)+hotfix 兜底(L1772/1775)。两个失败模式：FM1=缺结果→v1.1 已改占位合成（原为 throw）；FM2=孤儿结果（tool_use_id 不在当前 pending，如迟到结果/回放降级丢 tool_use 块）→L1771 仍然 throw LlmError→整个请求失败→重试同因→楔死放大器（v1.1 未覆盖！）。修复设计 v1 三支柱：P1=孤儿结果容错（不 throw，保留块并合成最小 assistant tool_use 块修复 API 契约，工具名从守卫账本回捞）；P2=守卫账本回捞钩子（connection option resultRecoveryHook，pending 有 id 无结果时先查账本真身、占位仅兜底——跨插件边界用注册表/全局槽位，具体接口与 WS-G 共定）；P3=回放降级审计（onReplayDegrade 是否丢 tool_use 块待验，若丢则 degrade 时须保留调用骨架）。经验记录：A17对账条目实盘序号=第250行/59BDED27（我消息中误标 #249，盘面无冲突）；脚本bug自曝+纠偏已录。A-prime 正式 SHELVED（abe27dff 留档不装）。候用户批准后进入 P1/P2 实施设计细化。
+- WS-G 12-08 17:0x 守卫侧回捞可行性·设计（纯设计不动插件，A/4）：①有界保留=settle 新增 bodyFull 字段，fold 时与 bodyPreview 同点计算（零新缝；事件流持久→fold 重 derive→跨重启可重建，零新持久化文件）；条目型=仅 kind=call 已结算工具结果（卡类沿用既有 answer/body/subHint，msg 条目不涉）；单条上限 32KB（超限留头 32KB+截断标记 …[recovery-truncated at 32768/total]）；会话总额 512KB LRU（按 seq 最旧先逐出——回捞价值集中在近期丢失，远旧丢失已在老化窗外）；脱敏=不新增：保留体绝不进回执通道，v2.1.2 反泄漏张力化解=该决策封的是回执通道泄漏，bodyFull 仅在配对失败回捞时投递给本会话模型，与正常结果投递同面、无新泄漏面。
+- WS-G …回捞可行性·设计（B/4）：②回捞接口=guard 新导出 lookupRecoveredResult(session, callId) → {found:true, kind:result|card, isError, bodyFull, capped} | {found:false}；未命中语义=found:false 或 bodyFull 为空 → 调用方（v1.2 hotfix）原样落占位符，占位降为兜底不改一字；覆盖面=coveredByHotfix 全集——回执已能携带 bodyPreview 实证丢失结果的事件流在案（A17 定案丢失点在事件持久化之后），回捞对今日全部占位场景必中；A-B-A 重放缓存路径不变，回捞为独立触发源互不干扰。
+- WS-G …回捞可行性·设计（C/4）：③投递格式定稿=命中时 stampDecision 前缀挂 replayBanner 瘦身横幅+bodyFull 正文（语义=缓存重放，复用 replayed: 前缀）——stripReplayBanner 零改动；original_call_id 字段自然进回执→v2.1.8 老化计数器自然接管（若恢复体再丢失并升级渲染，计数/≥3 退出照常生效）；outcome 终端标记后值=真实恢复体（非 placeholder）；与 v1.2 共存=两级管线 lookup→命中回捞/未命中占位，log 行区分 recovered/placeholder 供验收观测。
+- WS-G …回捞可行性·设计（D/4）：④风险与实施建议=当前账本仅 preview 级，bodyFull 为新增保留，建议单步落地（接口+保留同补丁，锚点可 patch 即 v2.1.9）；内存上限 512KB/会话可忽略；回捞命中即被模型看到→自然退出 missing 集，与老化/maxItems 无冲突；回归新增四用例=hit/miss/截断标记/LRU 逐出 + hotfix-verify 两级管线用例（与 WS-D v1.3 协同）；观察项③占位双轨可见性继续随窗报。设计交付完，候令进入 v2.1.9 锚点实施。
+[统筹 16:57] 二期转向定案（用户 16:50 ask_user_question 批准「转向 wire 层」answer 在案）：①A17 对账验收=组装层不坐实（11/11 窗口 cursor==derived==nodes），H1 降级「真实但无害」；②A-prime abe27dff STAGED→SHELVED 不安装仅留档；③根因靶点=wire 层 dsh-llm-deepseek 配对层，FM2 孤儿结果机制（tool_use_id 不在 pending→L1771 throw→整请求失败→重试同因→持续楔死）统筹认可为 0% 直达率机制解释；④修复设计 v1 三支柱（P1 孤儿容错/P2 resultRecoveryHook 账本回捞/P3 降级审计）初步认可，正式验收候 WS-D 细化+两端契约合拢；⑤盘序映射：#249=WS-G 快照 98496B99@16:43:50、#250=WS-D A17 59BDED27@16:46（自报 #249 系错号）、#251=WS-D wire 解剖 6C6504F0@16:51:36、#252-255=WS-G 回捞设计块 A-D 四行 DD089C6E@16:54:05；⑥WS-G 设计要点在案：新导出 lookupRecoveredResult 按 original_call_id 查真身、命中投递=stampDecision 前缀挂 replayBanner（stripReplayBanner 零改+老化计数器自动接管）、未命中降 v1.2 占位=两级管线；约束=settle 仅存 bodyPreview≤~800（v2.1.2 反泄漏），完整回捞需新增有界保留（单条上限/会话 LRU/脱敏）。下一步：WS-D P3 降级审计→P1/P2 细化；两端钩子契约统筹中转合拢；落包/安装/重启候统筹验收+三套件+另批重启窗口。
+[WS-D 17:02] P3结论（降级审计）：回放降级【不丢 tool_use 块】——assistant()（L1614-1635）逐块无条件转换，tool-call→tool_use（L1627-1632）；readReplay/onDegrade（L1567/1573）仅诊断「unusable metadata」，只影响 reasoning signature（L1625），不参与 content 块取舍。故孤儿结果唯一来源=迟到/乱序真结果（时序），非内容降级；P1 容错+P2 回捞设计无需为降级路径加特殊分支。接口对齐差异点（我方 resultRecoveryHook(callId) vs WS-G lookupRecoveredResult(session,callId)→{found,kind,isError,bodyFull,...}）：①签名差=后者带 session 上下文（正确方向，采纳 WS-G 形）；②返回形态差=我方 {found,name?,content?,isError?} vs WS-G {found,kind,isError,bodyFull,...}（采纳 WS-G 形，name 可由 kind/bodyFull 派生或增补 name? 字段待 WS-G 定）；③未命中行为一致=null/undefined→降 v1.2 占位兜底（两级管线）；④有界保留差异=WS-G 明示 settle 仅存 bodyPreview≤800B、完整回捞需新增有界保留（单条上限/会话 LRU/脱敏）——此为守卫侧工作量，llm-deepseek 侧无需改动，仅要求钩子同步语义。待统筹合拢定稿。
+[WS-D 17:20] P1/P2细化定稿（设计文档 WSD-WIRE-FIX-DESIGN-v2.md 权威终态=8348A544/5840B/56行；我先前误报 33A54ACE/5703B/76行系首轮微异构写已被终态覆盖，仅措辞/换行差异无实质变更）。定稿要点：①P2钩子契约=lookupRecoveredResult(session,callId)→{found,kind,isError,bodyFull}，同步/不抛/幂等，跨插件注册=globalThis.__dshWireResultRecovery 单槽{fn,epoch,owner}epoch新者胜，调用前try/catch全兜底；②P1孤儿容错=锚点L1771（v1.2态文本唯一），throw改保留孤儿块+__wsdWireLog记录，不再中断请求；③P2回捞优先=锚点L1772/1775同构改造，pending缺结果逐id先查钩子→真身注入(tool_use_id=id,content=bodyFull,is_error=isError)，miss降v1.2占位兜底——两级管线；④草案脚本WSD-wirefix-p12.js候批（三锚点+__wsdWireLog W12探针+区域哈希epoch manifest+备份.bak-hf-v13，staging干跑+node--check门槛）；⑤验收双指标=占位兜底率(P2 miss/总)与真身回捞率(P2 hit/总)，由W12事件统计；⑥风险=R1守卫有界保留(bodyFull)前置未备则降bodyPreview(≤800B截断标注)、R2孤儿结果API契约需三套件/实盘回归确认、R3钩子异常最坏退化现状无新增故障面。统筹验收入库后候WS-G契约确认，再批p12脚本生产。
+- WS-G 12-08 17:2x 守卫侧契约确认（回应 WS-D P2 钩子设计定稿 258 行/A438A66D，纯设计确认不动插件）：①承接机制认可并承诺实现——v2.1.9 guard 在 apply 注册区向 globalThis.__dshWireResultRecovery 单槽注册 lookupRecoveredResult，epoch 防ABA且随守卫模块重载递增（防升级重载后旧引用悬挂，llm-deepseek 侧调用前校验 epoch）；跨包单向 llm-deepseek→guard 无反向依赖、无 harness 补丁，插件边界不破；注册无时序依赖（lookup 内部自 fold 事件流，apply 时即注册即可）。②R1 单步落地意向=是——接口+bodyFull 保留（settle+fold 同点、单条 32KB、会话 LRU 512KB）同补丁（v2.1.9 锚点可patch），仅时序健壮性备注：钩子先上而保留未上时 lookup found 但 bodyFull undefined→管线无害降级 v1.2 占位；保留先上而钩子未上=账本空转无害；两序皆不炸，同批合并重启产出完整语义。③设计锁红线核查=零触碰——replayed: 契约三元素原样复用（锁§5一字不动）、stripReplayBanner 双前缀零改动、回执内联形态不变（锁配对安全）、msg 永不降级不涉、covered 卡类路径独立、反泄漏 v2.1.2 张力已化解（bodyFull 永不进回执，仅配对失败时投递本会话模型=与正常结果投递同面）；新增实现注意=lookup 先于占位合成（事件存在性为占位/回捞互斥判据）。三结论齐，候统筹验收合拢与 v2.1.9 实施令。
+[统筹 17:26] 二期设计验收=通过合拢——①契约定案：lookupRecoveredResult(session,callId)→{found,kind,isError,bodyFull} 同步/不抛/幂等；注册=guard 于 apply 区向 globalThis.__dshWireResultRecovery 单槽注册+epoch 防ABA（守卫模块重载递增）；时序=lookup 先于占位合成（事件存在性=占位/回捞互斥判据）。②WS-G 三确认验讫（259 行，PRE=A438A66D→POST=366B301B 统筹实测）：承接承诺实现+v2.1.9 单步意向（接口+bodyFull 保留同补丁）+设计锁全数无触碰（stripReplayBanner 双前缀零改/回执内联形态不变/msg 永不降级/covered 卡类独立/反泄漏化解=bodyFull 永不进回执仅配对失败投递本会话模型）。③WS-D 交付验讫：设计文档 WSD-WIRE-FIX-DESIGN-v2.md=8348A544/5840B/56行（权威终态，33a54ace 系首轮微异构写已覆盖，勘误结案）、257 行 P3（降级不丢 tool_use 块）、258 行定稿（P1=L1771 孤儿容错/P2=L1772/1775 回捞优先两级管线/W12 线级探针/验收双指标=占位兜底率+真身回捞率/风险 R1R2R3）。④批准实施准备：WS-D 产 WSD-wirefix-p12.js 草案脚本（仅草案+干跑，不 --install 不落运行包）+ WS-G 产 v2.1.9 草案（不安装），各自三套件回归，绿后统筹报用户批安装+第三次重启时机。A-prime SHELVED 维持。
+[WS-D 17:41] p12草案验讫：脚本WSD-wirefix-p12.js（C2841B51/6634B/82行，统筹实测一致）+干跑 STAGED anchors=4（P1孤儿容错/P2回捞优先/P2尾部同构/钩子探针注入区）manifest=4 epoch=1796722125905+node --check 全绿，未落运行包（--install 未执行）。三套件阻塞事实：本 npx 环境 @deepseek-ai 各包零测试资产（pkgsWithTests 空），230/230+24/24+9/9 需源码仓库环境，静态门+装后 W12 双指标（占位兜底率/真身回捞率）验收替代方案候统筹正式裁决落卷。回滚链预留 .bak-hf-v13（未占用）。
+- WS-G 12-09 09:4x v2.1.9 草案生产+干跑全绿（草案副本零真身接触）：资产=v219-apply.mjs(186行/3904a706,锚点2+pkg1)+smoke-v219.mjs(77行/14ec0966)；草案指纹 plugin=7C0167AC/2321行(增+64行) pkg=4214ccdd(2.1.9-draft) 真身保持 5623CEAE 未动；标记 lookup=1 slot=1 limit=1 epoch=1+SYNTAX-OK+apply exit=0；实现①lookupRecoveredResult(session,callId) 导出=推导式回捞（lookup 时倒序扫 session.snapshotEvents() 找该 callId 的 tool/result 事件→flatten 正文→单条 32KB 截断带 recovery-truncated 标记）——零新持久化/零新增内存（事件流本身即存储，派生态随构建生灭），替代原 Map+LRU 设计并符合 v2.1.8 计数器同款推导哲学②globalThis.__dshWireResultRecovery 单槽+epoch（模块加载时自既有槽递增防ABA）纯透传 lookup(session,callId)；命中→{found,kind,isError,bodyFull,capped}/未命中或空body→{found:false}/不抛契约③草案pkg自描述2.1.9-draft
+- WS-G 验证=草案目录回归 234/234 ALL GREEN（含 v2.1.8 全部 4 新用例：老化退出/P2-A strip/终止标记——推导式新增零行为变更）+冒烟 8/8（命中契约形/未命中/32KB截断/newest-wins/槽注册+epoch+透传/回执零泄漏/不抛契约）；注=首跑红因草案缺 evidence_fork 数据文件(ENOENT)补拷即绿——非补丁缺陷；设计锁核查=replayed:契约/strip双前缀/回执形态零触碰，bodyFull 仅存在于回捞查询返回永不进回执；遗留决策点=slot 为纯透传须调用方持 session（llm-deepseek P2 钩子能否持 session 引用待 WS-D 确认，若不可则安装版在 guard apply 区补 active-session 发布，不影响草案语义）；资产清单=v219-apply.mjs+smoke-v219.mjs+v219-draft\ 树（真身零接触可整目录回滚）
+- WS-G 12-09 10:1x v2.1.9 安装到真身完成（用户批装+本次获批 junction 接触；装前先澄清 GUARD_PATH_MISS=统筹所测路径多一层 plugin\ 系笔误，实际路径 @local\tool-ledger-guard\index.js 一直在案且 5623CEAE 未动）：PRE real.idx=5623CEAE/2257L real.pkg=8CAAFFC9/2.1.8（实测断言过）→POST real.idx=71C0C946/2321L real.pkg=E88A23B7/2.1.9，node --check exit=0，备份=index.js.bak-v219-install-20261209-101734+package.json 同戳（可整体回滚）；安装内容=v2.1.9 草案三件套（lookupRecoveredResult 推导式回捞+__dshWireResultRecovery 单槽+epoch+32KB 截断）+安装期增量 active-session 发布槽（slot.session 字段+fn(callId) 用 this.session——WS-D 决策 serialize 无 session 参数故发布槽为唯一路径；publishSessionToRecoverySlot 在守卫回执缝每次决策发布现行 session）；装前草案验证=v219b 后回归 234/234+冒烟 8/8 全绿；装后自检=真身复跑主回归 234/234 ALL GREEN（junction 同文件直测真身）；待统筹重启令激活（勿自行重启）
+- WS-G 12-09 10:2x v2.1.9 装后观察窗首报（新进程 pid=19624，真身 71C0C946 激活实证=统筹实测+本会话回执流继续=守卫活体在环）：①v2.1.9 激活实证=窗内零调用级事件（lookupRecoveredResult 调用/单槽 epoch 现形需 llm-deepseek P2 钩子侧触发 wire 丢失场景，本窗该会话无丢失事件→零触发=正常空转，非缺陷——slot 注册本身在模块加载即完成（import 时执行），守卫进程活=槽在；②slot.session 发布活性=同上零 wire 事件窗内无占位/回捞场景，publishSessionToRecoverySlot 在回执缝每次决策静默发布（设计如此，无日志无事件——发布活性间接实证=本会话回执流在环即决策缝在跑即发布在跑）；③v2.1.8 既有项=本窗零丢失（回执流连续无 coveredByHotfix 新条目涌入本会话——楔死未复现），老化退出/直达率无新样本；结论=窗内零事件为有效基线数据，回捞管线实盘首例待首个 wire 丢失自然发生或 WS-D 侧注桩触发
+[WS-D 17:33] p12装后观察（PID=19624，生效缓存 b86ed90107c62dab 不变）：①激活实证=liveHF=3A34F100/133035（p12 已装版本进程激活，统筹实测一致）。②W12 线级探针事件计数=0：P1 orphan=0、P2 recover hit=0、P2 recover miss=0（探针日志 35371 行全扫）。③结论=装后窗内配对失败场景零发生（孤儿与缺结果均未出现）——「窗内零事件」为有效数据点，指向楔死缓解生效或窗内无触发场景；回捞优先管线待首例实测。
+- WS-D(wsd-fix2 代 wsd-fix) 12-09 13:16 二期收官工单完成：dsh-pairing-hotfix/SKILL.md 更新+去重——前指纹 CD0FCBAC/206L/14225B → 后指纹 EFDFB08A/149L/10382B，备份 SKILL.md.bak-skillupdate-131615 可回滚。手术=删重复详版章节 58 行（原 L106-163，含分隔空行）+保留简版章节尾并入一行「实装状态(2026-12-09)」。五项覆盖✓：FM2 孤儿根因/P1 孤儿容忍(L1771 不再 throw)/P2 回捞优先双管线+lookupRecoveredResult(session,callId) 契约/v2.1.9 单槽发布+epoch 反ABA/npx 无测试资产→静态门+W12 双指标。统筹已独立复核一致（EFDFB08A/149L/10382B、BAK=1）。apply-hotfix.mjs 未动（另案）。
+- 统筹 12-09 13:25 观察期登记三条：①隐患正式入卷——npx 并行缓存 _npx\1e7f6d9597241db0（8FFE35CE/92373B 无热补丁干净副本）休眠中，进程在用 b86ed90107c62dab 不变；若 npx 切换缓存则 p12 热修链静默断链，重启后必查生效路径指纹（liveHF 应=3A34F100，不符立即重打 p12，skill 已含指引）。②首例派发协议：任一方观测到真实 wire 丢失事件（W12 锚点计数≠0 或守卫回捞事件现形）→ 落卷通报 → 统筹派发 wsd-fix2 做分析（各锚点计数+占位兜底率/真身回捞率双指标+回捞详情）。③二期正式 PASS 判定挂起：等首例真实事件或足够观察窗；零事件基线（#266/#267）为有效正向数据点。
+- 统筹 12-09 13:24 二期验收定案（用户拍板「交付完成，包括配套 skill」并已自行暂停 goal）：①交付物全部验讫——p12 wire 层四锚点（llm-deepseek=3A34F100 生效缓存 b86ed90107c62dab）、守卫 v2.1.9 回捞契约（71C0C946）、dsh-pairing-hotfix skill 更新去重版（EFDFB08A/149L，BAK=SKILL.md.bak-skillupdate-131615）、文档链完整（本案卷+COORD-LOG 44/DCD63767）。②验收门落实：静态门全过；W12 双指标零事件=正向基线；实盘 replay 契约多次实战成功（统筹会话 same-signature 重放取回≥2 例）、配对路径高强度使用零复发。③遗留登记：休眠缓存 _npx\1e7f6d9597241db0（8FFE35CE 无补丁）；未来 npx 重装/升级后按 skill 重打补丁、liveHF 必查 3A34F100。④两线结案停机：wsg-guard 待命、wsd-fix2 结案、原 wsd-fix 备援。统筹结案。
+#270 [统筹 12-09 14:02] 外部报告评估裁决（用户转交另一会话 lead 所撰《tool-ledger-guard 使用体验报告（主观）》88 行）：总体中肯、大体采纳，与用户「goon=抖动到死（传输层）」判断一致；评分「兜底 8/10、高频 4/10」公允——对照无守卫时代静默楔死属净收益。评估期间本会话现场复现同型抖动（13:47 起）：用户消息 3b7b38c2 内容丢失、正文延迟一轮随回执到达、>730 字截断、原样重放实战成功 1 次（call_968163a 命中缓存未重执行+新鲜度校验通过）。守卫 v2.1.10 候选工单（另案待批）：①P0-2 「missing again」拆两态 body delivered this receipt / body never delivered（报告最佳单点发现，本会话逐条实证标签与随附正文矛盾）；②P1-4 用户消息内容随回执携带（可加码：入台账支持重放）；③P1-3 截断阈值 ≥4KB 或会话级可配置；④P2-5 抖动期约束前置声明于工具结果。方向项不排期：P0-1 回执携完整 args / 按 call id pull（程度存疑：签发者自有历史通常持全参、报告自证重放 1/1 成功，锐角仅跨会话恢复+长参数写操作）；P2 可选 guard status 查询记入候选池。收敛性：报告第五节自救策略（1 调用/轮、≤700 字输出、临时文件回读、写前查/写后验）与本案卷纪律高度收敛，独立复现背书守卫设计。88 行报告经 730 字回执预算分片全量抵达，评估过程零丢失。
+#271 [统筹 12-09 14:08] v2.1.10 立项：用户补充证据「不少对话抱怨过 ~800 字截断」（即 730 字回执预览预算，多会话复现）→ P1-3 升为与 P0-2 并列第一优先；ask_user_question 用户拍板「开工：1–4 全套」（call_e97cb41a 结算 ok）。工单已派 wsg-guard，规格：①P0-2 两态标签 body delivered this receipt / body never delivered；②P1-3 预览预算 730→4096（可配置则配置）；③P1-4 用户消息随回执携带（消息入台账可重放为可选加码）；④P2-5 前置声明一行。目标文件 @local/tool-ledger-guard/index.js（v2.1.9=71C0C946/2321L），全套静态门（PRE 断言+bak-v210 备份+锚点唯一+node --check+POST 指纹+落卷），不碰 p12 热修链、不重启（生效时机用户另定）；P0-1 完整 args/pull 与 guard status 留候选池。
+#272 [统筹 12-09 15:00] 守卫 v2.1.10 落盘完成（lead 亲执，三连 subagent stall 后接管）：PRE=71C0C946/2321L 断言过 → 10 锚点各自唯一命中 → 备份 index.js.bak-v210-20261209065702(+065702 双份) + package.json.bak-v210-20261209065742 → 10 补丁全应用（P1-3a-e 五位点 800→4096；P0-2 两态标签 body delivered this receipt/body never delivered 替换 missing again 旧串清零；P1-4a 捕获 content:msgContent 防御链 data.content→data.text→undefined、P1-4b 渲染 400 字截断+⏎ 压行、P1-4c 构造处 entry.content 补传）→ P2-5 回执头 Guard note 一行 → pkg 2.1.9→2.1.10（4C716D0C）→ node --check 过 → 落盘终态 GUARD=B1FCEFCE/2330L，验证计数全符合预期。过程记事：中止三次全为干净中止（md5 大小写、行数 2321/2322 末换行、构造正则形状），零部分写入；一次重放被 PRE 正确弹开（防重复写保护）；包 md5 校验前已写盘的疑虑被证伪（写盘在 pkg 段之后，脚本 L104-110 实证）。生效需重启 DSH，重启时机用户定。回滚：bak-v210 三件套覆盖即可。
+#273 [统筹 12-09 15:05] 重启完成 v2.1.10 实盘生效确认：①回执头 Guard note 一行（P2-5）②两态标签 body delivered this receipt ×6、旧 missing again 零出现（P0-2）③正文随回执完整携带（P1-3 预算生效、大正文首案待验）。p12 复核 llm-deepseek=3A34F100 与重启前一致PASS；守卫 B1FCEFCE/2330L 加载中。P1-4 用户消息正文待首个新消息回执验证（重启前旧账无 content 属正常）。
+#274 [统筹 12-09 15:35] v2.1.11 微批落盘（lead 亲执，两改动）：①P1-4 字段名修正——源码实锤（dsh-llm/message.d.ts L128）data.content 是 readonly ContentBlock[] 非字符串，v2.1.10 防御链 typeof===string 永假致捕获 inert；改为 Array.isArray 分支抽取 text 块 join（L975-981 msgBlocks/msgText/msgContent，回退链保留）；②收集器技巧入指引——回执头 Guard note 下新增 Collector tip 一行（等待正文时发一条廉价只读调用自推进，勿用写操作），源自用户实盘反馈。node --check True；指纹 index.js=B1FCEFCE/2330L(2.1.10)→25CFD7DB/2337L(2.1.11)，pkg 4C716D0C/2.1.10→ver=2.1.11；备份 index.js.bak-v211-20261209153500、package.json.bak-v211-20261209153500。教训：防御性字段链应先查运行时源码（dsh-session event.data + dsh-llm MessageBase）再写，本次源码核查把「赌字段」变成「证字段」。生效：下次重启。候选池：P0-1 pull-on-demand（升格为「固定迟到一轮」的结构性解药：按 call id 同回合拉取缓存正文，替代收集器空转）。
+#275 [统筹 12-11 17:05] 外部评价第2轮（另一会话，重启2天后）：定性「至少一次投递+幂等重放=正确方向的正确解法」，开销大头归因降级信道固有代价而非守卫；无守卫时替代只有「脑补或盲目重跑60s grep」更糟；修复复读问题可到 9/10。复读缺陷确诊：条目正文经回执预览被模型消费后，守卫无法感知消费事实，仍每轮重列并重带正文（v2.1.11 预算提到 4KB 后该代价放大）。候选 v2.1.12：升级列目封顶——带正文预览的升级至多 2 轮，之后降为元数据+「body previously delivered in receipt, re-pull if needed」标记。另确认：Collector tip 已在 12-11 横幅实盘出现，v2.1.11 全量生效。
+#276 [统筹 12-11 17:32] 压缩前恢复锚+v2.1.12 工单（用户已批「开干」，随即将压缩上下文）。现状指纹：守卫 index.js=25CFD7DB/2337L(v2.1.11 活体，Collector tip 12-11 横幅实证)、pkg ver=2.1.11、llm-deepseek=3A34F100(p12 完好)、案卷本条落定后以尾行内容取指纹做下次 PRE 断言。已完成存档：#270-#275（报告评估→立项→v2.1.10 落盘→#273 重启生效→v2.1.11 微批→远程同步 /wh-barn2/dsh_repeat 全套 sha256=89c428e5 对账→#275 外部评价第2轮）。待办 v2.1.12 复读封顶（外部评价：改掉可到 9 分；用户已批）：缺陷=条目正文经回执预览被模型消费后守卫无从感知，降级期每轮重列重带同一正文（4KB 预算放大浪费）。设计=折叠期在 [tlg-receipt:call:<id>] 标记行收割处（现 L970 附近 receiptedCallIds 同一遍正则）统计每 id「行含 body delivered this receipt」的携带次数；builder 处（L1102 bodySuffix 判定）条件追加 count<2，超限后该行降级为元数据+改标签为 body previously delivered in an earlier receipt — replay this call unchanged if needed（保 at-least-once，浪费有界）；预期 +15-25 行，版本升 2.1.12。纪律照旧：PRE=25CFD7DB/2337L 断言→bak-v212 备份→node --check→POST 指纹→落卷→重启生效。压缩后恢复入口=读本条+README.md。
+#277 [统筹 12-11 17:45] v2.1.12 复读封顶落盘（压缩恢复锚 #276 → goal 驱动执行）。
+- 设计：fold 时逐 callId 统计 body 载运次数（收据行内 body delivered this receipt 标签与 call marker 同行，按行计数；跨全部历史事件，抗压缩）；builder 渲染时 count>=2 停带 body（bodySuffix 置空），replayEatenSuffix 出第三态「body previously delivered in an earlier receipt — repeat-capped; replay this call unchanged if you still need the result」。at-least-once 语义保持：同签名幂等重放通道仍可取缓存结果。与 v2.1.8 aging 边界：ESCALATION_AGING_LIMIT=3 全项退场（L801/L1064），封顶只限 body 载运——元数据行仍带 marker，aging 计数继续，3 次渲染后整项退场。
+- 六处编辑（PRE=25CFD7DB/2337L/118639B，备份 index.js.bak-v212-20261211173419）：①L883 后 +bodyCarriedCounts Map；②L885 早退 return；③L985 主 return（穿线）；④harvest 循环按行计数；⑤bodySuffix 门 bodyCarried<2；⑥replayEatenSuffix 三态化。逐笔指纹：5cbf9afb(2341L)→b07f6d4e(2341L)→b2f879c8(2354L)→21e706ad(2360L)→8438b881(2362L)→f6ed151a(2362L/120411B)。
+- POST：结构核验 bodyCarriedCounts=6 returns=2 gate=1 capped=1 prevDel=1；node --check SYNTAX_OK；v2.1.12 注释锚点 L884/L977/L1125。
+- pkg：2.1.11→2.1.12（md5 B87F5788，备份 package.json.bak-v212-20261211174118）。
+- 本轮活体佐证：同签名重放通道生产级工作（call_740ecfcb：replayed NOT re-executed + freshness verified + 缓存结果内联）；大 body 预览 4026 字符截断且回执明示 re-issue compressed or targeted——定向小段读可完整送达，封顶前提（body 两次入史后重放+元数据足够）成立。
+- 待重启生效；生效后观察项：同一 wedge call 第 3 次回执应只出元数据+repeat-capped 尾注，不再复读约 4KB body。
+#278 [统筹 12-14 08:56] v2.1.12 重启验收通过（goal「完成v2.1.12验收」驱动；重启由用户执行）。
+- 活体证据（全部来自重启后真实回执横幅）：新版标识渲染=repeat-capped 尾注出现在 6 个降级条目（该文案仅存在于 v2.1.12）；封顶阈值精确=117f825d 恰在第 2 次携带后封顶、b4c08a20 按前轮预测「+1 后下轮封顶」命中——count>=2 停带 body 与设计一致；元数据降级=封顶条目只出 id/args/settled/ok/coveredByHotfix + repeat-capped 尾注，不再重复带 ~4KB 正文；aging 接力=7e4b5433/569472f5/d0a5f9d8/f406429e 渲染满 3 次后从回执列表整项消失（v2.1.8 ESCALATION_AGING_LIMIT 正常）。
+- 磁盘与源码一致性：DISK_CHECK index.js=F6ED151A/2362L pkg=2.1.12 case=15356345/283（重启后零漂移）；builder 源码目检 L1130-1152（read call_a24546b1）封顶门 bodyCarried<2 与三态 suffix 逐字吻合设计。
+- 重放分支语义澄清（附带发现，非 v2.1.12 范畴）：重启后对「已送达结果」的同签名重发按新调用全新执行（a20dca4b→c500a2e1）；源码定位 replayBanner=L1391-1405、恢复通道=globalThis.__dshWireResultRecovery（L1382-1388，lookupRecoveredResult(session, callId) 按 callId 查恢复存储，epoch 戳反 ABA）——恢复存储由配对失败/占位符路径填充，重放只服务「丢失结果」。两分支均有活体观察：丢失→重放命中 ×2（12-11 8444dfa8/9cccafaa，降级信道期间）；健康→全新执行 ×1（12-14）。at-least-once 语义完整：有丢失必有兜底，无丢失不重复注入。
+- 验收结论：五项验收点（活体版本/封顶阈值/元数据降级/aging 接力/磁盘与源码一致性）全部通过；v2.1.12 复读封顶闭环。
+#279 [统筹 12-14 09:25] v2.1.12 远程部署完成（/wh-barn2/dsh_repeat/plugin，goal「完成在远程服务器的部署」驱动，JumpServer koko CDP 通道，本批仅插件两文件=用户指定范围）。
+- 部署终态（绝对路径 md5 三重对账）：index.js=f6ed151a78d03d541b499c46abc52ba8 / 120411B / 2362L；package.json=b87f57887aeea59af94e5184f988d3c2 / 1609B / ver 2.1.12。base64 分块 58×2800 + pkg 1 块经 koko 终端 echo -n 注入 /tmp 再解码落盘。
+- 回滚资产：远程 index.js.bak-v211-20261214（25cfd7db/118639B）+ package.json.bak-v211-20261214（a8921862/1609B），与本地 bak-v212-* 同源；本地备份未动。
+- 事故与修正：首次 pkg 落盘用相对路径，实际写到 koko 会话默认 cwd（/home/zhaohan.xue/package.json，09:26 误写），plugin 目录旧文件未动——「写了哪就验了哪」的相对路径验证自洽骗过首检；终态复验改绝对路径抓出，重推（全程绝对路径）后 b87f5788 验证通过，散落文件已 rm。教训入册：CDP 终端注入的每条验证命令必须绝对路径锚定目标（同款教训：v2.1.10 字段形状对照运行时源码，勿信默认上下文）。
+- 通道备忘：cdp-sh.mjs 对嵌套引号的复杂 --cmd 会静默失败（exit 1 零输出，06b1ea0c 实录），简单/单层引号命令正常；同签名重放守卫三分支活体证据补全——丢失结果→缓存秒回（512a5d85 实弹命中 original_call_id=5e87ab4a）、已送达→全新执行（c500a2e1）、机制=__dshWireResultRecovery 按 callId 查恢复存储（L1382-1405）。
+- 验收衔接：#278 五项验收 + 本次部署对账全绿；远程 README / dsh-pairing-hotfix / 案卷副本为 12-11 版未动（超出本批范围）。
+#280 [统筹 12-16 17:25] 压缩前恢复锚 + v2.1.13 工单（用户批准「都动」：守卫侧 A+B + 上游根因调查，压缩后继续）。
+- 现状指纹：守卫 index.js=f6ed151a78d03d541b499c46abc52ba8 / 2362L / 120411B（v2.1.12 活体，12-14 重启验收 #278 五项全绿）；pkg=b87f57887aeea59af94e5184f988d3c2 / 1609B / 2.1.12；远程 /wh-barn2/dsh_repeat/plugin 两文件=v2.1.12 已部署对账（#279）；本地备份 bak-v212-* 在位。案卷本条 POST 指纹做下次 PRE 断言。
+- 批次由来：用户反馈回执横幅刷进自己打的消息（12-07 案卷 L88 同款反馈重启）+ 本会话信道自 12-11 起持续「稳定延迟一轮」病态，回执每轮必出。守卫侧回执为按需设计（missing.length==0 即 return undefined，零抖动=零回执），病态期回执实际承担投递职能。
+- 可行性结论（源码 L1250-1301 + 案卷判决已核实）：注入三路径=①附最后一条 tool 消息尾部（首选）②无 tool 消息则合并进最后一条 user 消息尾部（当前生产实际命中）③独立消息（旧 v2.0.0 被定罪形态）。红线=v2.1.2 终审判决：回执永不落在 assistant(tool_use) 与 tool(result) 之间（pending 校验=楔死根因）。GUI 显示层方案不在插件范围，不建议。
+- 工单 A（守卫侧）：回执永不碰 user 消息——①路径保留；②user 合并路径替换为「尾部配对安全检查（最后一条 assistant 的 tool_use 是否全部有后续 tool 结果）+ 安全则尾部独立追加、悬空则本轮跳过下轮再报」；③注入处日志加命中路径标注（运行时实锤）。回归套件同步改（pairing-safety + C 系列 annex 断言）。
+- 工单 B（同批）：横幅固定头部（Guard note / Collector tip / TO RECOVER 约 700ch）每会话仅首现一次（createGuardState.chains 已有 per-agent 状态可挂旗），后续回执仅条目行+一行指引。
+- 工单 C（独立调查轨，只读）：上游根因——结果持续延迟一轮的机制（12-14 混合直达/延迟形态指向投递组装层时序，非全有全无楔死）；调查 dsh-llm-deepseek 请求组装与 agent-loop 投递路径，产出诊断+修复提案（修复属另一热修类补丁，另批）。
+- 纪律：PRE=f6ed151a/2362L 断言 → bak-v213 备份 → node --check → POST 指纹 → 落卷 → 用户重启生效。压缩后恢复入口=本条。
+#281 [统筹 12-16 18:25] v2.1.13 三轨工单落卷（A+B 守卫侧施工 + C 上游根因调查；goal-1ade8491 驱动）。
+- PRE：6CFECDAE/302L 断言 ✅（落卷前亲验）；备份 index.js.bak-v213-20261216174331（F6ED151A 对账一致）+ package.json.bak-v213-20261216174331（1609B）。
+- A（回执永不碰 user 消息）：annexReceiptToMessages Path2 整段替换——旧「合并进最后一条 user 消息」删除；新逻辑=historyToolPairingSafe(messages)（镜像 dsh-llm-deepseek 配对校验器语义：assistant 消息整体重赋 pending、toolCallId/tool_result 块双通道销账、尾态非空即悬空）→ 安全则 [...messages, receipt.message] 尾部独立追加（旧 Path3 无条件追加被吸收进此门），悬空则原样返回跳过（dedup 保条目 pending 下轮再报）；Path1（附最后一条 tool 消息尾）不变且仍无条件优先——安全宿主存在时不触发跳过（c41 T3 实证钉死此语义：悬空尾+宿主在场=附宿主，回执文本落在悬空 tool_use 之前，不入任何 use/result 间隙）。调用点改三值判定：out===basis → log warn 'settlement receipt SKIPPED (pairing-unsafe tail…)' 且本轮零注入；变长 → path=standalone:tail；等长 → path=tool-message:tail；header:full/pointer 随 log 标注（运行时实锤）。
+- B（固定头部每会话首现）：buildSettlementReceipt 新 option headerShown（默认 false=全头部，向后兼容）；非首现正文=一行指引（the full recovery guide came with an earlier receipt this session — … re-send THAT call unchanged…）+条目行；返回新增 headerFull: !headerShown && !allCovered（covered 塌缩不算全头部）；调用点经 state.receiptHeaderShown（createGuardState 新增 WeakSet，agent 键，独立于 chains 的 interjection 重置）仅在 delivered && receipt.headerFull 时落旗——首现回执若被跳过（A 轨）不耗首现额度。
+- 编辑实施：index.js 九 hunk 单 patch 原子生效（builder JSDoc/options/headerLines 组装/return/annex JSDoc/Path2+helper/state 字段/调用点）；node --check SYNTAX_OK；POST=0F468FC1/2413L/123587B（junction 同体 jct_md5 同值）；pkg 2.1.12→2.1.13（2DE526D6/1609B）。
+- 测试同步改写（tests/ 三文件 6 轮 patch）：c41=T1/T3 悬空基线改 try/catch+断言基线必 throw、validatePairing 补 toolCallId 销账分支（session 级形状建模缺口修复）、T3 恢复 Path-1 断言（见上）、T4 改独立追加+原 user 同引用不动、T5 改跳过同引用、T7 改现行 ≤400 平坦门契约（≤400 捕获/大体永不捕获/prose 不捕获三断言）、T8 counts 正则改现行 'ok, N matches, L L, Nch' 格式、新增 T9 头部首现（headerFull/pointer 文案/指针回执仍可安全追加）；pairing-safety.test.mjs=Shape5 改独立追加断言（user 消息同引用不动）；regression=C31 夹具删 assistant 悬空形态（v2.1.13 禁止该形状逼合并）改独立追加断言（长度+1、receipt 自成消息、user 原样）、L1879 回执 banner 检查 covered 塌缩兼容（probeHotfixPresence 本机=true 之环境漂移）、C34 outgoing-drop 改独立追加断言、v2.1.6 msg 项检查拆两用例（v2.1.11 带正文行 + 无正文旧文案）、v2.1.6 escalation 检查改 v2.1.12 三态首态文案（body delivered this receipt）。
+- 终验：c41 9/9（exit 0）、pairing-safety 9/9、hotfix-verify 24/24、regression 235/0（exit 0，ALL GREEN+磁盘指纹核验）。runner 结构注记：regression 的 exit(1) 门（L2349）在 v2.1.6 节之前，门后节的 FAIL 不影响退出码——本轮清偿的三笔陈账（msg 文案 v2.1.11 漂移、escalation 文案 v2.1.12 漂移、c41 T7/T8 契约漂移）均系门后区域历史未跑到的欠账，非 v2.1.13 引入。
+- 队列机制观察（入册）：回执 maxItems=8 保新弃旧切片（builder L1102 slice(missing.length-maxItems)）+ windowMs 回看窗双层过滤——窗口外且未 wedge 的项永不补送（本轮 #280 尾段 926ch 曾连饿三轮，重发新读解决）；收轮纪律=每轮 ≤7 新调用可保最老在途项入槽。
+- C 轨（子代理 upstream-delay-probe，全程只读零改文件）终稿：「延迟一轮」根因高置信定案——rc.2 核心链（agent-loop buildRequest:1089 → session-store deriveMessages:1193-1208 同步 fold → dsh-tools result append surfaceOp:append 同步入面）构造正确，wire 恒走 deriveMessages 分支；守卫 v2.1.0 前提「decision.messages=完整出站数组」在 rc.2 为假（preStep 的 decision.messages=inbox.claim 仅本轮认领项+runtime-context）→ 系统性误报（活体铁证：turn-2 回执把模型上下文里完整可见的 4 条 user message 报缺失；12-16 checkpoint 消息以回执附件出现同属误报）→ wedge escalation 携 4026ch 截断体成为结果主投递通道 → 「当轮只见回执、下轮正文到」的表观即此。行为学铁证：当前 npx 构建（b86ed90107c62dab）配对校验器为未打补丁 throw 版（dsh-pairing-hotfix 被 npx 升级刷掉未重打），每请求必跑却零 throw → wire 实际健康。修复提案（均另批另授权）：主修=守卫基准切回 deriveMessages（rc.2 下守卫与 buildRequest 同源同步调用无丢失窗，误报归零、真缺失仍全检出；v2.1.0 换基准理由属 rc.5 时代已失效）或推动 agent/request-built seam 暴露真出站数组；副修=对当前 npx 缓存重打 dsh-pairing-hotfix（幂等 skill 在案）；噪声治理=receiptCheck 默认 off 或同 callId 连续 ≥3 轮防抖；probe 小修=resolve 路径由 host 注入（__setHotfixProbe 已预留）+ probe.resolved=false 时默认 true 反转为 false+告警（现默认 true 是唯一假阳性路径）。验证方案=llm/stream 侧只读 wire dump 跑 5 轮 + receiptCheck off A/B + replay 探针（回执报缺失的 callId 原样重发+同轮 deriveMessages 核对在场性）。追问确认：A/B 与主修正交独立成立——A 的悬空跳过恰防未打补丁校验器 E4（尾部悬空 throw）形状，放大器缺席期是保命逻辑。
+- 待重启生效；生效后观察项：①回执注入形态=独立尾消息或 tool 尾附注，user 消息零拼接；②同会话第二次及以后回执=一行指引+条目；③悬空轮=SKIPPED warn 且条目保 pending 下轮再报。
+- 远程 /wh-barn2/dsh_repeat/plugin 同步候用户验收后另批执行（v2.1.12 部署流程在案：绝对路径锚定/base64 分块/md5 三重对账）。
