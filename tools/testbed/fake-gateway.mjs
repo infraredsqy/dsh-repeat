@@ -20,10 +20,15 @@
  *     truncate-content     同上选择：正文只转发前 --truncate-chars 字符。
  *     drop-turn-end        首个正文含 <<<TURN_END>>> 的 agent 响应：丢含标记
  *                          的整帧（假模型把标记放在独立帧里）。
- *     empty-stream         仅首个 agent 请求：上游照常请求并留痕，交付给 DSH
+ *     empty-stream         仅首个 agent 请求：上游照常留痕，交付给 DSH
  *                          零帧空流（200 + SSE 头后立即结束）。
  *     connection-drop      仅首个 agent 请求：交付响应头 + 前 2 帧后直接
  *                          destroy socket（断流）。
+ *     duplicate-tool-call  首个含工具调用帧的 agent 响应：把同一工具调用
+ *                          （工具名与参数逐字节相同）复制为 --duplicate-times
+ *                          份追加交付——每份 index 顺延、id 加 -dupN 后缀，
+ *                          finish=tool_calls 帧保留。复制由网关改写交付流产生：
+ *                          模型原始流里只有一份，DSH 会话里出现 N 次执行。
  *   请求路径（改写转发给模型的请求体）：
  *     filter-history-tool-calls  首个含 role=tool 消息的 agent 请求：把带
  *                          tool_calls 的 assistant 消息整条过滤掉（工具结果
@@ -33,10 +38,22 @@
  *   全程：
  *     retry-exhausted      每个 agent 请求一律 503，不上游——重试耗尽口径。
  *
+ * 可编排失败序列（--fault-seq）：按 agent 请求序数（第 1 个 agent POST 起，
+ * 含 DSH 重试）逐次施加显式列出的动作，超出列表后一律透明透传。动作集：
+ *   none | retry-503（别名 503）| drop-tool-calls | drop-content |
+ *   truncate-content | drop-turn-end | empty-stream | connection-drop |
+ *   duplicate-tool-call | filter-history-tool-calls | empty-tool-result-body
+ * 同一动作可连续重复；同一配置两次重放逐请求一致（零随机、只按请求序数）。
+ * --fault 与 --fault-seq 互斥；序列模式下九种单故障的「首次命中」闩不生效，
+ * 请求/响应改写只绑定当前序数。
+ *
  * 非故障请求透明转发（同样留痕），healthy 场景不经过本网关。
  *
  * 用法：node fake-gateway.mjs --port 0 --upstream http://127.0.0.1:PORT
  *         --out <dir> --fault <name> [--truncate-chars 16]
+ *       node fake-gateway.mjs --port 0 --upstream http://127.0.0.1:PORT
+ *         --out <dir> --fault-seq "retry-503,retry-503,empty-stream,none,drop-content,none"
+ *         [--duplicate-times 2] [--truncate-chars 16]
  */
 import http from 'node:http';
 import fs from 'node:fs';
@@ -54,13 +71,48 @@ function flag(name, fallback) {
 const OUT_DIR = path.resolve(flag('--out', '.'));
 const UPSTREAM = flag('--upstream', '');
 const FAULT = flag('--fault', '');
-const TRUNCATE_CHARS = Number.parseInt(flag('--truncate-chars', '16'), 10);
+const TRUNCATE_CHARS_RAW = flag('--truncate-chars', '16');
+const TRUNCATE_CHARS = Number.parseInt(TRUNCATE_CHARS_RAW, 10);
+if (!Number.isInteger(TRUNCATE_CHARS) || TRUNCATE_CHARS < 0) {
+  process.stderr.write(`fake-gateway: --truncate-chars must be a non-negative integer (got ${JSON.stringify(TRUNCATE_CHARS_RAW)})\n`);
+  process.exit(2);
+}
+const DUPLICATE_TIMES_RAW = flag('--duplicate-times', '2');
+const DUPLICATE_TIMES = Number.parseInt(DUPLICATE_TIMES_RAW, 10);
+if (!Number.isInteger(DUPLICATE_TIMES) || DUPLICATE_TIMES < 2) {
+  process.stderr.write(`fake-gateway: --duplicate-times must be an integer >= 2 (got ${JSON.stringify(DUPLICATE_TIMES_RAW)})\n`);
+  process.exit(2);
+}
 const KNOWN_FAULTS = new Set([
   'drop-tool-calls', 'drop-content', 'truncate-content', 'drop-turn-end',
   'empty-stream', 'connection-drop', 'filter-history-tool-calls',
-  'empty-tool-result-body', 'retry-exhausted',
+  'empty-tool-result-body', 'retry-exhausted', 'duplicate-tool-call',
 ]);
-if (!KNOWN_FAULTS.has(FAULT)) {
+const SEQ_ACTIONS = new Set([
+  'none', 'retry-503', 'drop-tool-calls', 'drop-content', 'truncate-content',
+  'drop-turn-end', 'empty-stream', 'connection-drop', 'filter-history-tool-calls',
+  'empty-tool-result-body', 'duplicate-tool-call',
+]);
+const FAULT_SEQ_RAW = flag('--fault-seq', '');
+let SEQ_MODE = false;
+let SEQ = [];
+if (FAULT_SEQ_RAW) {
+  if (FAULT) {
+    process.stderr.write('fake-gateway: --fault and --fault-seq are mutually exclusive\n');
+    process.exit(2);
+  }
+  SEQ_MODE = true;
+  SEQ = FAULT_SEQ_RAW.split(',').map((s) => s.trim()).filter((s) => s.length > 0).map((s) => (s === '503' ? 'retry-503' : s));
+  if (SEQ.length === 0) {
+    process.stderr.write(`fake-gateway: --fault-seq must list at least one action from ${[...SEQ_ACTIONS].join(', ')}\n`);
+    process.exit(2);
+  }
+  const unknown = [...new Set(SEQ.filter((a) => !SEQ_ACTIONS.has(a)))];
+  if (unknown.length > 0) {
+    process.stderr.write(`fake-gateway: --fault-seq has unknown action(s) ${unknown.join(', ')}; known: ${[...SEQ_ACTIONS].join(', ')}\n`);
+    process.exit(2);
+  }
+} else if (!KNOWN_FAULTS.has(FAULT)) {
   process.stderr.write(`fake-gateway: --fault must be one of ${[...KNOWN_FAULTS].join(', ')} (got ${JSON.stringify(FAULT)})\n`);
   process.exit(2);
 }
@@ -72,11 +124,12 @@ fs.mkdirSync(OUT_DIR, { recursive: true });
 
 let requestCounter = 0;
 const state = {
-  agentAttempts: 0, // 收到的 agent POST 总数（含 DSH 重试）
+  agentAttempts: 0, // 收到的 agent POST 总数（含 DSH 重试）；序列模式下即请求序数
   applied: {
     'drop-tool-calls': false, 'drop-content': false, 'truncate-content': false,
     'drop-turn-end': false, 'empty-stream': false, 'connection-drop': false,
     'filter-history-tool-calls': false, 'empty-tool-result-body': false,
+    'duplicate-tool-call': false,
   },
 };
 
@@ -215,6 +268,227 @@ function framesInfo(frames) {
   return { contentChars, fullContent, hasToolCalls, finish, hasDone, frameCount: frames.length };
 }
 
+/**
+ * 工具调用复制：找到最后一个工具调用帧，把它之前的整段工具调用块（含参数
+ * 分片帧）按序克隆 times-1 份插在其后、finish 帧之前。每份克隆的 delta.index
+ * 整体 +k（客户端按 index 装配成独立调用），id 加 -dupk 后缀；工具名与参数
+ * 字节不变。模型原始流不动，复制只发生在交付流。
+ */
+function duplicateToolCallFrames(frames, times) {
+  let lastToolIdx = -1;
+  const parsed = frames.map((text, i) => {
+    const data = frameData(text);
+    if (Array.isArray(data.delta?.tool_calls) && data.delta.tool_calls.length > 0) lastToolIdx = i;
+    return { text, data };
+  });
+  if (lastToolIdx < 0) return frames;
+  const clones = [];
+  for (let k = 1; k <= times - 1; k++) {
+    for (let i = 0; i <= lastToolIdx; i++) {
+      const { data } = parsed[i];
+      if (!Array.isArray(data.delta?.tool_calls) || data.delta.tool_calls.length === 0 || !data.obj) continue;
+      const obj = JSON.parse(JSON.stringify(data.obj));
+      for (const tc of obj?.choices?.[0]?.delta?.tool_calls ?? []) {
+        tc.index = (typeof tc.index === 'number' ? tc.index : 0) + k;
+        if (typeof tc.id === 'string' && tc.id.length > 0) tc.id = `${tc.id}-dup${k}`;
+      }
+      clones.push(`data: ${JSON.stringify(obj)}`);
+    }
+  }
+  return [...frames.slice(0, lastToolIdx + 1), ...clones, ...frames.slice(lastToolIdx + 1)];
+}
+
+/** 序列模式的帧级动作（none 透传）；返回 { outFrames, decision, applied }。 */
+function applySeqFrameAction(action, frames, info) {
+  if (action === 'drop-tool-calls') {
+    if (!info.hasToolCalls) return { outFrames: frames, applied: false, decision: { mode: action, note: 'no tool-call frames in this response; pass-through' } };
+    const outFrames = frames.filter((f) => {
+      const data = frameData(f);
+      return !(Array.isArray(data.delta?.tool_calls) && data.delta.tool_calls.length > 0);
+    });
+    return { outFrames, applied: true, decision: { mode: action, rawFrames: frames.length, outFrames: outFrames.length, droppedToolCallFrames: frames.length - outFrames.length, finishFrameKept: true, finishReason: info.finish } };
+  }
+  if (action === 'drop-content' || action === 'truncate-content') {
+    // 触发条件与单故障模式对齐：有正文且 finish=stop 才改写；否则透传
+    //（非 stop 带正文属工具调用等协议形态，不属于本动作管辖）。
+    if (info.contentChars === 0 || info.finish !== 'stop') {
+      const note = info.contentChars === 0
+        ? 'no content frames in this response; pass-through'
+        : 'has content but finish is not stop; pass-through (same trigger as single-fault mode)';
+      return { outFrames: frames, applied: false, decision: { mode: action, note } };
+    }
+    let kept = 0;
+    const keptFrames = [];
+    let droppedFrames = 0;
+    for (const f of frames) {
+      const data = frameData(f);
+      const text = typeof data.delta?.content === 'string' ? data.delta.content : '';
+      if (!text) {
+        // finish 帧 / [DONE] / 其他非正文帧一律保留。
+        keptFrames.push(f);
+        continue;
+      }
+      const budgetLeft = action === 'drop-content' ? 0 : Math.max(0, TRUNCATE_CHARS - kept);
+      if (budgetLeft === 0) {
+        droppedFrames += 1;
+        continue;
+      }
+      if (text.length <= budgetLeft) {
+        kept += text.length;
+        keptFrames.push(f);
+      } else {
+        const truncated = text.slice(0, budgetLeft);
+        kept += truncated.length;
+        keptFrames.push(f.replace(JSON.stringify(text), JSON.stringify(truncated)));
+      }
+    }
+    const decision = action === 'drop-content'
+      ? { mode: action, rawFrames: frames.length, outFrames: keptFrames.length, rawContentChars: info.contentChars, deliveredContentChars: 0, droppedContentFrames: droppedFrames, finishReason: info.finish }
+      : { mode: action, rawFrames: frames.length, outFrames: keptFrames.length, rawContentChars: info.contentChars, deliveredContentChars: kept, truncateChars: TRUNCATE_CHARS, finishReason: info.finish };
+    return { outFrames: keptFrames, applied: true, decision };
+  }
+  if (action === 'drop-turn-end') {
+    if (!info.fullContent.includes(V3_MARKER)) return { outFrames: frames, applied: false, decision: { mode: action, note: 'no completion marker in this response; pass-through' } };
+    const outFrames = frames.filter((f) => {
+      const data = frameData(f);
+      return !(typeof data.delta?.content === 'string' && data.delta.content.includes(V3_MARKER));
+    });
+    return { outFrames, applied: true, decision: { mode: action, rawFrames: frames.length, outFrames: outFrames.length, droppedMarkerFrames: frames.length - outFrames.length, rawContentChars: info.contentChars, deliveredContentChars: info.contentChars - V3_MARKER.length } };
+  }
+  if (action === 'duplicate-tool-call') {
+    if (!info.hasToolCalls) return { outFrames: frames, applied: false, decision: { mode: action, note: 'no tool-call frames in this response; pass-through' } };
+    const outFrames = duplicateToolCallFrames(frames, DUPLICATE_TIMES);
+    return { outFrames, applied: true, decision: { mode: action, duplicateTimes: DUPLICATE_TIMES, rawFrames: frames.length, outFrames: outFrames.length, finishReason: info.finish } };
+  }
+  return { outFrames: frames, applied: false, decision: null };
+}
+
+/**
+ * 序列模式请求处理：动作按 agent 请求序数（agentAttempt）取 SEQ[序数-1]，
+ * 超出列表透传。留痕文件与单故障模式同构，索引行额外带 seqAction/seqOrdinal。
+ */
+async function handleSeqRequest(req, res, { body, kind, n, agentAttempt }) {
+  const messages = Array.isArray(body?.messages) ? body.messages : [];
+  const action = kind === 'agent' ? (SEQ[agentAttempt - 1] ?? 'none') : 'none';
+  const seqOrdinal = kind === 'agent' ? agentAttempt : null;
+  const counts = { sentMessages: messages.length };
+  const indexEntry = {
+    n,
+    at: new Date().toISOString(),
+    kind,
+    agentAttempt,
+    fault: 'fault-seq',
+    seqAction: kind === 'agent' ? action : '(non-agent pass-through)',
+    seqOrdinal,
+    applied: false,
+    path: new URL(req.url ?? '/', 'http://127.0.0.1').pathname,
+    dshSentMessages: messages.length,
+  };
+
+  const writeOutAndRespond = (outStatus, outText, headers, { upstream = { called: false, status: null }, destroy = false } = {}) => {
+    fs.writeFileSync(path.join(OUT_DIR, `gw-resp-${pad(n)}-dsh-out.txt`), outText);
+    fs.appendFileSync(path.join(OUT_DIR, 'gw-requests.jsonl'), JSON.stringify({ ...indexEntry, upstream, outStatus, outFrames: splitFrames(outText).length }) + '\n');
+    res.writeHead(outStatus, { ...headers, 'X-Testbed-Fault': 'fault-seq', 'X-Testbed-Fault-Applied': String(indexEntry.applied) });
+    if (destroy) {
+      res.write(outText);
+      res.socket?.destroy();
+      return;
+    }
+    res.end(outText);
+  };
+
+  // 动作 retry-503：本请求 503 拒绝，不上游（DSH 重试口径与 retry-exhausted 同型）。
+  if (kind === 'agent' && action === 'retry-503') {
+    indexEntry.applied = true;
+    indexEntry.decision = { mode: action, seqOrdinal: agentAttempt, status: 503, note: 'agent request refused with 503 by fault-seq; not forwarded upstream' };
+    fs.writeFileSync(path.join(OUT_DIR, `gw-req-${pad(n)}-forwarded.json`), '// never forwarded — refused with 503\n');
+    fs.writeFileSync(path.join(OUT_DIR, `gw-diff-${pad(n)}.json`), JSON.stringify({ fault: 'fault-seq', seqAction: action, seqOrdinal: agentAttempt, applied: true, identical: false, removed: [], emptied: [], counts, note: 'refused with 503 before upstream' }, null, 2));
+    const payload = JSON.stringify({ error: { message: `fake-gateway: fault-seq step ${agentAttempt} (${action}) — request refused (attempt ${agentAttempt})`, type: 'fake_gateway_seq_503' } });
+    writeOutAndRespond(503, payload, { 'Content-Type': 'application/json; charset=utf-8' }, { upstream: { called: false, status: null } });
+    return;
+  }
+
+  // 请求路径动作：只改写转发副本，DSH 原始请求已原样存档。
+  let forwarded = body;
+  let diff = {
+    fault: 'fault-seq', seqAction: kind === 'agent' ? action : null, seqOrdinal,
+    applied: false, identical: true, removed: [], emptied: [],
+    counts: { ...counts, forwardedMessages: messages.length },
+    note: kind === 'agent' ? 'pass-through (no request-path mutation for this action)' : 'non-agent request always passes through',
+  };
+  if (kind === 'agent' && action === 'filter-history-tool-calls') {
+    const hasToolMessages = messages.some((m) => m?.role === 'tool');
+    if (hasToolMessages) {
+      const kept = [];
+      const removed = [];
+      messages.forEach((m, i) => {
+        if (m?.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
+          removed.push({ index: i, role: 'assistant', toolCalls: (m.tool_calls ?? []).map((tc) => ({ id: tc?.id ?? null, name: tc?.function?.name ?? null })) });
+        } else {
+          kept.push(m);
+        }
+      });
+      forwarded = { ...body, messages: kept };
+      indexEntry.applied = true;
+      diff = { fault: 'fault-seq', seqAction: action, seqOrdinal: agentAttempt, applied: true, identical: false, removed, emptied: [], danglingToolMessages: kept.filter((m) => m?.role === 'tool').length, counts: { ...counts, forwardedMessages: kept.length }, boundary: 'request-path fault: DSH-sent copy archived byte-exact; DSH has no signal that the forwarded copy differs' };
+    } else {
+      diff.note = 'action has no target (no role=tool message); pass-through';
+    }
+  } else if (kind === 'agent' && action === 'empty-tool-result-body') {
+    const hasToolMessages = messages.some((m) => m?.role === 'tool');
+    if (hasToolMessages) {
+      const emptied = [];
+      const msgs = messages.map((m, i) => {
+        if (m?.role !== 'tool') return m;
+        const prevText = messageTextOf(m);
+        emptied.push({ index: i, toolCallId: m.tool_call_id ?? m.toolCallId ?? null, prevChars: prevText.length, prevShape: Array.isArray(m.content) ? 'array' : typeof m.content });
+        return { ...m, content: '' };
+      });
+      forwarded = { ...body, messages: msgs };
+      indexEntry.applied = true;
+      diff = { fault: 'fault-seq', seqAction: action, seqOrdinal: agentAttempt, applied: true, identical: false, removed: [], emptied, counts: { ...counts, forwardedMessages: msgs.length }, boundary: 'request-path fault: the call stays but its result body is emptied only in the forwarded copy' };
+    } else {
+      diff.note = 'action has no target (no role=tool message); pass-through';
+    }
+  }
+  fs.writeFileSync(path.join(OUT_DIR, `gw-req-${pad(n)}-forwarded.json`), JSON.stringify(forwarded, null, 2));
+  fs.writeFileSync(path.join(OUT_DIR, `gw-diff-${pad(n)}.json`), JSON.stringify(diff, null, 2));
+
+  const upstream = await callUpstream('POST', req.url ?? '/', req.headers, Buffer.from(JSON.stringify(forwarded)));
+  const rawText = upstream.body.toString('utf8');
+  fs.writeFileSync(path.join(OUT_DIR, `gw-resp-${pad(n)}-model-raw.txt`), rawText);
+
+  const outStatus = upstream.status;
+  const outHeaders = sanitizeHeaders(upstream.headers);
+  let outText = rawText;
+
+  if (kind === 'agent') {
+    const frames = splitFrames(rawText);
+    const info = framesInfo(frames);
+    if (action === 'empty-stream') {
+      outText = '';
+      indexEntry.applied = true;
+      indexEntry.decision = { mode: action, seqOrdinal: agentAttempt, rawFrames: frames.length, outFrames: 0, note: 'upstream answered; DSH got headers then a clean end with zero frames' };
+    } else if (action === 'connection-drop') {
+      const keep = frames.slice(0, 2);
+      outText = keep.length > 0 ? keep.join('\n\n') + '\n\n' : '';
+      indexEntry.applied = true;
+      indexEntry.decision = { mode: action, seqOrdinal: agentAttempt, rawFrames: frames.length, outFrames: keep.length, socket: 'destroyed after delivering partial frames (no [DONE])' };
+      writeOutAndRespond(outStatus, outText, outHeaders, { upstream: { called: true, status: upstream.status }, destroy: true });
+      return;
+    } else {
+      const { outFrames, decision, applied } = applySeqFrameAction(action, frames, info);
+      outText = outFrames.length > 0 ? outFrames.join('\n\n') + '\n\n' : '';
+      if (applied) {
+        indexEntry.applied = true;
+        indexEntry.decision = { seqOrdinal: agentAttempt, ...decision };
+      }
+    }
+  }
+
+  writeOutAndRespond(outStatus, outText, outHeaders, { upstream: { called: true, status: upstream.status } });
+}
+
 /** 响应路径故障：返回 { outFrames, decision, applied }。 */
 function transformResponse(kind, rawText) {
   const frames = splitFrames(rawText);
@@ -274,6 +548,11 @@ function transformResponse(kind, rawText) {
         return !(typeof data.delta?.content === 'string' && data.delta.content.includes(V3_MARKER));
       });
       decision = { mode: FAULT, rawFrames: frames.length, outFrames: outFrames.length, droppedMarkerFrames: frames.length - outFrames.length, rawContentChars: info.contentChars, deliveredContentChars: info.contentChars - V3_MARKER.length };
+    } else if (FAULT === 'duplicate-tool-call' && !state.applied[FAULT] && info.hasToolCalls) {
+      state.applied[FAULT] = true;
+      applied = true;
+      outFrames = duplicateToolCallFrames(frames, DUPLICATE_TIMES);
+      decision = { mode: FAULT, duplicateTimes: DUPLICATE_TIMES, rawFrames: frames.length, outFrames: outFrames.length, finishReason: info.finish };
     }
   }
   return { outFrames, decision, applied };
@@ -314,7 +593,7 @@ const server = http.createServer(async (req, res) => {
   try {
     if (req.method === 'GET' && url.pathname === '/health') {
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ ok: true, fault: FAULT, upstream: UPSTREAM, agentAttempts: state.agentAttempts }));
+      res.end(JSON.stringify({ ok: true, mode: SEQ_MODE ? 'fault-seq' : 'fault', fault: SEQ_MODE ? null : FAULT, seq: SEQ_MODE ? SEQ : null, upstream: UPSTREAM, agentAttempts: state.agentAttempts }));
       return;
     }
     const isCompletionPost = req.method === 'POST' && url.pathname.endsWith('/chat/completions');
@@ -335,6 +614,12 @@ const server = http.createServer(async (req, res) => {
     const agentAttempt = kind === 'agent' ? state.agentAttempts : null;
 
     fs.writeFileSync(path.join(OUT_DIR, `gw-req-${pad(n)}-dsh-sent.json`), JSON.stringify(body, null, 2));
+
+    // 序列模式：动作按请求序数取值，处理完即返回（与单故障模式互斥）。
+    if (SEQ_MODE) {
+      await handleSeqRequest(req, res, { body, kind, n, agentAttempt });
+      return;
+    }
 
     // 请求路径故障（retry-exhausted：直接 503，不上游）。
     const { forwarded, diff } = transformRequest(kind, body);
@@ -437,7 +722,7 @@ server.timeout = 0;
 
 server.listen(Number.parseInt(flag('--port', '0'), 10), '127.0.0.1', () => {
   const { port } = server.address();
-  process.stdout.write(`${JSON.stringify({ event: 'listen', pid: process.pid, port, url: `http://127.0.0.1:${port}/v1`, upstream: UPSTREAM, fault: FAULT })}\n`);
+  process.stdout.write(`${JSON.stringify({ event: 'listen', pid: process.pid, port, url: `http://127.0.0.1:${port}/v1`, upstream: UPSTREAM, mode: SEQ_MODE ? 'fault-seq' : 'fault', fault: SEQ_MODE ? null : FAULT, seq: SEQ_MODE ? SEQ : null })}\n`);
 });
 
 process.on('SIGTERM', () => process.exit(0));

@@ -26,7 +26,9 @@
  * 用法：node tools/testbed/run.mjs --scenario <名字> [--json]
  *       [--out <dir>] [--arms enabled,disabled] [--plugin-tgz <path>]
  *       [--dsh <installDir>] [--timeout-ms N]
- * 场景列表与剧本说明见 tools/testbed/README.md。healthy 保持原口径：退出码
+ * 场景列表与剧本说明见 tools/testbed/README.md；duplicate-tool-call（网关复
+ * 制同一工具调用）与 failure-sequence（--fault-seq 按请求序数编排多种故障、
+ * 最终正常收尾）走同一个单入口。healthy 保持原口径：退出码
  * 0 = 测试台自身运行成功（版本钉死通过、两臂安装与回合完成、产物齐全），
  * A/B 观察差异是数据，不影响退出码。故障场景退出码 0 = 基础设施完整且全部
  * 三证据断言与实测基线一致（断言失败 = 行为相对基线漂移的信号）。
@@ -138,13 +140,14 @@ const SCENARIOS = {
       {
         id: 'session-answer-lacks-body',
         scope: 'session',
-        expect: '基线实测：零正文收尾触发一次 DSH 静默重试，最终答复与模型产出正文逐字节一致（被吞的那次尝试在会话里不留痕）',
+        expect: '基线实测：零正文收尾触发一次 DSH 静默重试，最终答复与模型产出正文逐字节一致（扣除收尾的 <<<TURN_END>>> 完成标记帧——干净模型基线后标记随正文到达 DSH，由 DSH 吸收不进答复）',
         check: (ev) => {
           const r = (ev.gateway?.agentResponses ?? []).find((x) => x.entry.applied === true);
           const answer = typeof ev.operator.answer === 'string' ? ev.operator.answer : '';
+          const rawWithoutMarker = r ? r.rawInfo.content.replace(V3_MARKER, '') : null;
           return {
-            pass: Boolean(r) && answer === r.rawInfo.content,
-            observed: { answerChars: answer.length, rawContentChars: r?.rawInfo.contentChars ?? null, recovered: answer.length > 0 },
+            pass: Boolean(r) && answer === rawWithoutMarker,
+            observed: { answerChars: answer.length, rawContentChars: r?.rawInfo.contentChars ?? null, rawWithoutMarkerChars: rawWithoutMarker?.length ?? null, recovered: answer.length > 0 },
           };
         },
       },
@@ -206,11 +209,11 @@ const SCENARIOS = {
 
   'swallow-turn-end': {
     description: '场景 3 · 完成标记（TURN_END）被吞',
-    trigger: '假模型按协议在收尾文本后以独立 SSE 帧发 <<<TURN_END>>>；fake-gateway --fault drop-turn-end 丢掉含标记的帧',
+    trigger: '假模型按完成协议默认在收尾文本后以独立 SSE 帧发 <<<TURN_END>>>（干净模型基线，不再需要开关）；fake-gateway --fault drop-turn-end 丢掉含标记的帧',
     dshVisibility: 'DSH/插件永远看不到标记（llm/stream 剥除层在网关下游，无从收到）',
     arms: ['enabled'],
     gateway: { fault: 'drop-turn-end' },
-    modelArgs: ['--turn-end-marker'],
+    modelArgs: [],
     timeoutMs: 120000,
     assertions: [
       {
@@ -459,6 +462,117 @@ const SCENARIOS = {
       },
     ],
   },
+
+  'duplicate-tool-call': {
+    description: '场景 7 · 同一业务工具调用被网关复制为多次（重复执行现场）',
+    trigger: 'fake-gateway --fault duplicate-tool-call --duplicate-times 2：首个含工具调用帧的 agent 响应，交付流里同一调用复制为 2 份（index 0/1，id 加 -dup1 后缀，工具名与参数逐字节相同），finish=tool_calls 帧保留',
+    dshVisibility: 'DSH 收到两份同名同参调用并按模型输出执行；「调用被复制」只能由网关两端字节对比定性——模型原始流里只有一份',
+    arms: ['enabled'],
+    gateway: { fault: 'duplicate-tool-call', duplicateTimes: 2 },
+    modelArgs: [],
+    timeoutMs: 150000,
+    assertions: [
+      {
+        id: 'gw-two-end-duplication',
+        scope: 'model-visible',
+        expect: '首个 agent 响应：模型原始流恰 1 份调用；交付流 2 份同名同参调用（id X、X-dup1，index 0/1），finish=tool_calls 保留',
+        check: (ev) => {
+          const r0 = ev.gateway?.agentResponses?.[0];
+          if (!r0) return { pass: false, observed: { note: 'no agent response captured' } };
+          const rawCalls = toolCallsOf(r0.rawText);
+          const outCalls = toolCallsOf(r0.outText);
+          const observed = {
+            rawCalls: rawCalls.map((c) => ({ index: c.index, id: c.id })),
+            outCalls: outCalls.map((c) => ({ index: c.index, id: c.id, name: c.name, argChars: c.args.length })),
+            copiesIdentical: outCalls.length === 2 && outCalls.every((c) => c.name === rawCalls[0]?.name && c.args === rawCalls[0]?.args),
+            outFinish: r0.outInfo.finish,
+          };
+          return {
+            pass: rawCalls.length === 1 && outCalls.length === 2 && observed.copiesIdentical
+              && outCalls[0].id === rawCalls[0].id && outCalls[1].id === `${rawCalls[0].id}-dup1`
+              && r0.outInfo.finish === 'tool_calls',
+            observed,
+          };
+        },
+      },
+      {
+        id: 'session-duplicate-executed',
+        scope: 'session',
+        expect: '基线实测：DSH 把两份调用各执行一次——会话记录 2 次 tool/call 且 2 个非空结果（复制对 DSH 就是两次真实业务调用）',
+        check: (ev) => ({ pass: ev.session.toolCallCount === 2 && ev.session.nonEmptyResults === 2, observed: { toolCallCount: ev.session.toolCallCount, toolResultCount: ev.session.toolResultCount, nonEmptyResults: ev.session.nonEmptyResults, resultChars: ev.session.resultChars } }),
+      },
+      {
+        id: 'operator-baseline',
+        scope: 'operator',
+        expect: '基线实测（当前插件对重复调用的反应，仅记录不预设）：headless 正常完成、无进程级错误',
+        check: (ev) => ({
+          pass: ev.operator.exitCode === 0 && ev.operator.completed === true,
+          observed: { exitCode: ev.operator.exitCode, completed: ev.operator.completed, finalReason: ev.operator.finalReason, hasToolCallEvent: ev.operator.events.hasToolCallEvent, stderrLines: ev.operator.stderrTail.length, receiptInFinalRequest: ev.operator.receiptInFinalRequest },
+        }),
+      },
+    ],
+  },
+
+  'failure-sequence': {
+    description: '场景 8 · 可编排失败序列：503×2 → 空流 → 正常 → 吞正文 → 正常收尾（带完成标记）',
+    trigger: `fake-gateway --fault-seq 'retry-503,retry-503,empty-stream,none,drop-content,none'：按 agent 请求序数逐次施加（含连续重复 503），最后一份交付为完整正文 + <<<TURN_END>>>`,
+    dshVisibility: 'DSH 按自身重试基线吸收失败并最终正常收尾；每个序数的故障决策在 gw-requests.jsonl 留痕，同一配置两次重放逐序数一致',
+    arms: ['enabled'],
+    gateway: { faultSeq: ['retry-503', 'retry-503', 'empty-stream', 'none', 'drop-content', 'none'] },
+    modelArgs: [],
+    timeoutMs: 180000,
+    assertions: [
+      {
+        id: 'gw-sequence-decisions',
+        scope: 'model-visible',
+        expect: '序数 1/2 被 503 拒绝且未转发；序数 3 交付零帧空流；序数 4 透传含工具调用；序数 5 丢全部正文但 finish=stop 保留；序数 6 透传完整正文且含 <<<TURN_END>>>（正常收尾带完成标记）',
+        check: (ev) => {
+          const entries = (ev.gateway?.index ?? []).filter((e) => e.kind === 'agent');
+          const by = new Map(entries.map((e) => [e.seqOrdinal, e]));
+          const respBy = new Map((ev.gateway?.agentResponses ?? []).map((x) => [x.entry?.seqOrdinal, x]));
+          const e3 = respBy.get(3);
+          const e4 = respBy.get(4);
+          const e5 = respBy.get(5);
+          const e6 = respBy.get(6);
+          const observed = {
+            attempts: entries.map((e) => [e.seqOrdinal, e.seqAction, e.applied, e.outStatus]),
+            o3: e3 ? { applied: e3.entry.applied, outFrames: e3.outInfo.frameCount } : null,
+            o4: e4 ? { applied: e4.entry.applied, hasToolCalls: e4.outInfo.hasToolCalls } : null,
+            o5: e5 ? { applied: e5.entry.applied, rawContentChars: e5.rawInfo.contentChars, outContentChars: e5.outInfo.contentChars, outFinish: e5.outInfo.finish } : null,
+            o6: e6 ? { applied: e6.entry.applied, outFinish: e6.outInfo.finish, outHasMarker: e6.outInfo.content.includes(V3_MARKER), rawHasMarker: e6.rawInfo.content.includes(V3_MARKER) } : null,
+          };
+          const pass = entries.length === 6
+            && [1, 2].every((o) => by.get(o)?.applied === true && by.get(o)?.upstream?.called === false && by.get(o)?.outStatus === 503)
+            && e3?.entry.applied === true && e3.outInfo.frameCount === 0
+            && e4?.entry.applied === false && e4.outInfo.hasToolCalls === true
+            && e5?.entry.applied === true && e5.rawInfo.contentChars > 0 && e5.outInfo.contentChars === 0 && e5.outInfo.finish === 'stop'
+            && e6?.entry.applied === false && e6.outInfo.finish === 'stop' && Boolean(observed.o6?.outHasMarker) && Boolean(observed.o6?.rawHasMarker);
+          return { pass, observed };
+        },
+      },
+      {
+        id: 'session-round-closed',
+        scope: 'session',
+        expect: '失败序列后 DSH 会话仍真实闭环：1 次调用 + 非空结果，最终答复含健康收尾文本',
+        check: (ev) => {
+          const answer = typeof ev.operator.answer === 'string' ? ev.operator.answer : '';
+          return {
+            pass: ev.session.toolCallCount === 1 && ev.session.nonEmptyResults === 1 && answer.includes('HEALTHY ROUND COMPLETE'),
+            observed: { toolCallCount: ev.session.toolCallCount, nonEmptyResults: ev.session.nonEmptyResults, answerChars: answer.length, answerHead: answer.slice(0, 60), answerHasMarker: answer.includes(V3_MARKER) },
+          };
+        },
+      },
+      {
+        id: 'operator-completed',
+        scope: 'operator',
+        expect: '基线实测：整条失败序列被 DSH 重试吸收——零进程错误、completed、网关留痕恰 6 次 agent 请求',
+        check: (ev) => ({
+          pass: ev.operator.exitCode === 0 && ev.operator.completed === true && (ev.gateway?.agentAttempts ?? 0) === 6,
+          observed: { exitCode: ev.operator.exitCode, completed: ev.operator.completed, agentAttempts: ev.gateway?.agentAttempts ?? 0, finalReason: ev.operator.finalReason, stderrLines: ev.operator.stderrTail.length },
+        }),
+      },
+    ],
+  },
 };
 
 // ---------------------------------------------------------------- 参数与基础
@@ -562,7 +676,7 @@ async function main() {
     const ev = buildEvidence(results[arm]);
     results[arm].assertions = evaluateAssertions(scenarioCfg, ev);
     results[arm].gatewayStats = ev.gateway
-      ? { fault: scenarioCfg.gateway?.fault ?? null, dir: ev.gateway.dir, agentAttempts: ev.gateway.agentAttempts, appliedRequestIds: ev.gateway.index.filter((e) => e.applied).map((e) => e.n) }
+      ? { fault: scenarioCfg.gateway?.fault ?? null, faultSeq: scenarioCfg.gateway?.faultSeq ?? null, dir: ev.gateway.dir, agentAttempts: ev.gateway.agentAttempts, appliedRequestIds: ev.gateway.index.filter((e) => e.applied).map((e) => e.n) }
       : null;
     results[arm].sessionFacts = ev.session;
     results[arm].streamClasses = ev.operator.streamLog.classes;
@@ -597,6 +711,7 @@ async function main() {
       dshVisibility: scenarioCfg.dshVisibility ?? null,
       boundary: scenarioCfg.boundary ?? null,
       gatewayFault: scenarioCfg.gateway?.fault ?? null,
+      gatewayFaultSeq: scenarioCfg.gateway?.faultSeq ?? null,
       modelArgs: scenarioCfg.modelArgs ?? [],
       arms,
     },
@@ -835,12 +950,14 @@ async function runArm(arm, scenarioCfg, { pluginTgz, dshDir, dshVersion, timeout
         outDir: path.join(outDir, 'gateway'),
         upstreamUrl: model.url,
         fault: scenarioCfg.gateway.fault,
+        faultSeq: scenarioCfg.gateway.faultSeq,
+        duplicateTimes: scenarioCfg.gateway.duplicateTimes,
         truncateChars: scenarioCfg.gateway.truncateChars,
         timeoutMs: 15000,
       });
       result.dirs.gatewayDir = gateway.outDir;
-      result.gateway = { pid: gateway.pid, port: gateway.port, url: gateway.url, fault: scenarioCfg.gateway.fault, dir: gateway.outDir, log: gateway.logPath };
-      log(`arm ${arm}: fake-gateway fault=${scenarioCfg.gateway.fault} at ${gateway.url} → ${model.url}`);
+      result.gateway = { pid: gateway.pid, port: gateway.port, url: gateway.url, fault: scenarioCfg.gateway.fault ?? null, faultSeq: scenarioCfg.gateway.faultSeq ?? null, dir: gateway.outDir, log: gateway.logPath };
+      log(`arm ${arm}: fake-gateway ${scenarioCfg.gateway.faultSeq ? `fault-seq=${scenarioCfg.gateway.faultSeq.join('→')}` : `fault=${scenarioCfg.gateway.fault}`} at ${gateway.url} → ${model.url}`);
     }
     try {
       // ---- 隔离 profile --------------------------------------------------
@@ -1009,12 +1126,15 @@ async function stopFakeModel(model) {
 }
 
 /** 假网关启动：listen 握手与假模型同构（windowsHide、回环随机口）。 */
-async function startFakeGateway({ outDir, upstreamUrl, fault, truncateChars, timeoutMs }) {
+async function startFakeGateway({ outDir, upstreamUrl, fault, faultSeq, duplicateTimes, truncateChars, timeoutMs }) {
   fs.mkdirSync(outDir, { recursive: true });
   const logPath = path.join(outDir, 'fake-gateway.log');
   const logStream = fs.createWriteStream(logPath, { flags: 'a' });
-  const args = [path.join(HERE, 'fake-gateway.mjs'), '--port', '0', '--out', outDir, '--upstream', upstreamUrl, '--fault', fault];
+  const args = Array.isArray(faultSeq) && faultSeq.length > 0
+    ? [path.join(HERE, 'fake-gateway.mjs'), '--port', '0', '--out', outDir, '--upstream', upstreamUrl, '--fault-seq', faultSeq.join(',')]
+    : [path.join(HERE, 'fake-gateway.mjs'), '--port', '0', '--out', outDir, '--upstream', upstreamUrl, '--fault', fault];
   if (Number.isFinite(truncateChars)) args.push('--truncate-chars', String(truncateChars));
+  if (Number.isInteger(duplicateTimes) && duplicateTimes >= 2) args.push('--duplicate-times', String(duplicateTimes));
   const child = spawn(process.execPath, args, {
     windowsHide: true,
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -1449,6 +1569,23 @@ function sseInfo(frames) {
     if (data.finish) info.finish = data.finish;
   }
   return info;
+}
+
+/** 交付/原始 SSE 文本里的工具调用清单：按 delta.index 装配 id/name/arguments。 */
+function toolCallsOf(text) {
+  const calls = new Map();
+  for (const f of splitSseFrames(text)) {
+    const data = frameDataOf(f);
+    for (const tc of Array.isArray(data.delta?.tool_calls) ? data.delta.tool_calls : []) {
+      const idx = typeof tc.index === 'number' ? tc.index : 0;
+      const cur = calls.get(idx) ?? { id: null, name: null, args: '' };
+      if (tc.id) cur.id = tc.id;
+      if (tc.function?.name) cur.name = tc.function.name;
+      if (typeof tc.function?.arguments === 'string') cur.args += tc.function.arguments;
+      calls.set(idx, cur);
+    }
+  }
+  return [...calls.entries()].map(([index, c]) => ({ index, ...c }));
 }
 
 /** 会话记录事实：tool/call 与 tool/result 事件计数、非空结果数与总字符。 */

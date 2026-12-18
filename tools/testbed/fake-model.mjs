@@ -14,7 +14,7 @@
  * [DONE]），那是本机对真实 DSH llm-pi-ai 验证过的形状。
  *
  * 用法：node fake-model.mjs --port 0 --out <dir> --fixture <abs> [--seed N]
- *       [--turn-end-marker] [--report-view]
+ *       [--report-view]
  *
  * 收尾分支按请求历史形态三分（healthy 场景逐字节不变）：
  *   历史有非空工具结果   — 健康收尾文本（原样）；
@@ -22,8 +22,11 @@
  *   历史没有结果消息     — NO-RESULT VIEW（工具调用从未到达模型侧历史）。
  * --report-view 在收尾文本前加 VIEW: 前缀，回显模型对历史的计数——模型可见
  * 内容经由 DSH 的最终答复可被三方核对。
- * --turn-end-marker 在收尾文本后把 <<<TURN_END>>> 作为独立 SSE 帧发出
- * （场景 3：网关按帧吞标记；协议口径「计划收手才发」，工具调用轮不发）。
+ *
+ * 完成协议基线（干净模型，无故障注入）：所有 agent 正常收尾（finish=stop，
+ * 三种 VIEW 分支一律）在收尾文本后把 <<<TURN_END>>> 作为独立 SSE 帧发出；
+ * 工具调用轮（finish=tool_calls）不发标记。标题生成请求是非 agent 的旁路
+ * 元数据轮，不属完成协议管辖，不带标记。
  */
 import http from 'node:http';
 import fs from 'node:fs';
@@ -131,7 +134,6 @@ const OUT_DIR = path.resolve(flag('--out', '.'));
 const FIXTURE = path.resolve(flag('--fixture', ''));
 const SEED = Number.parseInt(flag('--seed', '20261218'), 10) >>> 0;
 const PORT = Number.parseInt(flag('--port', '0'), 10);
-const TURN_END_MARKER = hasFlag('--turn-end-marker');
 const REPORT_VIEW = hasFlag('--report-view');
 const V3_MARKER = '<<<TURN_END>>>';
 fs.mkdirSync(OUT_DIR, { recursive: true });
@@ -261,10 +263,9 @@ async function handleCompletion(req, res, body) {
       contentChars += chunk.length;
       res.write(frame(id, model, { content: chunk }));
     }
-    if (TURN_END_MARKER) {
-      contentChars += V3_MARKER.length;
-      res.write(frame(id, model, { content: V3_MARKER }));
-    }
+    // 完成协议：正常收尾必带标记（独立帧），工具调用轮不发。
+    contentChars += V3_MARKER.length;
+    res.write(frame(id, model, { content: V3_MARKER }));
     res.write(frame(id, model, {}, 'stop', usageOf(contentChars)));
   }
   res.write('data: [DONE]\n\n');

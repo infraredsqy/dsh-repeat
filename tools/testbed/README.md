@@ -30,7 +30,7 @@ node tools/testbed/run.mjs --scenario <场景名> --json        # 网关故障�
 |---|---|---|
 | `healthy` | 无（DSH 直连假模型，插件启用/停用 A/B） | 两臂完成、会话闭环、隔离干净；回执/差异是数据 |
 | `swallow-tool-call` | `drop-tool-calls`：首个含工具调用帧的响应丢全部 tool_calls 帧，`finish=tool_calls` 保留 | 网关两端留痕（raw 有调用帧→delivered 无）；会话零 tool/call；进程零错误零重试、completed、答复为空 |
-| `swallow-content` | `drop-content`：首个「有正文且 finish=stop」的响应丢全部正文帧 | 两端留痕（正文 194→0）；DSH 静默重试一次恢复完整正文；进程零错误 |
+| `swallow-content` | `drop-content`：首个「有正文且 finish=stop」的响应丢全部正文帧（含收尾的完成标记帧） | 两端留痕（正文含标记 208→0）；DSH 静默重试一次恢复完整正文，答复与模型正文（去完成标记）逐字节一致；进程零错误 |
 | `truncate-content` | `truncate-content --truncate-chars 16`：正文只转发前 16 字符 | 交付正文是原始正文的无空隙前缀且严格更短；DSH 答复恰等于该前缀；completed、零错误（静默截断不可见） |
 | `swallow-turn-end` | 假模型按协议以独立 SSE 帧发 `<<<TURN_END>>>`；`drop-turn-end` 丢含标记的帧 | raw 含标记→delivered 不含；DSH 答复无标记；协议段确实在系统提示下发、completed 零错误 |
 | `filter-history-tool-calls` | 首个含工具结果的请求，转发前删掉带 tool_calls 的 assistant 消息 | 转发请求 vs DSH 原始请求结构化 diff（调用被删、工具结果成孤儿）；DSH 会话调用真实闭环；进程零错误 + 模型答复 VIEW 自证 `assistantToolCalls=0` |
@@ -38,6 +38,14 @@ node tools/testbed/run.mjs --scenario <场景名> --json        # 网关故障�
 | `transport-empty-stream` | `empty-stream`：仅首个 agent 请求交付零帧空流（上游照常留痕） | raw 9 帧→delivered 0 帧；DSH 静默重试吸收（网关 3 次 agent 请求）；completed 零错误 |
 | `transport-connection-drop` | `connection-drop`：仅首个 agent 请求，交付头+前 2 帧后 destroy socket | 交付恰 2 帧无 [DONE]；DSH 静默重试吸收；completed 零错误 |
 | `transport-retry-exhausted` | `retry-exhausted`：每个 agent 请求一律 503，不上游 | ≥2 次尝试全被拒且模型侧零 agent 请求；会话零 tool/call；exit 1 + stderr 可见 503 错误 |
+| `duplicate-tool-call` | `duplicate-tool-call --duplicate-times 2`：首个含工具调用帧的响应，同一业务调用复制为 2 份追加交付（index 0/1、id 加 `-dup1` 后缀、工具名与参数逐字节相同），`finish=tool_calls` 保留 | 网关两端留痕（raw 恰 1 份调用→delivered 2 份同名同参）；会话 2 次 tool/call + 2 个非空结果（复制=两次真实执行）；completed 零错误，插件零反应（基线，仅记录） |
+| `failure-sequence` | `--fault-seq 'retry-503,retry-503,empty-stream,none,drop-content,none'`：按 agent 请求序数（含 DSH 重试）逐次施加，含连续重复同一故障 | 每序数决策留痕（1/2 拒 503、3 空流、4 透传调用、5 吞正文 finish=stop 保留、6 完整正文+`<<<TURN_END>>>`）；全部被 DSH 重试吸收，completed、会话 1 调用闭环、零错误 |
+
+## 新能力口径与边界
+
+- **重复调用（`duplicate-tool-call`）**：复制由网关改写**交付流**产生——模型原始流只有一份调用，`gw-resp-NNN-model-raw.txt` 与 `gw-resp-NNN-dsh-out.txt` 的差集即复制证据；DSH 会话里出现 N 次真实执行。假模型不参与复制（协议保持干净）。份数由 `--duplicate-times`（≥2）控制；单独 `--fault` 模式下仍按「首个含工具调用帧的响应」首现闩触发。
+- **可编排失败序列（`--fault-seq`）**：动作按 **agent 请求序数**（第 1 个 agent POST 起计，DSH 的每次重试单独占一个序数；标题等旁路请求不占号）逐次施加，格式为逗号分隔的动作列表，超出列表长度后一律透明透传。动作集：`none`、`retry-503`（别名 `503`）、`drop-tool-calls`、`drop-content`、`truncate-content`、`drop-turn-end`、`empty-stream`、`connection-drop`、`duplicate-tool-call`、`filter-history-tool-calls`、`empty-tool-result-body`。同一动作可连续重复；确定性来自「只按请求序数」，同一配置两次重放逐序数一致（零随机、零抖动）。`--fault` 与 `--fault-seq` 互斥；序列模式下九种单故障的「首现闩」不生效，改写只绑定当前序数。序数与 DSH 重试行为耦合：DSH 侧重试策略变化会移动序数落点，gw-requests.jsonl 的 `seqOrdinal/seqAction/applied` 逐序数留痕即为核对面。
+- **干净模型完成协议基线**：fake-model 在**所有 agent 正常收尾路径**（三种 VIEW 分支，`finish=stop`）默认以独立 SSE 帧发送 `<<<TURN_END>>>`；工具调用轮（`finish=tool_calls`）不发。标题生成请求是非 agent 的旁路元数据轮，不受完成协议管辖、不发标记。实测 DSH 0.3.0-rc.3 会**吸收**到达的标记——操作者可见答复不含标记字面量；「正常收尾带完成标记」以网关两端字节（raw 与 delivered 均含标记）为准。
 
 ## 三面证据与留痕文件
 
@@ -58,6 +66,32 @@ node tools/testbed/run.mjs --scenario <场景名> --json        # 网关故障�
   `gatewayStats`、`sessionFacts`、`streamClasses`、`assertions`、`isolation`、耗时。
   断言以模型可见内容为准（网关转发的字节 + 假模型落盘请求），不拿测试台自身
   日志当模型可见证据。
+
+序列模式的证据口径与上同构；`gw-requests.jsonl` 索引行额外携带
+`fault: "fault-seq"`、`seqAction`、`seqOrdinal`，`gw-diff-NNN.json` 与
+`decision` 同步带序数字段——逐序数核对两次重放一致性的依据就在这里。
+
+## 干净模型收尾对齐后的基线变化（显式记录，2026-12-18）
+
+假模型改为「正常收尾默认带 `<<<TURN_END>>>`」后，实测对现有场景的影响：
+
+- **标记到达后的去向（A/B 实测）**：插件**启用**臂——插件把到达的完成标记吸收
+  掉，操作者可见答复不含标记字面量（healthy 答复 194 字符，与对齐前逐字节一致）；
+  插件**停用**臂（TLG_DISABLE=1）——标记字面量直通答复与会话记录（194+14=208
+  字符）。即：剥标记是插件 TURN_END 协议层的行为，DSH 本体不剥。「正常收尾带
+  完成标记」的测试台口径以网关两端字节（raw 与 delivered 均含标记）为准。
+- **网关两端字节**：所有含正文收尾响应的 raw/delivered 正文字符数 +14（标记
+  帧长度），如 swallow-content 场景 raw 正文 194→208；两端标记断言以
+  「raw 含 → delivered 含/不含」的相对关系表达，不受绝对值影响。
+- **断言调整（唯一一处，未放宽）**：swallow-content 的
+  `session-answer-lacks-body` 由「答复 == raw 正文」改为「答复 == raw 正文去
+  标记」——这是完成协议对齐后的正确期望，非放宽；其余八个故障场景断言逻辑
+  零改动（工具轮不发标记，重试计数、调用计数、VIEW 自证均不受影响）。
+- **未重跑场景的论证**：swallow-tool-call（吞调用后无收尾轮、答复为空）、
+  filter-history-tool-calls / empty-tool-result-body（VIEW 前缀 includes 断
+  言）、transport-empty-stream / connection-drop（重试计数与调用计数断言）、
+  transport-retry-exhausted（模型侧零流量）的断言均与标记无关；全量复核由
+  指挥者收尾统一执行。
 
 ## DSH 看不见的边界（`filter-history-tool-calls` / `empty-tool-result-body`）
 
@@ -101,3 +135,8 @@ exists/size/mtimeMs 快照，任何变化即报 `isolation breaches`。
 - 空流/断流：DSH 静默重试吸收（网关留痕 3 次 agent 请求），零错误完成。
 - 重试耗尽：6 次 503 后 headless exit 1、`final.reason=error`，stderr 可见
   `dsh: SERVER: 503: …fake_gateway_retry_exhausted…`——唯一进程级可见故障。
+- 重复调用：DSH 把两份同名同参调用各执行一次（会话 2 call/2 非空结果），
+  插件零回执、零 stream 记录、零进程错误——当前插件对重复业务调用无可见反应。
+- 失败序列：503×2 → 空流 → 吞正文全部被 DSH 静默重试吸收（网关留痕 6 次
+  agent 请求），最终完整正文+标记收尾，completed、零错误——序列现场对当前
+  插件同样是进程级不可见。
