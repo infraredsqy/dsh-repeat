@@ -2540,7 +2540,20 @@ export function apply(ctx, config) {
     ctx.on('agent/turn-stopping', ({ agent, turn, signal }) => {
       if (signal?.aborted === true) return
       try {
-        const verdict = lintDeclarationTail(agent, turn, state, { autoNudge: autoNudgeEnabled }).verdict
+        let verdict = lintDeclarationTail(agent, turn, state, { autoNudge: autoNudgeEnabled }).verdict
+        if (verdict === 'no-stream') {
+          // Live finding 2026-12-18: assistant-stream frames may not reach
+          // plugin listeners — the lint must NOT depend on the observer.
+          // Fallback to the original #291 message-level design: read the
+          // last assistant message straight from the session.
+          const session = agent?.session
+          const messages = typeof session?.deriveMessages === 'function' ? session.deriveMessages() : undefined
+          const fallback = lintDeclarationTailFromMessages(agent, Array.isArray(messages) ? messages : undefined, state, { autoNudge: autoNudgeEnabled })
+          if (fallback.verdict !== 'no-stream' && fallback.verdict !== 'not-declaration' && fallback.verdict !== 'has-tool-calls') {
+            log('info', `declaration lint: session fallback engaged (observer record missing, turn=${turn})`)
+          }
+          verdict = fallback.verdict
+        }
         if (verdict === 'steered') log('info', `declaration lint: steered continuation reminder (turn=${turn})`)
         else if (verdict === 'would-nudge') log('info', `declaration lint: HIT, observe-only (autoNudge=off, turn=${turn})`)
         else if (verdict === 'rate-limited') log('info', `declaration lint: HIT but rate-limited (turn=${turn})`)
@@ -2804,6 +2817,51 @@ export function lintDeclarationTail(agent, turn, state, options = {}) {
   if (record === undefined) return { verdict: 'no-stream' }
   if (record.toolCallChunks > 0 || record.toolCallIds.length > 0) return { verdict: 'has-tool-calls' }
   if (!isDeclarationTail(record.tail)) return { verdict: 'not-declaration' }
+  const lastNudgeAt = state.declNudgeAt.get(agent) ?? 0
+  if (now - lastNudgeAt < DECLARATION_NUDGE_WINDOW_MS) return { verdict: 'rate-limited' }
+  if (!autoNudge) return { verdict: 'would-nudge' }
+  if (typeof agent?.steer !== 'function') return { verdict: 'steer-unavailable' }
+  state.declNudgeAt.set(agent, now)
+  agent.steer(buildDeclarationNudgeMessage())
+  return { verdict: 'steered' }
+}
+
+/** Defensive tool-call block counter across wire/session block shapes. */
+export function countAssistantToolCalls(message) {
+  if (message === null || typeof message !== 'object' || !Array.isArray(message.content)) return 0
+  let count = 0
+  for (const block of message.content) {
+    const t = String(block?.type ?? '')
+    if (t === 'tool-call' || t === 'tool_use' || t === 'toolCall') count += 1
+  }
+  return count
+}
+
+/** Last assistant message text + tool-call count (defensive across shapes). */
+export function lastAssistantTail(messages) {
+  if (!Array.isArray(messages)) return null
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const message = messages[i]
+    if (message?.role !== 'assistant') continue
+    return { text: extractMessageText(message), toolCalls: countAssistantToolCalls(message) }
+  }
+  return null
+}
+
+/**
+ * Component B session fallback (v2.2.2) — the original #291 message-level
+ * design. The stream observer (component A) is pure observability; when its
+ * record is missing (assistant-stream not reaching plugin listeners — live
+ * finding 2026-12-18), the lint reads the last assistant message straight
+ * from the session and runs the same declaration-tail verdict chain. The
+ * rate-limit timestamp is stamped only on the actual steer path.
+ */
+export function lintDeclarationTailFromMessages(agent, messages, state, options = {}) {
+  const { autoNudge = true, now = Date.now() } = options
+  const tail = lastAssistantTail(messages)
+  if (tail === null) return { verdict: 'no-stream' }
+  if (tail.toolCalls > 0) return { verdict: 'has-tool-calls' }
+  if (!isDeclarationTail(tail.text)) return { verdict: 'not-declaration' }
   const lastNudgeAt = state.declNudgeAt.get(agent) ?? 0
   if (now - lastNudgeAt < DECLARATION_NUDGE_WINDOW_MS) return { verdict: 'rate-limited' }
   if (!autoNudge) return { verdict: 'would-nudge' }
