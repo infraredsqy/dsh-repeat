@@ -1,7 +1,7 @@
 # 复现手册（REPRODUCE）
 
 本仓库是 DSH 稳定性插件 `@local/tool-ledger-guard` 的事故案卷 + 代码现场快照。
-目标是：**clone 下来就能独立复跑全部验证、核对全部指纹**，不依赖作者机器上的任何私有状态。
+目标是：**clone 下来就能独立复跑全部验证**，不依赖作者机器上的任何私有状态。
 
 ## 0. 环境要求
 
@@ -20,26 +20,11 @@ node tests/hotfix-verify.test.mjs  # 期望结尾: 24 checks: 24 pass, 0 fail  (
 
 注意：`tests/` 里的脚本以相对路径 `../plugin/index.js` 导入被测插件，因此必须在仓库根目录下执行（或保持 tests/ 与 plugin/ 的相对位置不变）。
 
-## 2. 核对指纹（防漂移/防篡改）
+## 2. 版本与完整性
 
-`MANIFEST.md` 记录入仓时每个文件的 md5。核对你的工作副本：
-
-```bash
-# Linux / macOS / WSL
-find . -type f ! -name MANIFEST.md ! -path ./.git/\* -exec md5sum {} \; | sort -k2 > /tmp/now.txt
-grep -v MANIFEST MANIFEST.md | sort -k2 > /tmp/ref.txt
-diff /tmp/ref.txt /tmp/now.txt && echo FINGERPRINTS_MATCH
-```
-
-锚点指纹（v2.1.13 施工批次记录在案，应与 plugin/ 内容一致）：
-
-| 对象 | 值 |
-|---|---|
-| plugin/index.js | md5 `0F468FC1…` / 2413 行 / 123587 字节 |
-| plugin/package.json | md5 `2DE526D6…` / 1609 字节 / version 2.1.13 |
-| 案卷 #281 落卷前基线 | 6CFECDAE / 302 行 |
-
-（完整 32 位十六进制见 MANIFEST.md；上表截短仅为速查。）
+本仓库由 git 管理，版本、变更与内容完整性以提交历史和 git 对象为准。旧的
+`MANIFEST.md` 快照清单已移除，需要时仍可在历史提交里查到；发布产物（如插件 tgz）
+如需校验，单独计算该产物的哈希即可。
 
 ## 3. v2.1.13 行为的单元级复现点
 
