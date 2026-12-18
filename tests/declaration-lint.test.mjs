@@ -12,6 +12,10 @@
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join as pathJoin } from 'node:path'
+// Redirect USERPROFILE/HOME to a throwaway home BEFORE apply() runs: the
+// always-on operator audit file must never reach the real user home from a
+// suite run (see ./suite-home.mjs).
+import './suite-home.mjs'
 import {
   apply,
   buildDeclarationNoticeMessage,

@@ -22,13 +22,17 @@ node tests/fallback-continue.test.mjs # v3.3.0 残缺续走：三类残缺判定
 
 本页是全仓唯一测试入口。`tests/` 其余脚本为一次性探针：`tests/debug-*.mjs` 调试、`tests/repro_demo.mjs` 病灶 A/B 演示、`tests/calibration_check.mjs` 相似度标定。
 
-## 本地真 DSH 测试台（健康回合 A/B）
+## 本地真 DSH 测试台（健康回合 A/B + 续走与恢复验收）
 
 ```bash
-node tools/testbed/run.mjs --scenario healthy --json
+node tools/testbed/run.mjs --scenario healthy --json              # 健康回合 A/B（静默断言）
+node tools/testbed/run.mjs --scenario swallow-tool-call --json    # 续走全链路（来源 B）
+node tools/testbed/run.mjs --scenario swallow-turn-end --json     # 续走全链路（来源 A）
+node tools/testbed/run.mjs --scenario continue-budget-exhausted --json  # 3 次 fallback 耗尽错误终止
+node tools/testbed/run.mjs --scenario duplicate-calls-not-counted --json  # 重复业务调用不计数
 ```
 
-真实 DSH（版本钉死）headless + 本地确定性假模型，从打包产物安装插件做启用/停用（`TLG_DISABLE=1`）A/B；需要真实 DSH 全局安装与 pnpm，其余完全隔离（独立 DSH home、profile、用户目录与工作目录）。运行产物默认落仓库 `.tmp/testbed/`，不进版本库。参数、隔离口径与结构化读数说明见 `tools/testbed/README.md`。
+真实 DSH（版本钉死）headless + 本地确定性假模型/假网关，从打包产物安装插件做启用/停用（`TLG_DISABLE=1`）A/B；需要真实 DSH 全局安装与 pnpm，其余完全隔离（独立 DSH home、profile、用户目录与工作目录，只连 127.0.0.1）。续走场景覆盖：两条残缺来源全链路（合成 `turn_continue` → DSH 执行 → 结果回模型 → 下一请求）、第 3 次 fallback 耗尽错误终止、正常收口与重复业务调用零注入，以及含合成调用会话的重启（装载校验）/恢复（`--session-id` 真实恢复 leg + 中断闭合校验）/分叉（真实 buildForkSeed + 子会话校验）。运行产物默认落仓库 `.tmp/testbed/`，不进版本库。场景清单、实测基线与结构化读数说明见 `tools/testbed/README.md`。
 
 ## 手工验证回执不进模型上下文（不跑测试也能复现）
 

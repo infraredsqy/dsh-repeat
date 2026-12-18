@@ -5,6 +5,10 @@ import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+// Redirect USERPROFILE/HOME to a throwaway home BEFORE anything drives
+// guard.apply(): the always-on operator audit file must never reach the real
+// user home from a suite run (see ../suite-home.mjs).
+import '../suite-home.mjs'
 
 const HERE = fileURLToPath(new URL('.', import.meta.url))
 export const guard = await import(new URL('../../plugin/index.js', import.meta.url).href)

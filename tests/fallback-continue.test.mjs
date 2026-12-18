@@ -41,6 +41,9 @@ import {
   AssistantStreamAccumulator,
   expandAssistantStream,
 } from '@deepseek-ai/dsh-llm'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import {
   guard,
   check,
@@ -578,6 +581,55 @@ section('F9: overflow cleanup keeps the live keys (budget and dedupe survive)')
       state.fallbackCounts.size === 1 && state.fallbackSteps.size === 1
       && state.fallbackCounts.get(`${SID}@42`) === 1)
   }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Logger-less host — the operator log must reach the guard file sink.
+// ---------------------------------------------------------------------------
+
+// 静默错拦截：宿主的 ctx.logger 可能没有 exporter（headless 实测如此），
+// 操作者审计行会无声消失；若 log() 没有文件兜底，fallback 的注入/预算审计就
+// 失去「操作者日志」一腿——测试台与部署都无法审计。此节钉住文件兜底行为：
+// 无 logger 与有 logger 两种形态下，guard JSONL 文件都必须落盘。
+section('F10: operator audit reaches the guard file sink (logger-less and logger-hosted)')
+{
+  const tmp = mkdtempSync(join(tmpdir(), 'tlg-guardlog-'))
+  const prevUserProfile = process.env.USERPROFILE
+  const prevHome = process.env.HOME
+  process.env.USERPROFILE = tmp
+  process.env.HOME = tmp
+  const bare = stubCtx()
+  delete bare.logger // headless 形态：宿主不提供 logger（或无 exporter 等价不可达）
+  guard.apply(bare, {})
+  const sinkFile = join(tmp, '.dsh', 'logs', 'tool-ledger-guard.log')
+  await recordStep(bare, { turn: 1, step: 1 })
+  const run = await runFallback(bare, loopRequest(), [text(0, 'incomplete'), stop()])
+  const raw = existsSync(sinkFile) ? readFileSync(sinkFile, 'utf8') : ''
+  check('no ctx.logger: the injection still lands in the guard JSONL sink (tool name + call-id prefix + budget)',
+    run.error === undefined
+    && bare.logs.length === 0
+    && raw.includes('fallback: injected')
+    && raw.includes(RECOVERY_TOOL_NAME)
+    && raw.includes(RECOVERY_CALL_ID_PREFIX))
+  const records = raw.split('\n').filter(l => l.trim().length > 0).map(l => JSON.parse(l))
+  check('sink lines are structured JSONL carrying level + timestamp',
+    records.length >= 2
+    && records.every(rec => typeof rec.ts === 'string' && typeof rec.level === 'string' && typeof rec.message === 'string')
+    && records.some(rec => rec.message.includes('fallback: injected')))
+
+  // 有 logger 的宿主：文件兜底是"always-on"审计副本，host 通道照常并行。
+  const hosted = stubCtx()
+  guard.apply(hosted, {})
+  const beforeInjected = records.filter(rec => rec.message.includes('fallback: injected')).length
+  await recordStep(hosted, { turn: 2, step: 1 })
+  await runFallback(hosted, loopRequest(), [text(0, 'incomplete again'), stop()])
+  const rawHosted = existsSync(sinkFile) ? readFileSync(sinkFile, 'utf8') : ''
+  check('ctx.logger present: the host channel AND the durable file sink both receive the audit line',
+    hosted.logs.some(l => l.includes('fallback: injected'))
+    && rawHosted.split('\n').filter(l => l.includes('fallback: injected')).length === beforeInjected + 1)
+  process.env.USERPROFILE = prevUserProfile
+  process.env.HOME = prevHome
+  rmSync(tmp, { recursive: true, force: true })
 }
 
 // midPointExit exits 1 with the failure list when anything above failed;

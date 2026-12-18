@@ -97,6 +97,8 @@
  * @module @local/tool-ledger-guard
  */
 
+import { appendFileSync, mkdirSync } from 'node:fs'
+import { homedir as osHomedir } from 'node:os'
 import { join as pathJoin } from 'node:path'
 import { isAgentLoopRequest } from '@deepseek-ai/dsh-llm'
 
@@ -428,9 +430,22 @@ export function apply(ctx, config) {
 
   const state = createGuardState()
 
+  // Operator sink: the host's ctx.logger is the live channel when it exists,
+  // but a host may register no exporter (headless) and drop every line — the
+  // guard's own JSONL file under ~/.dsh/logs/ is the durable audit copy and
+  // is ALWAYS written. The fallback continuation's inject/budget audit lines
+  // are operator evidence and must survive logger-void hosts (v3.3.0).
+  const guardLogPath = pathJoin(osHomedir(), '.dsh', 'logs', 'tool-ledger-guard.log')
   const log = (level, message) => {
+    const line = `[tool-ledger-guard] ${message}`
     try {
-      ctx.logger?.[level]?.(`[tool-ledger-guard] ${message}`)
+      ctx.logger?.[level]?.(line)
+    } catch {
+      /* the host channel must never break the guarded call */
+    }
+    try {
+      mkdirSync(pathJoin(osHomedir(), '.dsh', 'logs'), { recursive: true })
+      appendFileSync(guardLogPath, `${JSON.stringify({ ts: new Date().toISOString(), level, message: line })}\n`, { flag: 'a' })
     } catch {
       /* logging must never break the guarded call */
     }

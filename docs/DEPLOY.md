@@ -11,7 +11,7 @@
 
 ## 验证生效
 
-`plugin_manager list_plugins` 找 `include:tool-ledger-guard`：`enabled:true` 且 `fiberPhase: active`；显示 `restart-required` 则重启该 profile 会话。**模块按进程加载一次：盘上有新版 ≠ 进程在跑新版**——重装/改动后必须重启再验证。
+`plugin_manager list_plugins` 找 `include:tool-ledger-guard`：`enabled:true` 且 `fiberPhase: active`；显示 `restart-required` 则重启该 profile 会话。**模块按进程加载一次：盘上有新版 ≠ 进程在跑新版**——重装/改动后必须重启再验证。辅助核验：guard 的汇总与全部操作者行以 JSONL 追加 `~/.dsh/logs/tool-ledger-guard.log`（带时间戳；headless 这类宿主 logger 无 exporter 的形态下它是唯一落盘证据）——重启后文件出现新时间戳的 `active:` 汇总行即当前版在场。
 
 ## 测试依赖：@deepseek-ai（vendored）
 

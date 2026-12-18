@@ -20,6 +20,9 @@
  *     truncate-content     同上选择：正文只转发前 --truncate-chars 字符。
  *     drop-turn-end        首个正文含 <<<TURN_END>>> 的 agent 响应：丢含标记
  *                          的整帧（假模型把标记放在独立帧里）。
+ *     drop-turn-end-every  每个正文含 <<<TURN_END>>> 的 agent 响应都丢含标记
+ *                          的整帧（无首现闩——供续走预算耗尽场景连续制造残
+ *                          缺收口）。
  *     empty-stream         仅首个 agent 请求：上游照常留痕，交付给 DSH
  *                          零帧空流（200 + SSE 头后立即结束）。
  *     connection-drop      仅首个 agent 请求：交付响应头 + 前 2 帧后直接
@@ -41,8 +44,9 @@
  * 可编排失败序列（--fault-seq）：按 agent 请求序数（第 1 个 agent POST 起，
  * 含 DSH 重试）逐次施加显式列出的动作，超出列表后一律透明透传。动作集：
  *   none | retry-503（别名 503）| drop-tool-calls | drop-content |
- *   truncate-content | drop-turn-end | empty-stream | connection-drop |
- *   duplicate-tool-call | filter-history-tool-calls | empty-tool-result-body
+ *   truncate-content | drop-turn-end | drop-turn-end-every | empty-stream |
+ *   connection-drop | duplicate-tool-call | filter-history-tool-calls |
+ *   empty-tool-result-body
  * 同一动作可连续重复；同一配置两次重放逐请求一致（零随机、只按请求序数）。
  * --fault 与 --fault-seq 互斥；序列模式下九种单故障的「首次命中」闩不生效，
  * 请求/响应改写只绑定当前序数。
@@ -85,13 +89,14 @@ if (!Number.isInteger(DUPLICATE_TIMES) || DUPLICATE_TIMES < 2) {
 }
 const KNOWN_FAULTS = new Set([
   'drop-tool-calls', 'drop-content', 'truncate-content', 'drop-turn-end',
-  'empty-stream', 'connection-drop', 'filter-history-tool-calls',
-  'empty-tool-result-body', 'retry-exhausted', 'duplicate-tool-call',
+  'drop-turn-end-every', 'empty-stream', 'connection-drop',
+  'filter-history-tool-calls', 'empty-tool-result-body', 'retry-exhausted',
+  'duplicate-tool-call',
 ]);
 const SEQ_ACTIONS = new Set([
   'none', 'retry-503', 'drop-tool-calls', 'drop-content', 'truncate-content',
-  'drop-turn-end', 'empty-stream', 'connection-drop', 'filter-history-tool-calls',
-  'empty-tool-result-body', 'duplicate-tool-call',
+  'drop-turn-end', 'drop-turn-end-every', 'empty-stream', 'connection-drop',
+  'filter-history-tool-calls', 'empty-tool-result-body', 'duplicate-tool-call',
 ]);
 const FAULT_SEQ_RAW = flag('--fault-seq', '');
 let SEQ_MODE = false;
@@ -355,6 +360,14 @@ function applySeqFrameAction(action, frames, info) {
     });
     return { outFrames, applied: true, decision: { mode: action, rawFrames: frames.length, outFrames: outFrames.length, droppedMarkerFrames: frames.length - outFrames.length, rawContentChars: info.contentChars, deliveredContentChars: info.contentChars - V3_MARKER.length } };
   }
+  if (action === 'drop-turn-end-every') {
+    if (!info.fullContent.includes(V3_MARKER)) return { outFrames: frames, applied: false, decision: { mode: action, note: 'no completion marker in this response; pass-through' } };
+    const outFrames = frames.filter((f) => {
+      const data = frameData(f);
+      return !(typeof data.delta?.content === 'string' && data.delta.content.includes(V3_MARKER));
+    });
+    return { outFrames, applied: true, decision: { mode: action, latch: 'none (applies at every ordinal)', rawFrames: frames.length, outFrames: outFrames.length, droppedMarkerFrames: frames.length - outFrames.length, rawContentChars: info.contentChars, deliveredContentChars: info.contentChars - V3_MARKER.length } };
+  }
   if (action === 'duplicate-tool-call') {
     if (!info.hasToolCalls) return { outFrames: frames, applied: false, decision: { mode: action, note: 'no tool-call frames in this response; pass-through' } };
     const outFrames = duplicateToolCallFrames(frames, DUPLICATE_TIMES);
@@ -548,6 +561,13 @@ function transformResponse(kind, rawText) {
         return !(typeof data.delta?.content === 'string' && data.delta.content.includes(V3_MARKER));
       });
       decision = { mode: FAULT, rawFrames: frames.length, outFrames: outFrames.length, droppedMarkerFrames: frames.length - outFrames.length, rawContentChars: info.contentChars, deliveredContentChars: info.contentChars - V3_MARKER.length };
+    } else if (FAULT === 'drop-turn-end-every' && info.fullContent.includes(V3_MARKER)) {
+      applied = true;
+      outFrames = frames.filter((f) => {
+        const data = frameData(f);
+        return !(typeof data.delta?.content === 'string' && data.delta.content.includes(V3_MARKER));
+      });
+      decision = { mode: FAULT, latch: 'none (every marker-bearing response)', rawFrames: frames.length, outFrames: outFrames.length, droppedMarkerFrames: frames.length - outFrames.length, rawContentChars: info.contentChars, deliveredContentChars: info.contentChars - V3_MARKER.length };
     } else if (FAULT === 'duplicate-tool-call' && !state.applied[FAULT] && info.hasToolCalls) {
       state.applied[FAULT] = true;
       applied = true;

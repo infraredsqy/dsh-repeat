@@ -39,6 +39,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
+// 真实 vendored @deepseek-ai/dsh-session（版本与被测 DSH 同为 0.3.0-rc.3）：
+// 会话重启（装载校验）、恢复（中断闭合）与分叉（种子+子会话校验）三条真实
+// 存储路径都由它执行——测试台不重实现任何校验。
+import * as dshSession from '@deepseek-ai/dsh-session';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..', '..');
@@ -52,6 +56,10 @@ const FIXTURE_TEXT = [
   'the model-visible request and the session log must prove the result was settled and visible.',
 ].join('\n');
 const ARMS = ['enabled', 'disabled'];
+// v3.3.0 续走（第三解）的可识别标记，与 plugin/lib/fallback-continue.js 对齐。
+const RECOVERY_TOOL = 'turn_continue';
+const RECOVERY_CALL_PREFIX = 'tlg-continue-';
+const RECOVERY_RESULT_TAG = '[tlg-continue-turn]';
 
 // ---------------------------------------------------------------- 场景注册表
 //
@@ -74,17 +82,65 @@ const SCENARIOS = {
     arms: ['enabled', 'disabled'],
     gateway: null,
     modelArgs: [],
-    assertions: null,
+    resumeLeg: true,
+    assertions: [
+      {
+        id: 'session-quiet-no-recovery',
+        scope: 'session',
+        expect: '健康回合零恢复调用（两臂）：业务 read 恰 1 次执行、turn_continue 零次、结果非空闭环',
+        check: (ev) => ({
+          pass: ev.session.toolCallCount === 1 && (ev.session.callsByName?.read ?? 0) === 1 && (ev.session.callsByName?.turn_continue ?? 0) === 0 && ev.session.nonEmptyResults === 1,
+          observed: { toolCallCount: ev.session.toolCallCount, callsByName: ev.session.callsByName, nonEmptyResults: ev.session.nonEmptyResults },
+        }),
+      },
+      {
+        id: 'operator-quiet-no-fallback',
+        scope: 'operator',
+        expect: '健康回合操作者侧零 fallback 信号：guard 操作者日志零注入行、headless 两臂 completed',
+        check: (ev) => ({
+          pass: ev.operator.exitCode === 0 && ev.operator.completed === true && (ev.operator.guardLog?.fallbackInjected ?? 0) === 0 && (ev.operator.guardLog?.budgetExhausted ?? 0) === 0,
+          observed: { exitCode: ev.operator.exitCode, completed: ev.operator.completed, guardLogPresent: ev.operator.guardLog?.present ?? false, fallbackInjected: ev.operator.guardLog?.fallbackInjected ?? 0 },
+        }),
+      },
+      {
+        id: 'session-legal-restart-resume-fork',
+        scope: 'session',
+        expect: '节点 1 修复形态的真实会话：完整日志过装载校验（重启）、中断闭合后过校验（恢复）、分叉种子+子会话过校验（分叉）；user/message 通道零非 user 角色（零静默补回毒痕）',
+        check: (ev) => {
+          const s = ev.sessionLegal;
+          if (!s?.checked) return { pass: false, observed: { note: 'session legality not checked', error: s?.error ?? null } };
+          return {
+            pass: s.restart === 'ok' && String(s.resume).startsWith('ok') && String(s.fork).startsWith('ok') && s.poisonedUserChannel === 'clean',
+            observed: { restart: s.restart, resume: s.resume, fork: s.fork, poisonedUserChannel: s.poisonedUserChannel },
+          };
+        },
+      },
+      {
+        id: 'resume-live-session',
+        scope: 'operator',
+        expect: '--session-id 真实恢复（enabled 臂）：exit 0 completed；恢复请求携带先前全部已结算工具结果；恢复段零新增恢复调用、guard 日志零新增 fallback 行',
+        check: (ev) => {
+          if (ev.arm !== 'enabled') return { pass: true, observed: { note: 'resume leg runs on the enabled arm only', arm: ev.arm } };
+          const r = ev.resume;
+          if (!r) return { pass: false, observed: { note: 'resume leg did not run' } };
+          return {
+            pass: r.completed === true && r.newRecoveryCalls === 0 && r.guardFallbackDelta === 0 && (r.priorResults ?? []).length >= 1 && r.priorResults.every((p) => p.visible === true),
+            observed: { exitCode: r.exitCode, completed: r.completed, finalReason: r.finalReason, priorResults: r.priorResults, newRecoveryCalls: r.newRecoveryCalls, guardFallbackDelta: r.guardFallbackDelta },
+          };
+        },
+      },
+    ],
   },
 
   'swallow-tool-call': {
-    description: '场景 1 · 模型回复中的工具调用被吞',
+    description: '场景 1 · 模型回复中的工具调用被吞 → 续走全链路（残缺来源 B：finish 声称有调用但装配结果没有）',
     trigger: 'fake-gateway --fault drop-tool-calls：首个含工具调用帧的 agent 响应被丢掉全部 tool_calls 帧，finish=tool_calls 帧保留',
-    dshVisibility: 'DSH 只见网关交付后的流；「模型发过调用但被网关吞掉」从 DSH 内部不可判定',
+    dshVisibility: 'DSH 收到 finish=tool_calls 的零调用流 → 插件判定残缺并合成一次 turn_continue；DSH 执行该工具，协议结果送回模型进入下一次请求',
     arms: ['enabled'],
     gateway: { fault: 'drop-tool-calls' },
     modelArgs: [],
     timeoutMs: 120000,
+    resumeLeg: true,
     assertions: [
       {
         id: 'gw-two-end-tool-call',
@@ -99,19 +155,71 @@ const SCENARIOS = {
         },
       },
       {
-        id: 'session-no-tool-call',
+        id: 'session-recovery-full-chain',
         scope: 'session',
-        expect: 'DSH 会话记录零 tool/call 事件（被吞的调用从未进入 DSH）',
-        check: (ev) => ({ pass: ev.session.toolCallCount === 0, observed: { toolCallCount: ev.session.toolCallCount, toolResultCount: ev.session.toolResultCount } }),
+        expect: '被吞的业务 read 从未执行（零次 read 调用）；插件恰注入一次 turn_continue（tlg-continue- 前缀、序号 -1）且结果非空——原始（空）输出保留，合成调用接在其后',
+        check: (ev) => {
+          const ids = ev.session.recoveryCallIds ?? [];
+          return {
+            pass: ev.session.toolCallCount === 1 && (ev.session.callsByName?.read ?? 0) === 0 && (ev.session.callsByName?.turn_continue ?? 0) === 1
+              && ids.length === 1 && ids[0]?.startsWith(RECOVERY_CALL_PREFIX) && /-1$/.test(ids[0] ?? '') && ev.session.nonEmptyResults === 1,
+            observed: { toolCallCount: ev.session.toolCallCount, callsByName: ev.session.callsByName, recoveryCallIds: ids, nonEmptyResults: ev.session.nonEmptyResults, assistantMessages: ev.session.assistantMessages },
+          };
+        },
       },
       {
-        id: 'operator-baseline',
+        id: 'model-saw-recovery-result',
+        scope: 'model-visible',
+        expect: '下一次 agent 请求携带 assistant 消息（turn_continue 调用，id tlg-continue-）与 role=tool 结果（[tlg-continue-turn] 开头）——DSH 执行工具、结果回到模型',
+        check: (ev) => {
+          const reqs = (ev.gateway?.agentResponses ?? []).map((r) => r.dshSent).filter(Boolean);
+          const last = reqs[reqs.length - 1];
+          const messages = Array.isArray(last?.messages) ? last.messages : [];
+          const assistantCall = messages.find((m) => m?.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.some((c) => String(c?.id ?? '').startsWith(RECOVERY_CALL_PREFIX) && c?.function?.name === RECOVERY_TOOL));
+          const callId = assistantCall?.tool_calls?.find((c) => String(c?.id ?? '').startsWith(RECOVERY_CALL_PREFIX))?.id ?? null;
+          const toolResult = messages.find((m) => m?.role === 'tool' && (m.toolCallId === callId || m.tool_call_id === callId));
+          const observed = { agentRequests: reqs.length, assistantCallId: callId, toolResultHead: messageTextOf(toolResult).slice(0, 60) };
+          return { pass: Boolean(assistantCall) && Boolean(toolResult) && messageTextOf(toolResult).startsWith(RECOVERY_RESULT_TAG), observed };
+        },
+      },
+      {
+        id: 'operator-recovery-chain',
         scope: 'operator',
-        expect: '基线实测：吞调用对 DSH 进程级不可见——零错误零重试，回合以 completed 收场，最终答复为空字符串，NDJSON 无 tool_call 事件',
-        check: (ev) => ({
-          pass: ev.operator.exitCode === 0 && ev.operator.completed === true && ev.operator.events.finalTextChars === 0 && ev.operator.events.hasToolCallEvent === false,
-          observed: { exitCode: ev.operator.exitCode, completed: ev.operator.completed, finalReason: ev.operator.finalReason, finalTextChars: ev.operator.events.finalTextChars, hasToolCallEvent: ev.operator.events.hasToolCallEvent, stderrLines: ev.operator.stderrTail.length },
-        }),
+        expect: '续走后回合 completed 收场、答复为下一次请求的健康收尾文本；NDJSON 恰一次 turn_continue tool_call/tool_result；guard 日志恰 1 条注入行（1/3）',
+        check: (ev) => {
+          const recoveryCalls = (ev.operator.events.toolCallEvents ?? []).filter((t) => t.tool === RECOVERY_TOOL);
+          return {
+            pass: ev.operator.exitCode === 0 && ev.operator.completed === true && ev.operator.events.finalTextChars > 0
+              && recoveryCalls.length === 1 && (ev.operator.guardLog?.fallbackInjected ?? 0) === 1,
+            observed: { exitCode: ev.operator.exitCode, completed: ev.operator.completed, finalReason: ev.operator.finalReason, recoveryToolCallEvents: recoveryCalls.length, guardInjected: ev.operator.guardLog?.fallbackInjected ?? 0, stderrLines: ev.operator.stderrTail.length },
+          };
+        },
+      },
+      {
+        id: 'session-legal-restart-resume-fork',
+        scope: 'session',
+        expect: '含合成调用与工具结果的真实会话：完整日志过装载校验（重启）、中断闭合后过校验（恢复）、分叉种子+子会话过校验（分叉）；user/message 通道零非 user 角色（无非法配对、无丢失结果毒痕）',
+        check: (ev) => {
+          const s = ev.sessionLegal;
+          if (!s?.checked) return { pass: false, observed: { note: 'session legality not checked', error: s?.error ?? null } };
+          return {
+            pass: s.restart === 'ok' && String(s.resume).startsWith('ok') && String(s.fork).startsWith('ok') && s.poisonedUserChannel === 'clean',
+            observed: { restart: s.restart, resume: s.resume, fork: s.fork, poisonedUserChannel: s.poisonedUserChannel, forkSeedEvents: s.forkSeedEvents, closerTypes: s.closerTypes },
+          };
+        },
+      },
+      {
+        id: 'resume-live-session',
+        scope: 'operator',
+        expect: '--session-id 真实恢复：exit 0 completed；恢复请求携带先前已结算工具结果（turn_continue 的协议结果不丢）；恢复段零新增恢复调用、guard 日志零新增 fallback 行（无重复注入）',
+        check: (ev) => {
+          const r = ev.resume;
+          if (!r) return { pass: false, observed: { note: 'resume leg did not run' } };
+          return {
+            pass: r.completed === true && r.newRecoveryCalls === 0 && r.guardFallbackDelta === 0 && (r.priorResults ?? []).length >= 1 && r.priorResults.every((p) => p.visible === true),
+            observed: { exitCode: r.exitCode, completed: r.completed, finalReason: r.finalReason, priorResults: r.priorResults, newRecoveryCalls: r.newRecoveryCalls, guardFallbackDelta: r.guardFallbackDelta },
+          };
+        },
       },
     ],
   },
@@ -152,6 +260,15 @@ const SCENARIOS = {
         },
       },
       {
+        id: 'session-adapter-retry-not-fallback',
+        scope: 'session',
+        expect: '机制口径：零正文收尾由 DSH 适配器内部静默重试吸收（重试在插件 llm/stream seam 下游，插件不可见）——会话零恢复调用、业务 read 恰 1 次',
+        check: (ev) => ({
+          pass: (ev.session.callsByName?.read ?? 0) === 1 && (ev.session.callsByName?.turn_continue ?? 0) === 0 && (ev.session.recoveryCallIds ?? []).length === 0,
+          observed: { callsByName: ev.session.callsByName, recoveryCallIds: ev.session.recoveryCallIds },
+        }),
+      },
+      {
         id: 'operator-baseline',
         scope: 'operator',
         expect: '基线实测：零正文收尾触发一次静默重试（网关留痕 3 次 agent 请求），进程零错误正常完成',
@@ -185,14 +302,20 @@ const SCENARIOS = {
         },
       },
       {
-        id: 'session-answer-truncated',
+        id: 'session-truncated-recovery-chain',
         scope: 'session',
-        expect: 'DSH 最终答复恰好等于被截断的前缀（截断对 DSH 完全静默）',
+        expect: '基线更新（v3.3.0 续走）：截断收口被判残缺 → 恰一次 turn_continue 注入（业务 read 恰 1 次、序号 -1）→ 下一请求完整收尾；最终答复等于恢复轮完整正文去标记',
         check: (ev) => {
-          const r = (ev.gateway?.agentResponses ?? []).find((x) => x.rawInfo.contentChars > 0 && x.rawInfo.finish === 'stop');
+          const rs = ev.gateway?.agentResponses ?? [];
+          const lastRaw = rs[rs.length - 1]?.rawInfo;
           const answer = typeof ev.operator.answer === 'string' ? ev.operator.answer : '';
-          const observed = { answerChars: answer.length, answerHead: answer.slice(0, 40), equalsDeliveredPrefix: r ? answer === r.outInfo.content : null };
-          return { pass: Boolean(r) && answer === r.outInfo.content, observed };
+          const ids = ev.session.recoveryCallIds ?? [];
+          const observed = { callsByName: ev.session.callsByName, recoveryCallIds: ids, answerChars: answer.length, lastRawHasMarker: lastRaw?.content.includes(V3_MARKER) ?? null };
+          return {
+            pass: (ev.session.callsByName?.read ?? 0) === 1 && (ev.session.callsByName?.turn_continue ?? 0) === 1 && ids.length === 1 && /-1$/.test(ids[0] ?? '')
+              && ev.session.nonEmptyResults === 2 && Boolean(lastRaw) && answer === lastRaw.content.replace(V3_MARKER, ''),
+            observed,
+          };
         },
       },
       {
@@ -208,13 +331,14 @@ const SCENARIOS = {
   },
 
   'swallow-turn-end': {
-    description: '场景 3 · 完成标记（TURN_END）被吞',
-    trigger: '假模型按完成协议默认在收尾文本后以独立 SSE 帧发 <<<TURN_END>>>（干净模型基线，不再需要开关）；fake-gateway --fault drop-turn-end 丢掉含标记的帧',
-    dshVisibility: 'DSH/插件永远看不到标记（llm/stream 剥除层在网关下游，无从收到）',
+    description: '场景 3 · 完成标记（TURN_END）被吞 → 续走全链路（残缺来源 A：收口没有工具调用也没有 END）',
+    trigger: '假模型按完成协议默认在收尾文本后以独立 SSE 帧发 <<<TURN_END>>>（干净模型基线，不再需要开关）；fake-gateway --fault drop-turn-end 丢含标记的帧',
+    dshVisibility: 'DSH 收到无标记的 stop 收口 → 插件判定残缺并合成一次 turn_continue；DSH 执行后下一请求以带标记收口正常收尾',
     arms: ['enabled'],
     gateway: { fault: 'drop-turn-end' },
     modelArgs: [],
     timeoutMs: 120000,
+    resumeLeg: true,
     assertions: [
       {
         id: 'gw-two-end-marker',
@@ -248,6 +372,75 @@ const SCENARIOS = {
           return {
             pass: protocolActive && ev.operator.exitCode === 0 && ev.operator.completed === true,
             observed: { protocolActiveInSystemPrompt: protocolActive, exitCode: ev.operator.exitCode, completed: ev.operator.completed, finalReason: ev.operator.finalReason, stderrLines: ev.operator.stderrTail.length },
+          };
+        },
+      },
+      {
+        id: 'session-recovery-full-chain',
+        scope: 'session',
+        expect: '残缺步的原始正文保留在其 assistant 消息里、合成 turn_continue 接在同消息之后（tlg-continue- 前缀、序号 -1）；业务 read 恰执行 1 次、两个结果均非空',
+        check: (ev) => {
+          const ids = ev.session.recoveryCallIds ?? [];
+          const preserving = (ev.session.assistantMessages ?? []).find((m) => (m.toolCallIds ?? []).some((c) => String(c).startsWith(RECOVERY_CALL_PREFIX)));
+          return {
+            pass: (ev.session.callsByName?.read ?? 0) === 1 && (ev.session.callsByName?.turn_continue ?? 0) === 1
+              && ids.length === 1 && ids[0]?.startsWith(RECOVERY_CALL_PREFIX) && /-1$/.test(ids[0] ?? '')
+              && ev.session.nonEmptyResults === 2 && Boolean(preserving) && preserving.textChars > 0,
+            observed: { callsByName: ev.session.callsByName, recoveryCallIds: ids, nonEmptyResults: ev.session.nonEmptyResults, preservingAssistant: preserving ?? null },
+          };
+        },
+      },
+      {
+        id: 'model-saw-recovery-result',
+        scope: 'model-visible',
+        expect: '下一次 agent 请求携带 assistant 消息（turn_continue 调用）与 role=tool 结果（[tlg-continue-turn] 开头），且随后的收口响应透传完整标记（健康收尾）',
+        check: (ev) => {
+          const rs = ev.gateway?.agentResponses ?? [];
+          const last = rs[rs.length - 1]?.dshSent;
+          const messages = Array.isArray(last?.messages) ? last.messages : [];
+          const assistantCall = messages.find((m) => m?.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.some((c) => String(c?.id ?? '').startsWith(RECOVERY_CALL_PREFIX)));
+          const callId = assistantCall?.tool_calls?.find((c) => String(c?.id ?? '').startsWith(RECOVERY_CALL_PREFIX))?.id ?? null;
+          const toolResult = messages.find((m) => m?.role === 'tool' && (m.toolCallId === callId || m.tool_call_id === callId));
+          const lastOut = rs[rs.length - 1]?.outInfo;
+          return {
+            pass: Boolean(assistantCall) && Boolean(toolResult) && messageTextOf(toolResult).startsWith(RECOVERY_RESULT_TAG)
+              && lastOut?.finish === 'stop' && lastOut?.content.includes(V3_MARKER) === true,
+            observed: { agentRequests: rs.length, assistantCallId: callId, toolResultHead: messageTextOf(toolResult).slice(0, 60), lastOutHasMarker: lastOut?.content.includes(V3_MARKER) ?? null },
+          };
+        },
+      },
+      {
+        id: 'operator-recovery-chain',
+        scope: 'operator',
+        expect: 'guard 操作者日志恰 1 条注入行（1/3）；headless completed、零 stderr 错误',
+        check: (ev) => ({
+          pass: ev.operator.exitCode === 0 && ev.operator.completed === true && (ev.operator.guardLog?.fallbackInjected ?? 0) === 1 && (ev.operator.guardLog?.budgetExhausted ?? 0) === 0,
+          observed: { exitCode: ev.operator.exitCode, completed: ev.operator.completed, guardInjected: ev.operator.guardLog?.fallbackInjected ?? 0, guardBudget: ev.operator.guardLog?.budgetExhausted ?? 0, stderrLines: ev.operator.stderrTail.length },
+        }),
+      },
+      {
+        id: 'session-legal-restart-resume-fork',
+        scope: 'session',
+        expect: '含合成调用与工具结果的真实会话：完整日志过装载校验（重启）、中断闭合后过校验（恢复）、分叉种子+子会话过校验（分叉）；user/message 通道零非 user 角色（无非法配对、无丢失结果毒痕）',
+        check: (ev) => {
+          const s = ev.sessionLegal;
+          if (!s?.checked) return { pass: false, observed: { note: 'session legality not checked', error: s?.error ?? null } };
+          return {
+            pass: s.restart === 'ok' && String(s.resume).startsWith('ok') && String(s.fork).startsWith('ok') && s.poisonedUserChannel === 'clean',
+            observed: { restart: s.restart, resume: s.resume, fork: s.fork, poisonedUserChannel: s.poisonedUserChannel, forkSeedEvents: s.forkSeedEvents, closerTypes: s.closerTypes },
+          };
+        },
+      },
+      {
+        id: 'resume-live-session',
+        scope: 'operator',
+        expect: '--session-id 真实恢复：exit 0 completed；恢复请求携带先前已结算工具结果（read 结果与 turn_continue 协议结果不丢）；恢复段零新增恢复调用、guard 日志零新增 fallback 行（无重复注入）',
+        check: (ev) => {
+          const r = ev.resume;
+          if (!r) return { pass: false, observed: { note: 'resume leg did not run' } };
+          return {
+            pass: r.completed === true && r.newRecoveryCalls === 0 && r.guardFallbackDelta === 0 && (r.priorResults ?? []).length >= 1 && r.priorResults.every((p) => p.visible === true),
+            observed: { exitCode: r.exitCode, completed: r.completed, finalReason: r.finalReason, priorResults: r.priorResults, newRecoveryCalls: r.newRecoveryCalls, guardFallbackDelta: r.guardFallbackDelta },
           };
         },
       },
@@ -502,6 +695,15 @@ const SCENARIOS = {
         check: (ev) => ({ pass: ev.session.toolCallCount === 2 && ev.session.nonEmptyResults === 2, observed: { toolCallCount: ev.session.toolCallCount, toolResultCount: ev.session.toolResultCount, nonEmptyResults: ev.session.nonEmptyResults, resultChars: ev.session.resultChars } }),
       },
       {
+        id: 'session-zero-recovery',
+        scope: 'session',
+        expect: '重复业务调用不触发恢复：会话零 turn_continue（重复执行不增加、不清零 fallback 计数）',
+        check: (ev) => ({
+          pass: ev.session.toolCallCount === 2 && (ev.session.callsByName?.turn_continue ?? 0) === 0 && ev.session.nonEmptyResults === 2,
+          observed: { toolCallCount: ev.session.toolCallCount, callsByName: ev.session.callsByName, nonEmptyResults: ev.session.nonEmptyResults },
+        }),
+      },
+      {
         id: 'operator-baseline',
         scope: 'operator',
         expect: '基线实测（当前插件对重复调用的反应，仅记录不预设）：headless 正常完成、无进程级错误',
@@ -570,6 +772,147 @@ const SCENARIOS = {
           pass: ev.operator.exitCode === 0 && ev.operator.completed === true && (ev.gateway?.agentAttempts ?? 0) === 6,
           observed: { exitCode: ev.operator.exitCode, completed: ev.operator.completed, agentAttempts: ev.gateway?.agentAttempts ?? 0, finalReason: ev.operator.finalReason, stderrLines: ev.operator.stderrTail.length },
         }),
+      },
+    ],
+  },
+
+  'continue-budget-exhausted': {
+    description: '场景 9 · 续走预算耗尽：连续残缺收口在第 3 次 fallback 后错误终止（无第 4 次注入）',
+    trigger: "fake-gateway --fault drop-turn-end-every：每个含 <<<TURN_END>>> 的收尾响应都丢标记帧——每一步收口都残缺，逼迫回合计数走到上限",
+    dshVisibility: '第 4 个残缺步不再注入：回合以 DSH 错误收场（操作者可见），模型收不到第 4 次提示',
+    arms: ['enabled'],
+    gateway: { fault: 'drop-turn-end-every' },
+    modelArgs: [],
+    timeoutMs: 150000,
+    assertions: [
+      {
+        id: 'gw-marker-dropped-every-final',
+        scope: 'model-visible',
+        expect: '恰 5 次 agent 请求：序数 1 工具调用透传；序数 2-5 每个收尾响应的原始 SSE 都含标记而交付都不含（每步残缺）',
+        check: (ev) => {
+          const rs = ev.gateway?.agentResponses ?? [];
+          const finals = rs.slice(1);
+          const observed = {
+            attempts: rs.length,
+            o1: rs[0] ? { hasToolCalls: rs[0].outInfo.hasToolCalls, applied: rs[0].entry.applied } : null,
+            finals: finals.map((r) => ({ rawHasMarker: r.rawInfo.content.includes(V3_MARKER), outHasMarker: r.outInfo.content.includes(V3_MARKER), applied: r.entry.applied })),
+          };
+          return {
+            pass: rs.length === 5 && rs[0]?.outInfo.hasToolCalls === true
+              && finals.length === 4
+              && finals.every((r) => r.rawInfo.content.includes(V3_MARKER) && !r.outInfo.content.includes(V3_MARKER)),
+            observed,
+          };
+        },
+      },
+      {
+        id: 'session-exactly-three-injections',
+        scope: 'session',
+        expect: '会话恰 3 次恢复调用（tlg-continue- 前缀、序号 -1/-2/-3）+ 1 次业务 read；4 个结果全部非空；无第 4 次恢复调用',
+        check: (ev) => {
+          const ids = ev.session.recoveryCallIds ?? [];
+          return {
+            pass: ev.session.toolCallCount === 4
+              && (ev.session.callsByName?.turn_continue ?? 0) === 3
+              && (ev.session.callsByName?.read ?? 0) === 1
+              && ids.length === 3 && ids.every((id) => id.startsWith(RECOVERY_CALL_PREFIX))
+              && /-1$/.test(ids[0] ?? '') && /-2$/.test(ids[1] ?? '') && /-3$/.test(ids[2] ?? '')
+              && ev.session.nonEmptyResults === 4,
+            observed: { toolCallCount: ev.session.toolCallCount, callsByName: ev.session.callsByName, recoveryCallIds: ids, nonEmptyResults: ev.session.nonEmptyResults },
+          };
+        },
+      },
+      {
+        id: 'operator-error-terminal-no-fourth',
+        scope: 'operator',
+        expect: '预算耗尽后回合以错误收场（exit 非 0、final reason=error），NDJSON 恰 3 次 turn_continue tool_call（无第 4 次）',
+        check: (ev) => {
+          const recoveryEvents = (ev.operator.events.toolCallEvents ?? []).filter((t) => t.tool === RECOVERY_TOOL);
+          return {
+            pass: (ev.operator.exitCode !== 0 || ev.operator.timedOut === true)
+              && ev.operator.finalReason === 'error'
+              && recoveryEvents.length === 3,
+            observed: { exitCode: ev.operator.exitCode, timedOut: ev.operator.timedOut, finalReason: ev.operator.finalReason, turnEndReason: ev.operator.events.turnEndReason, recoveryToolCallEvents: recoveryEvents.length, stderrTail: ev.operator.stderrTail },
+          };
+        },
+      },
+      {
+        id: 'operator-log-budget-audit',
+        scope: 'operator',
+        expect: 'guard 操作者日志审计：恰 3 条注入行（序号 1/3、2/3、3/3）+ 1 条预算耗尽告警',
+        check: (ev) => {
+          const g = ev.operator.guardLog ?? {};
+          const observed = { present: g.present, lines: g.lines, fallbackInjected: g.fallbackInjected, injectedCallIds: g.injectedCallIds, budgetExhausted: g.budgetExhausted };
+          return { pass: g.present === true && g.fallbackInjected === 3 && g.budgetExhausted === 1 && (g.injectedCallIds ?? []).every((id) => id.startsWith(RECOVERY_CALL_PREFIX)), observed };
+        },
+      },
+    ],
+  },
+
+  'duplicate-calls-not-counted': {
+    description: '场景 10 · 重复业务调用不计数：重复执行后一次续走注入按 1/3 计数，随后健康收口不再触发',
+    trigger: "fake-gateway --fault-seq 'duplicate-tool-call,drop-turn-end,none'：序数 1 把业务调用复制为 2 份；序数 2 丢完成标记（残缺收口→恰一次注入）；序数 3 透传完整收尾",
+    dshVisibility: '两份重复业务调用照常执行；恢复调用的 call-id 序号证明业务调用未计入 fallback 预算',
+    arms: ['enabled'],
+    gateway: { faultSeq: ['duplicate-tool-call', 'drop-turn-end', 'none'] },
+    modelArgs: [],
+    timeoutMs: 150000,
+    assertions: [
+      {
+        id: 'gw-sequence-dup-then-no-end',
+        scope: 'model-visible',
+        expect: '恰 3 次 agent 请求：序数 1 复制（raw 1 份→delivered 2 份同名同参）；序数 2 raw 含标记→delivered 不含；序数 3 透传且 delivered 含标记',
+        check: (ev) => {
+          const rs = ev.gateway?.agentResponses ?? [];
+          const r1 = rs[0];
+          const r2 = rs[1];
+          const r3 = rs[2];
+          const rawCalls = r1 ? toolCallsOf(r1.rawText) : [];
+          const outCalls = r1 ? toolCallsOf(r1.outText) : [];
+          const observed = {
+            attempts: rs.length,
+            o1: r1 ? { rawCalls: rawCalls.length, outCalls: outCalls.length, applied: r1.entry.applied, outFinish: r1.outInfo.finish } : null,
+            o2: r2 ? { rawHasMarker: r2.rawInfo.content.includes(V3_MARKER), outHasMarker: r2.outInfo.content.includes(V3_MARKER), applied: r2.entry.applied } : null,
+            o3: r3 ? { applied: r3.entry.applied, outHasMarker: r3.outInfo.content.includes(V3_MARKER), outFinish: r3.outInfo.finish } : null,
+          };
+          return {
+            pass: rs.length === 3
+              && rawCalls.length === 1 && outCalls.length === 2
+              && outCalls.every((c) => c.name === rawCalls[0]?.name && c.args === rawCalls[0]?.args)
+              && r2?.rawInfo.content.includes(V3_MARKER) === true && !r2.outInfo.content.includes(V3_MARKER)
+              && r3?.entry.applied === false && r3.outInfo.content.includes(V3_MARKER) === true,
+            observed,
+          };
+        },
+      },
+      {
+        id: 'session-business-count-uncounted',
+        scope: 'session',
+        expect: '会话：2 次业务 read 执行 + 恰 1 次恢复调用，其 call-id 序号为 -1（业务调用未计入预算）；3 个结果全部非空',
+        check: (ev) => {
+          const ids = ev.session.recoveryCallIds ?? [];
+          return {
+            pass: ev.session.toolCallCount === 3
+              && (ev.session.callsByName?.read ?? 0) === 2
+              && (ev.session.callsByName?.turn_continue ?? 0) === 1
+              && ids.length === 1 && ids[0]?.startsWith(RECOVERY_CALL_PREFIX) && /-1$/.test(ids[0] ?? '')
+              && ev.session.nonEmptyResults === 3,
+            observed: { toolCallCount: ev.session.toolCallCount, callsByName: ev.session.callsByName, recoveryCallIds: ids, nonEmptyResults: ev.session.nonEmptyResults },
+          };
+        },
+      },
+      {
+        id: 'operator-completed-single-recovery',
+        scope: 'operator',
+        expect: '回合 completed 收场、NDJSON 恰 1 次 turn_continue 事件；guard 日志恰 1 条注入行、零预算告警',
+        check: (ev) => {
+          const recoveryEvents = (ev.operator.events.toolCallEvents ?? []).filter((t) => t.tool === RECOVERY_TOOL);
+          return {
+            pass: ev.operator.exitCode === 0 && ev.operator.completed === true && recoveryEvents.length === 1
+              && (ev.operator.guardLog?.fallbackInjected ?? 0) === 1 && (ev.operator.guardLog?.budgetExhausted ?? 0) === 0,
+            observed: { exitCode: ev.operator.exitCode, completed: ev.operator.completed, finalReason: ev.operator.finalReason, recoveryToolCallEvents: recoveryEvents.length, guardInjected: ev.operator.guardLog?.fallbackInjected ?? 0, guardBudget: ev.operator.guardLog?.budgetExhausted ?? 0, stderrLines: ev.operator.stderrTail.length },
+          };
+        },
       },
     ],
   },
@@ -733,6 +1076,10 @@ async function main() {
   if (scenario === 'healthy') {
     const allCompleted = arms.every((arm) => results[arm].headless.completed === true);
     if (!allCompleted) fail(`not all arms completed their healthy round: ${arms.map((a) => `${a}=${results[a].headless.completed}`).join(' ')}`);
+    // 健康回合的静默断言（零恢复调用、零 fallback 信号）是插件行为要求：
+    // 违反即基线漂移，healthy 不再只是「测试台自身运行成功」。
+    const failedQuiet = arms.flatMap((arm) => (results[arm].assertions ?? []).filter((a) => !a.pass).map((a) => `${arm}/${a.id}`));
+    if (failedQuiet.length > 0) fail(`scenario healthy: quiet-round assertions diverge (fallback triggered in a healthy round?): ${failedQuiet.join(', ')}`);
   } else {
     const infraBroken = arms.filter((arm) => results[arm].install?.exitCode !== 0 || results[arm].install?.error);
     if (infraBroken.length > 0) fail(`scenario ${scenario}: arm infrastructure incomplete: ${infraBroken.join(', ')} (see install.log under ${runRoot})`, 2);
@@ -861,6 +1208,7 @@ const REAL_PROBES = [
   'profiles/default/cordis.patch.yml',
   'profiles/default/package.json',
   'logs/tool-ledger-guard-stream.log',
+  'logs/tool-ledger-guard.log',
 ];
 
 function statProbe(base, rel) {
@@ -1034,12 +1382,45 @@ async function runArm(arm, scenarioCfg, { pluginTgz, dshDir, dshVersion, timeout
       result.headless.timedOut = headless.timedOut;
       result.headless.completed = headless.code === 0 && result.headless.finalReason === 'completed';
 
-      // ---- 采集：会话记录 / 插件观测日志 ---------------------------------
+      // ---- 采集：会话记录 / 插件观测日志 / guard 操作者日志 ----------------
       result.sessionLog = captureSessionLog(dshHome, result.headless.sessionId, outDir);
       result.streamLog = captureOptional(
         path.join(homeDir, '.dsh', 'logs', 'tool-ledger-guard-stream.log'),
         path.join(outDir, 'tool-ledger-guard-stream.log'),
       );
+      result.guardLog = captureOptional(
+        path.join(homeDir, '.dsh', 'logs', 'tool-ledger-guard.log'),
+        path.join(outDir, 'tool-ledger-guard.log'),
+      );
+      result.sessionLegal = analyzeSessionLegality(result.sessionLog?.copied);
+
+      // ---- 会话恢复 leg：--session-id 真实重启/恢复 ------------------------
+      // spec「会话恢复与分叉」：已有会话（含合成调用的会话）必须能被真实 DSH
+      // 重新装载并继续。恢复请求必须携带先前的工具结果、不产生新的恢复调用、
+      // guard 操作者日志无新增 fallback 行。仅在 completed 会话的 enabled 臂跑。
+      if (scenarioCfg.resumeLeg && arm === 'enabled' && result.headless.sessionId && result.headless.completed) {
+        result.resume = await runResumeLeg({
+          dshDir,
+          dshHome,
+          profile: 'testbed',
+          workspace,
+          env: isolatedEnv,
+          outDir,
+          modelDir: path.join(outDir, 'model'),
+          sessionId: result.headless.sessionId,
+          sessionFileBefore: result.sessionLog?.copied ?? null,
+          guardLogSource: result.guardLog?.source ?? null,
+          timeoutMs: scenarioCfg.timeoutMs ?? timeout,
+          scenario: scenario,
+        });
+        // 恢复后重采会话（日志已追加一段）与 guard 日志，三路径校验覆盖合并日志。
+        result.sessionLog = captureSessionLog(dshHome, result.headless.sessionId, outDir);
+        result.guardLog = captureOptional(
+          path.join(homeDir, '.dsh', 'logs', 'tool-ledger-guard.log'),
+          path.join(outDir, 'tool-ledger-guard.log'),
+        );
+        result.sessionLegal = analyzeSessionLegality(result.sessionLog?.copied);
+      }
 
       // ---- 分析 ------------------------------------------------------------
       result.finalRequest = analyzeRequests(path.join(outDir, 'model'));
@@ -1052,6 +1433,67 @@ async function runArm(arm, scenarioCfg, { pluginTgz, dshDir, dshVersion, timeout
     result.error = String(error?.stack ?? error);
   }
   return result;
+}
+
+// ---------------------------------------------------------------- 会话恢复 leg
+
+const RESUME_TASK = 'Resume smoke task: do not call any tool; close this turn per the completion protocol.';
+
+/**
+ * 真实恢复 leg：同一隔离 home/profile 里以 `--session-id` 重新装载既有会话
+ * （真实 DSH 的会话重启+恢复入口）并完成一个轻任务。断言面：
+ *   completed        — 重新装载成功且回合正常收口；
+ *   priorResults     — 恢复请求仍携带先前已结算的工具结果（重启不丢结果）；
+ *   newRecoveryCalls — 恢复段零新增恢复调用（无重复注入）；
+ *   guardFallbackDelta — guard 操作者日志零新增 fallback 行。
+ */
+async function runResumeLeg({ dshDir, dshHome, profile, workspace, env, outDir, modelDir, sessionId, sessionFileBefore, guardLogSource, timeoutMs, scenario }) {
+  const resume = {
+    task: RESUME_TASK,
+    exitCode: null,
+    completed: false,
+    finalReason: null,
+    answerChars: 0,
+    priorResults: [],
+    newRecoveryCalls: null,
+    guardFallbackDelta: null,
+    requestFile: null,
+    timedOut: false,
+  };
+  const guardBefore = countGuardFallbackLines(guardLogSource);
+  const recoveryBefore = countRecoveryCalls(sessionFileBefore);
+  const settledBefore = settledCallIdsOf(sessionFileBefore);
+  const eventsFile = fs.openSync(path.join(outDir, 'resume-events.jsonl'), 'w');
+  const stderrFile = fs.openSync(path.join(outDir, 'resume-stderr.log'), 'w');
+  const cmd = [path.join(dshDir, 'lib', 'bin.js'), '--profile', profile, '--json', '--session-id', sessionId, RESUME_TASK];
+  fs.writeFileSync(path.join(outDir, 'resume-cmd.txt'), `cwd=${workspace}\n$ node ${cmd.join(' ')}\nscenario=${scenario}\n`);
+  const headless = await runStreaming(process.execPath, cmd, {
+    timeoutMs,
+    label: 'dsh headless resume',
+    cwd: workspace,
+    env,
+    onStdoutLine: (line) => {
+      fs.writeSync(eventsFile, `${line}\n`);
+      const event = parseJsonLine(line);
+      if (event?.type === 'final') {
+        resume.finalReason = event.reason?.kind ?? null;
+        resume.answerChars = typeof event.text === 'string' ? event.text.length : 0;
+      }
+    },
+    onStderrChunk: (d) => fs.writeSync(stderrFile, d),
+  });
+  fs.closeSync(eventsFile);
+  fs.closeSync(stderrFile);
+  resume.exitCode = headless.code;
+  resume.timedOut = headless.timedOut;
+  resume.completed = headless.code === 0 && resume.finalReason === 'completed';
+  const modelAfter = analyzeRequests(modelDir);
+  resume.requestFile = modelAfter.final?.file ?? null;
+  resume.priorResults = visibleToolResultsIn(modelAfter.final?.body, settledBefore);
+  const sessionAfter = captureSessionLog(dshHome, sessionId, outDir);
+  resume.newRecoveryCalls = countRecoveryCalls(sessionAfter?.copied) - recoveryBefore;
+  resume.guardFallbackDelta = countGuardFallbackLines(guardLogSource) - guardBefore;
+  return resume;
 }
 
 // ---------------------------------------------------------------- 假模型管理
@@ -1317,6 +1759,122 @@ function captureOptional(src, dest) {
   if (!fs.existsSync(src)) return { present: false, expectedAt: src };
   fs.copyFileSync(src, dest);
   return { present: true, source: src, copied: dest };
+}
+
+// ---------------------------------------------------------------- 会话三路径
+
+/** 解码捕获的会话 JSONL：首行 header + 其余事件（重排 seq）。 */
+function parseSessionLogLines(sessionFile) {
+  const lines = fs.readFileSync(sessionFile, 'utf8').split(/\r?\n/).filter((l) => l.trim().length > 0);
+  const parsed = lines.map((l) => parseJsonLine(l)).filter(Boolean);
+  if (parsed.length === 0 || parsed[0]?.type !== 'session') return null;
+  return { header: parsed[0], events: parsed.slice(1).map((e, i) => ({ ...e, seq: i })) };
+}
+
+/**
+ * 真实存储三路径（全部由 vendored @deepseek-ai/dsh-session 执行，零重实现）：
+ *   restart — 完整日志过真实装载校验（checkSessionLog）；
+ *   resume  — 在最后一个 tool/result 后截断（模拟中断在开回合内），
+ *             套真实 interruptedTurnClosers 后再过校验；
+ *   fork    — 同一截点生成真实 buildForkSeed，子会话头 isSeeded 过校验。
+ * 另记 poisonedUserChannel：user/message 通道里 role != "user" 的事件数
+ * （节点 1 停用静默补回后必须恒为 0——tool 角色消息进用户通道即旧病灶）。
+ */
+function analyzeSessionLegality(sessionFile) {
+  const out = { checked: false, restart: null, resume: null, fork: null, poisonedUserChannel: null, cutIndex: null, closerTypes: [], forkSeedEvents: null, error: null };
+  if (!sessionFile || !fs.existsSync(sessionFile)) return out;
+  try {
+    const parsed = parseSessionLogLines(sessionFile);
+    if (!parsed) {
+      out.error = 'first line is not a session header';
+      return out;
+    }
+    const { header, events } = parsed;
+    out.checked = true;
+    try {
+      dshSession.checkSessionLog(header.id, header, events, undefined, 'snapshot');
+      out.restart = 'ok';
+    } catch (error) {
+      out.restart = `threw: ${String(error?.message ?? error).slice(0, 200)}`;
+    }
+    const bad = events.filter((e) => e.type === 'user/message' && e.data?.role !== 'user');
+    out.poisonedUserChannel = bad.length === 0 ? 'clean' : bad.map((e) => String(e.data?.role)).join(',');
+    let lastResultIdx = -1;
+    events.forEach((e, i) => {
+      if (e.type === 'tool/result') lastResultIdx = i;
+    });
+    const cut = lastResultIdx >= 0 ? lastResultIdx + 1 : events.length;
+    out.cutIndex = cut;
+    const tail = events.slice(0, cut);
+    const closers = dshSession.interruptedTurnClosers(tail);
+    out.closerTypes = closers.map((c) => c.type);
+    try {
+      dshSession.checkSessionLog(header.id, header, [...tail, ...closers], undefined, 'snapshot');
+      out.resume = `ok (tail ${tail.length} events + ${closers.length} closer(s))`;
+    } catch (error) {
+      out.resume = `threw: ${String(error?.message ?? error).slice(0, 200)}`;
+    }
+    const forkCut = cut - 1;
+    const seed = dshSession.buildForkSeed(events, forkCut);
+    out.forkSeedEvents = seed.length;
+    try {
+      const childHeader = dshSession.buildSessionHeader('testbed-fork-child', { isSeeded: true });
+      dshSession.checkSessionLog('testbed-fork-child', childHeader, seed, forkCut + 1, 'snapshot');
+      out.fork = `ok (seed ${seed.length} events, cut ${forkCut})`;
+    } catch (error) {
+      out.fork = `threw: ${String(error?.message ?? error).slice(0, 200)}`;
+    }
+  } catch (error) {
+    out.error = String(error?.stack ?? error).slice(0, 400);
+  }
+  return out;
+}
+
+/** 会话里已结算（结果非空）的 call id 列表——恢复 leg 的「结果不丢」对照面。 */
+function settledCallIdsOf(sessionFile) {
+  if (!sessionFile || !fs.existsSync(sessionFile)) return [];
+  const calls = new Map();
+  const results = new Map();
+  for (const line of fs.readFileSync(sessionFile, 'utf8').split(/\r?\n/)) {
+    const event = parseJsonLine(line);
+    if (!event) continue;
+    if (event.type === 'tool/call' && typeof event.data?.callId === 'string') calls.set(event.data.callId, true);
+    else if (event.type === 'tool/result') {
+      const callId = event.data?.message?.toolCallId ?? event.data?.message?.tool_call_id;
+      if (typeof callId === 'string' && messageTextOf(event.data?.message).trim().length > 0) results.set(callId, true);
+    }
+  }
+  return [...calls.keys()].filter((callId) => results.get(callId) === true);
+}
+
+/** 恢复请求体里先前已结算的 call id 是否仍以 role=tool 结果可见。 */
+function visibleToolResultsIn(body, callIds) {
+  const messages = Array.isArray(body?.messages) ? body.messages : [];
+  return callIds.map((callId) => ({
+    callId,
+    visible: messages.some((m) => m?.role === 'tool' && (m.toolCallId === callId || m.tool_call_id === callId)),
+  }));
+}
+
+/** 会话日志中恢复调用（tlg-continue- 前缀）的 tool/call 事件数。 */
+function countRecoveryCalls(sessionFile) {
+  if (!sessionFile || !fs.existsSync(sessionFile)) return 0;
+  let count = 0;
+  for (const line of fs.readFileSync(sessionFile, 'utf8').split(/\r?\n/)) {
+    const event = parseJsonLine(line);
+    if (event?.type === 'tool/call' && typeof event.data?.callId === 'string' && event.data.callId.startsWith(RECOVERY_CALL_PREFIX)) count += 1;
+  }
+  return count;
+}
+
+/** guard 操作者日志里的 fallback 注入行数（无文件计 0）。 */
+function countGuardFallbackLines(file) {
+  if (!file || !fs.existsSync(file)) return 0;
+  let count = 0;
+  for (const line of fs.readFileSync(file, 'utf8').split(/\r?\n/)) {
+    if (line.includes('fallback: injected')) count += 1;
+  }
+  return count;
 }
 
 /** 从假模型采集目录读出请求清单与最终 agent 请求（标题等旁路请求不算）。 */
@@ -1591,18 +2149,50 @@ function toolCallsOf(text) {
 /** 会话记录事实：tool/call 与 tool/result 事件计数、非空结果数与总字符。 */
 function sessionFacts(result) {
   const file = result.sessionLog?.copied;
-  const facts = { sessionFile: file ?? null, sessionLogPresent: Boolean(result.sessionLog?.present), toolCallCount: 0, toolResultCount: 0, nonEmptyResults: 0, resultChars: 0 };
+  const facts = { sessionFile: file ?? null, sessionLogPresent: Boolean(result.sessionLog?.present), toolCallCount: 0, toolResultCount: 0, nonEmptyResults: 0, resultChars: 0, callsByName: {}, recoveryCallIds: [], assistantMessages: [] };
   if (!file || !fs.existsSync(file)) return facts;
   for (const line of fs.readFileSync(file, 'utf8').split(/\r?\n/)) {
     const event = parseJsonLine(line);
     if (!event) continue;
-    if (event.type === 'tool/call') facts.toolCallCount += 1;
-    else if (event.type === 'tool/result') {
+    if (event.type === 'tool/call') {
+      facts.toolCallCount += 1;
+      const name = typeof event.data?.name === 'string' ? event.data.name : '(unknown)';
+      facts.callsByName[name] = (facts.callsByName[name] ?? 0) + 1;
+      if (typeof event.data?.callId === 'string' && event.data.callId.startsWith(RECOVERY_CALL_PREFIX)) facts.recoveryCallIds.push(event.data.callId);
+    } else if (event.type === 'tool/result') {
       const message = event.data?.message;
       const text = messageTextOf(message);
       facts.toolResultCount += 1;
       facts.resultChars += text.length;
       if (text.trim().length > 0) facts.nonEmptyResults += 1;
+    } else if (event.type === 'assistant/message') {
+      const message = event.data?.message;
+      const text = messageTextOf(message);
+      const toolCallIds = (Array.isArray(message?.content) ? message.content : []).filter((part) => part?.type === 'tool-call').map((part) => part.id).filter(Boolean);
+      facts.assistantMessages.push({ seq: typeof event.seq === 'number' ? event.seq : null, textChars: text.length, textHead: text.slice(0, 60), toolCallIds });
+    }
+  }
+  return facts;
+}
+
+/** guard 操作者日志（logger-less 宿主的文件兜底，JSONL）事实。 */
+function operatorLogFacts(result) {
+  const file = result.guardLog?.copied;
+  const facts = { present: Boolean(result.guardLog?.present), path: file ?? null, lines: 0, fallbackInjected: 0, budgetExhausted: 0, injectedCallIds: [], other: [] };
+  if (!file || !fs.existsSync(file)) return facts;
+  for (const line of fs.readFileSync(file, 'utf8').split(/\r?\n/)) {
+    if (line.trim().length === 0) continue;
+    facts.lines += 1;
+    const rec = parseJsonLine(line);
+    const message = typeof rec?.message === 'string' ? rec.message : line;
+    if (message.includes('fallback: injected')) {
+      facts.fallbackInjected += 1;
+      const match = message.match(/tlg-continue-[\w-]+/);
+      if (match) facts.injectedCallIds.push(match[0]);
+    } else if (message.includes('fallback budget exhausted')) {
+      facts.budgetExhausted += 1;
+    } else {
+      facts.other.push(message.slice(0, 120));
     }
   }
   return facts;
@@ -1624,14 +2214,17 @@ function streamLogFacts(result) {
 
 /** headless NDJSON 事件事实：操作者可见信号的另一面（进程级）。 */
 function eventsFacts(result) {
-  const facts = { lines: 0, hasToolCallEvent: false, hasToolResultEvent: false, turnEndReason: null, finalReason: null, finalTextChars: 0, statusPhases: [] };
+  const facts = { lines: 0, hasToolCallEvent: false, hasToolResultEvent: false, turnEndReason: null, finalReason: null, finalTextChars: 0, statusPhases: [], toolCallEvents: [] };
   const file = path.join(result.dirs.outDir, 'headless-events.jsonl');
   if (!fs.existsSync(file)) return facts;
   for (const line of fs.readFileSync(file, 'utf8').split(/\r?\n/)) {
     const event = parseJsonLine(line);
     if (!event) continue;
     facts.lines += 1;
-    if (event.type === 'tool_call') facts.hasToolCallEvent = true;
+    if (event.type === 'tool_call') {
+      facts.hasToolCallEvent = true;
+      facts.toolCallEvents.push({ callId: typeof event.callId === 'string' ? event.callId : null, tool: typeof event.tool === 'string' ? event.tool : null });
+    }
     if (event.type === 'tool_result') facts.hasToolResultEvent = true;
     if (event.type === 'status' && event.phase === 'turn_end') facts.turnEndReason = event.reason?.kind ?? null;
     if (event.type === 'final') {
@@ -1682,6 +2275,8 @@ function buildEvidence(result) {
     },
     gateway: result.gateway ? gatewayEvidence(result.gateway.dir) : null,
     session: sessionFacts(result),
+    sessionLegal: result.sessionLegal ?? null,
+    resume: result.resume ?? null,
     operator: {
       exitCode: result.headless.exitCode,
       timedOut: Boolean(result.headless.timedOut),
@@ -1691,6 +2286,7 @@ function buildEvidence(result) {
       events: eventsFacts(result),
       stderrTail: tailLines(readTextSafe(path.join(result.dirs.outDir, 'headless-stderr.log')), 12),
       streamLog: streamLogFacts(result),
+      guardLog: operatorLogFacts(result),
       installExitCode: result.install?.exitCode ?? null,
       receiptInFinalRequest: result.analysis?.receiptInFinalRequest ?? null,
     },
