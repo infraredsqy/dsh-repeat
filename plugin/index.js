@@ -1251,8 +1251,14 @@ export function buildSettlementReceipt(prefix, events, options = {}) {
     // receipt-on-resend storm signal.
     'TO RECOVER the missing content: re-send THIS call unchanged, ONE call per',
     'turn — the same-signature replay guard returns the cached result inline',
+    // v2.3 (WEDGE-CASE-20261207 #296): the old "channel is wedged: stop
+    // retrying" verdict was falsified — a receipt-only resend is model-side
+    // NOEMIT (no tool_use emitted), not a delivery failure. Coach the only
+    // two proven exits: short message + immediate call, or user compaction.
     '(banner: replayed). If that resend ALSO comes back only as a receipt, the',
-    'result-delivery channel is wedged: stop retrying, ask the user or wait.',
+    'model is in a NOEMIT episode (it did not emit tool_use — nothing was lost).',
+    'Keep the next message SHORT (1-2 sentences) and fire the call immediately;',
+    'if it persists, ask the user to compact the session (compaction resets it).',
     'To re-verify LATEST on-disk/world state instead, use a materially different',
     'call. Judge success by outcome markers, never by "no result = failed".',
     'This receipt does not remove or block anything — your history simply lacks these items.',
@@ -1590,6 +1596,13 @@ const cardDenyReason = (tool, pending) => [
  * @param config - validated {@link Config}.
  */
 export function apply(ctx, config) {
+  // v2.3 A/B kill-switch — TLG_DISABLE=1 makes apply() a no-op: no listeners,
+  // no receipts, no nudges, no observe writes. Set the env var before DSH
+  // starts to A/B the guard's effect on NOEMIT rate (#296 case file).
+  if (process.env.TLG_DISABLE === '1') {
+    console.warn('[tool-ledger-guard] TLG_DISABLE=1 — pass-through: guard not installed (A/B kill-switch)')
+    return
+  }
   const cfg = config ?? {}
   const replayAfter = Number(cfg.replayAfter ?? 2)
   const replayMode = String(cfg.replayMode ?? 'all')

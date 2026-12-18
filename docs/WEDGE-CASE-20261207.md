@@ -423,3 +423,46 @@
 - **双投形态新实证（×3）**：①同签名 pwsh 检查双投（长/短两变体 args 不同长，两次独立执行各出结果）；②同签名 edit 双投致 #292 真双插（Feature F 未折叠 edit，指纹核账 COUNT292=2 检出后 pwsh 裁剪去重）；③同内容 apply_patch 长短两变体双投——长变体先到成功、短变体迟到被锚校验拒绝零写入（变换式编辑替换文本不含自身锚 ⇒ 天然幂等；追加式编辑替换含锚 ⇒ 双插，#292 即此类）。分账定式：变换式双投靠锚校验自愈；追加式双投靠写后指纹核账人工去重。
 - **goal 机制再证**：施工批 goal-312864dc 14 轮全链完成；验收批用户立「完成v2.2.1验收」256 轮 armed。断裂后用户插话即触发续轮/补发，goal 轮自动继续——「卡死→用户/goal 绕开」的手工模式继续有效。
 - 待办：A 通路修复线（dsh-scope emit 分发考古，低优先）；C 瞬态注入确认与去重改造（挂账）；本条 POST commit+push。
+
+## #294 [统筹 2026-12-18] 组件B"疯狂触发"调查：限速器工作正常，形态=贴上限连续触发
+- PRE: 用户报告 session-9c034dbd 疯狂触发 declaration nudge，怀疑限速器（WeakMap 键失效）未生效；要求解压 session JSON 且产物放当前目录（勿污染 ~/.dsh）
+- 方法: unzstd_frames.mjs 解压 session.v4.jsonl.zstd（1695帧 ok=1695 fail=0 → 6v\session-9c034dbd.jsonl 22MB）；analyze2_9c034dbd.mjs 按 "declaration-nudge" form 抽帧，epoch ms 取时，message id 去重
+- 实测（2026-12-18 09:53–10:24 +08，31min 共 5 次唯一送达，每次=agent/inbox/spliced + user/message 双帧同 id）:
+  - 09:53:26 → 10:04:23 (657s) → 10:12:16 (472s) → 10:17:16 (300.6s，距 300000ms 窗口仅 +0.6s) → 10:24:03 (407s)
+  - 全部间隔 >= DECLARATION_NUDGE_WINDOW_MS → 假设1（WeakMap 键失效致限速旁路）否证
+- 判定: 限速器按设计工作；第4次贴边(+0.6s)证明触发压力连续（模型每轮 declaration-tail 收尾，续轮后再犯，窗口一过即再触发）→ 插件被顶到 5min/发的最大允许频率，"疯狂感"=兜底顶格运行而非故障
+- 触发源: 每次送达前一帧均为 assistant/message 宣告式收尾（无 tool_use）→ 判定无误报，源头在发射端
+- 佐证: 同窗口 llm/retry x10、assistant/attempt 31 vs step 530（链路不稳）；GLM provider 指标健康（用户截图：5min 成功率 100%，30min 99.84%）→ 丢失/重试在 provider 之后的本地段（Class A 方向）
+- 旁证: ~/.dsh/logs/tool-ledger-guard-stream.log 仍不存在（组件A路径断点今日复确认）
+- 降噪选项（未实施，待用户定）: 窗口 5min→10min；连续 N 次静默计数后才可见提醒；收紧 declaration-tail 判定
+- 工具留档: 6v\analyze_9c034dbd.mjs（ISO 取时版，对本存储无效，仅留档）；6v\analyze2_9c034dbd.mjs（epoch ms 版，权威）
+
+## #295 [统筹 2026-12-18] tool_use 静默丢失根因定位（goal 竞态放大器 + 响应→落库层丢弃）
+- PRE: 用户第一手报告（教练 session tool_use 静默消失）+ session-9c034dbd 日志取证（22MB 解压至 6v\session-9c034dbd.jsonl，analyze2-8 工具留档 6v\analyze*_9c034dbd.mjs）
+- 请求侧健康: 17 个 request/header（02:08:02-02:19:43Z）全部 tools=37、provider=bstai、model=glm-5.3-flash、maxTokens=32768；bstai 面板 provider 健康（5min 100%、30min 99.84%）
+- 时间线: 最后成功工具批 02:14:58.62Z（apply_patch x2 正常报错 + edit 成功，结果帧齐全）→ goal"完成文档更新"创建 02:15:58.98Z（command/run, source=user）→ goal_round Round 1 @02:15:59.10Z → 16 轮至 02:19:43（11-27s 节奏）→ 02:19:54.13Z pause → 用户驱动轮（turn 244-246）仍全丢 → 快照止于 02:24:12.73Z turn/end
+- 丢弃层定位: LLM 响应 → assistant/message 落库/工具派发之间。落库 assistant/message 全部 blocks=[text]（零 tool-call 块）；tool/call after 02:19:54Z = 0；每次请求都带 37 个工具
+- 教练 agent 实时自述（turn 233-242 逐字留档）证实多策略发射全被吞: 无前导文本/工具前置/pwsh 绕过/单调用/纯文本破循环/探测弹；turn 241 按 ledger-guard 协议"停止重试转人工"——兜底协议按设计工作
+- goal 角色 = 放大器: Round 1 起丢失率 100%（16 连丢），pause 后仍丢（3 轮用户驱动）→ 底层楔点独立存在；goal 自动续轮把间歇楔点变成连续丢失循环，即"少量被吞→一直被吞"的机制（用户猜想#2 竞态说部分成立）
+- 排除项: 插件 v2.2.2（install md5 == repo md5 D981EA4863AC231A1097916A8459CDD1；Seam 7 单次注册同步 handler，无堆叠）；配对热修（存活: dsh-llm-deepseek/lib/index.js:1867 _dshHotfixCalls，mtime 12/17 16:22 > 包刷新 12/17 08:57）；DSH 版本 0.3.0-rc.3 未变（npx @latest 未重拉）；llm/retry x10 全部 12/11 turn36-40 与本案无关
+- 发射侧记录断供旁证: assistant/attempt.stream 12/7 turn27=4 blocks → 12/11 turn36=usage-only(tokens=0) → 12/16 起全部 [] ——与组件A路径断裂同族（~/.dsh/logs/tool-ledger-guard-stream.log 至今不存在）
+- lead session 活体标本: 6v 会话 tool_use 发出后滞留 ~18min 未执行，goal_round Round 1 抵达（03:01:20Z）后 37s 内三调用全部执行——"pending tool_use 随轮次推进冲刷"实锤；教练 session 滞留调用从未冲刷（永久丢失）——同一楔点两种表型
+- 根因结论: tool_use 块在 agent loop 的响应→落库/派发间隙被丢；goal 自动续轮为频率放大器；代码级丢弃点未定案，需组件A修复（发射侧录制）或 dsh-agent-loop goal/step 源码深读
+- 缓解建议: 楔住的 session 避免挂 active goal；pause + 重启清楔；压缩上下文（用户已计划）；组件A修复仍是治疗主线
+
+## #296 [统筹 2026-12-18] 根因改判（推翻#295结论）：「静默丢失」全案=模型侧NOEMIT（发射缺席），非框架丢弃——双store stream发射侧真值表定案
+- PRE: 压缩#2后lead通道恢复；对 lead(session-b26799ed, 209条assistant) 与 coach(session-9c034dbd, 509条assistant) 做全量 stream×blocks 交叉分析。assistant/message 自带 stream 字段=发射侧录制（含 tool-call-chunks 类型），与落库 blocks 独立对照；分析器 v5/v6/v7 留档 6v
+- 真值表: EMIT ⟺ stream有tool-call-chunks，两store全时段零例外（lead各era 110/110、0、27/27、1/1、7/7；coach 11天 275/275）；tool/call==tool/result 全era配平（唯一差1=快照边界glob）。不存在任何一例「发射后丢失」
+- coach按日NOEMIT率: 12/07 22%、12/11 79%、12/14 40%、12/15 71%、12/16 50%、12/17 48%、12/18 83%——案卷「坏日子」全部=NOEMIT高发日
+- lead era: A(12/17 20:23–02:07) 38/148 NOEMIT；B(重启02:07–压缩#1@02:19:43) 仅2turn/1 NOEMIT/0调用——「02:15:58十六轮风暴」不在lead store，系误记；C(压缩#1后02:20–03:15) 27 EMIT/37调用全结算=完全健康；D(goal完成03:15–03:41) 16/17 NOEMIT=真「全灭」；E(压缩#2@03:41后) 2/9 NOEMIT
+- 「楔死」真身=回执积压×NOEMIT自增强循环: NOEMIT→无新结算→TLG回执body不推进（body随新结算送达）→回执横幅堆积毒化上下文（含「通道已楔死请停止重试」文案）→更NOEMIT。重启载回同一上下文→循环继续；压缩重建上下文→循环断开——「压缩清楔、重启不清」的机制解释
+- 旧叙事修正: (a)「18min滞留调用被goal冲刷」不成立——02:43:43→03:01:56零assistant帧=纯idle，goal prompt只是poke醒session的新输入（goal-4d721dfb创建于03:01:20 C-era，非02:15:58）；(b)「attempt.stream断供」实为中止帧（lead turn38=用户abort，stream:[]），message级stream全程在录（两store sn=0）
+- 活体复现（lead本人）: 本日6次「宣告未发射」（2次stream实证无TC，其余TLG nudge+调用缺席证实）；改「短消息+立即调用」后连续7次全出膛——行为侧A/B成立
+- 治疗方向修订: 组件A外挂录制无必要（store自带stream即发射侧录制）；v2.3应做 (1)回执/nudge文案纠偏（「楔死/停止重试」措辞本身是NOEMIT诱因且理论已证伪）(2)NOEMIT计数器替代wedge叙事 (3)TLG_DISABLE=1开关保留A/B；行为缓解: 短消息+调用前置、避免长分析文本后接调用
+- 证据: 6v\analyze_b26799ed_report.txt、6v\v6_bcd.txt、6v\v7.mjs、6v\session-b26799ed.snap2.jsonl、6v\session-9c034dbd.jsonl
+
+## #297 [统筹 2026-12-18] v2.3 落地：TLG_DISABLE=1 A/B 开关 + 回执 wedge 叙事改写 NOEMIT 教练文案
+- 按 #296 治疗方向施工。① 开关：plugin\index.js apply() 顶部插 TLG_DISABLE 早退分支（`process.env.TLG_DISABLE === '1'` → console.warn 后 return；apply 本为 void 监听安装器，早退即纯透传）；② 文案：buildSettlementReceipt 内「result-delivery channel is wedged: stop retrying, ask the user or wait」整句替换为 #296 定论版——"model is in a NOEMIT episode (nothing was lost); keep next message SHORT (1-2 sentences) and fire immediately; persists → ask user to compact (compaction resets it)"，附 v2.3 falsified 注释
+- 证据链: edit#1 fingerprint 2879行(+7)、edit#2 fingerprint 2885行(+6)、两轮 node --check 均 SYNTAX OK；`result-delivery channel is wedged` Select-String 计数=0；repo md5 8B3B2315D488FB59F2C887D82ADAA8C0 == install md5（junction 确证，live=repo 无需拷贝）；package.json 2.2.1→2.3.0 + description 追加 v2.3 摘要
+- A/B 用法: 用户 `$env:TLG_DISABLE='1'` 后重启 DSH = 纯透传（无回执/无nudge/无observe 写）；unset 或 =0 恢复护栏。GUI 停用插件的替代路径仍有效但需审批（当前审批禁用故走 env）
+- 施工期间活标本: 本会话 declaration-tail 断裂 ×3 全被组件B nudge 逮住补发；同签名重放护栏全程按设计（replay: NOT re-executed + freshness verified）——#296 行为结论在施工会话自身再次成立
