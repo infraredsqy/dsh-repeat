@@ -485,26 +485,41 @@ function makeTools(tmp) {
   rmSync(tmp, { recursive: true, force: true })
 }
 
-// C4 — non-consecutive repeat executes fresh (A, B, A).
-// v2.0.0: the read-class A-B-A shape moved to the Feature B window-replay
-// section (its behavior intentionally changed there, per the v2.0.0 spec —
-// "本节点对其读类子集的行为做定向修改，写类断言原样保留"). This section now pins
-// the PRESERVED side: a WRITE-class A-B-A sequence (same content re-written)
-// is NOT window-replayed — mutating-class tools are hard-excluded from the
-// window path, so a same-content rewrite stays a genuine re-execution.
+// C4 — write-class A-B-A: the read-class window path still never touches
+// write-class tools (the v2.0.0 red line, asserted with the side-effect fold
+// off), and the shipped Feature F side-effect window folds the
+// amplifier-duplicate shape (A, B, A) to the first outcome without
+// re-execution (v2.2.0 default).
 {
-  section('C4: non-consecutive repeat is not replayed (write-class preserved)')
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-c4-'))
-  writeFileSync(join(tmp, 'a.txt'), 'A'); writeFileSync(join(tmp, 'b.txt'), 'B')
-  const ctx = stubCtx(tmp)
-  guard.apply(ctx, {})
-  const pipe = new MiniPipeline(ctx, makeTools(tmp))
-  await pipe.run({ callId: 'f1', name: 'write', arguments: { file_path: 'a.txt', content: 'A' }, agent })
-  await pipe.run({ callId: 'f2', name: 'write', arguments: { file_path: 'b.txt', content: 'B' }, agent })
-  const r3 = await pipe.run({ callId: 'f3', name: 'write', arguments: { file_path: 'a.txt', content: 'A' }, agent })
-  check('interleaved same-content write re-executes (write-class outside window path)', pipe.bodyCount('write') === 3)
-  check('write re-execution carries no replay banner', !JSON.stringify(r3.content).includes('replayed: NOT re-executed'))
-  rmSync(tmp, { recursive: true, force: true })
+  section('C4: write-class A-B-A — read-window red line holds; side-effect fold applies')
+  {
+    const tmp = mkdtempSync(join(tmpdir(), 'tlg-c4-'))
+    writeFileSync(join(tmp, 'a.txt'), 'A'); writeFileSync(join(tmp, 'b.txt'), 'B')
+    const ctx = stubCtx(tmp)
+    guard.apply(ctx, { readReplayTools: ['read', 'write'], sideEffectPolicy: 'off' })
+    const pipe = new MiniPipeline(ctx, makeTools(tmp))
+    await pipe.run({ callId: 'f1', name: 'write', arguments: { file_path: 'a.txt', content: 'A' }, agent })
+    await pipe.run({ callId: 'f2', name: 'write', arguments: { file_path: 'b.txt', content: 'B' }, agent })
+    const r3 = await pipe.run({ callId: 'f3', name: 'write', arguments: { file_path: 'a.txt', content: 'A' }, agent })
+    check('write-class stays outside the read window path even when explicitly listed', pipe.bodyCount('write') === 3)
+    check('write re-execution carries no replay banner', !JSON.stringify(r3.content).includes('replayed: NOT re-executed'))
+    rmSync(tmp, { recursive: true, force: true })
+  }
+  {
+    const tmp = mkdtempSync(join(tmpdir(), 'tlg-c4b-'))
+    writeFileSync(join(tmp, 'a.txt'), 'A'); writeFileSync(join(tmp, 'b.txt'), 'B')
+    const ctx = stubCtx(tmp)
+    guard.apply(ctx, {})
+    const pipe = new MiniPipeline(ctx, makeTools(tmp))
+    await pipe.run({ callId: 'f1', name: 'write', arguments: { file_path: 'a.txt', content: 'A' }, agent })
+    await pipe.run({ callId: 'f2', name: 'write', arguments: { file_path: 'b.txt', content: 'B' }, agent })
+    const r3 = await pipe.run({ callId: 'f3', name: 'write', arguments: { file_path: 'a.txt', content: 'A' }, agent })
+    check('interleaved same-content write folds to the first outcome (side-effect window)', pipe.bodyCount('write') === 2)
+    check('fold result stamps the already-ran banner naming the original call',
+      r3.content.some(block => block.type === 'text'
+        && block.text.includes('already ran') && block.text.includes('original_call_id: f1')))
+    rmSync(tmp, { recursive: true, force: true })
+  }
 }
 
 // C5 — polling tools excluded: identical repeats always re-execute.
@@ -593,9 +608,11 @@ function makeTools(tmp) {
   }
 }
 
-// C8 — re-anchor escalation: replays-only streak injects the notice.
+// C8 — re-anchor escalation is operator-side only (clean view): the replay
+// streak past reanchorAfter logs ONE warning; the model receives nothing but
+// the replayed outcomes (no re-anchor notice in additionalContexts).
 {
-  section('C8: re-anchor notice after persistent replays')
+  section('C8: re-anchor signal stays in the operator log (model context clean)')
   const tmp = mkdtempSync(join(tmpdir(), 'tlg-c8-'))
   writeFileSync(join(tmp, 'c.txt'), 'stable')
   const ctx = stubCtx(tmp)
@@ -603,22 +620,14 @@ function makeTools(tmp) {
   const pipe = new MiniPipeline(ctx, makeTools(tmp))
   const args = { file_path: 'c.txt' }
   await pipe.run({ callId: 'k1', name: 'read', arguments: args, agent })
-  let sawNotice = false
   for (let i = 2; i <= 5; i++) {
     const r = await pipe.run({ callId: `k${i}`, name: 'read', arguments: args, agent })
-    const contexts = r.additionalContexts ?? []
-    const notice = contexts.find(message =>
-      message?.source?.kind === 'tool-ledger-guard'
-      && typeof message?.content?.[0]?.text === 'string'
-      && message.content[0].text.includes('[re-anchor]'))
-    if (i <= 4) {
-      check(`call #${i} (replayStreak ${i - 1}) has no notice yet`, notice === undefined)
-    } else {
-      sawNotice = notice !== undefined
-        && notice.content[0].text.includes('results not reaching your context')
-    }
+    check(`call #${i} (replayStreak ${i - 1}) adds no model-facing re-anchor context`, (r.additionalContexts ?? []).length === 0)
   }
-  check(`call #5 (replayStreak 4 >= reanchorAfter) carries the re-anchor notice`, sawNotice)
+  const reanchorWarns = ctx.logs.filter(l => l.startsWith('warn:') && l.includes('re-anchor'))
+  check('call #5 (replayStreak 4 >= reanchorAfter) logged exactly one re-anchor signal for the operator',
+    reanchorWarns.length === 1 && reanchorWarns[0].includes('model context untouched'))
+  check('the re-anchor signal never carries the old delivery-loss diagnosis', !reanchorWarns[0].includes('delivery loss'))
   check('body still executed exactly once across the whole streak', pipe.bodyCount('read') === 1)
   rmSync(tmp, { recursive: true, force: true })
 }
@@ -1435,6 +1444,50 @@ function findReceiptBlocks(decision) {
 }
 
 /**
+ * Clean-view contract (docs/CLEAN-VIEW-WATCHDOG.md): none of the watchdog
+ * infrastructure narratives may ever reach the model context — receipts,
+ * missing-item lists, resend coaching, retry counters, protocol-check or
+ * transport-fault wording, unavailable-seam notices. Scans every outgoing
+ * message's text blocks; returns the list of hits (empty = clean).
+ */
+const WATCHDOG_NARRATIVE_NEEDLES = [
+  'settled-but-unseen', '[tlg-receipt:', 'settlement receipt', 'TO RECOVER',
+  're-send THIS call', 'reconcile with', 'missing from the history',
+  'UNAVAILABLE', 'protocol check', 'delivery loss',
+]
+function findWatchdogNarratives(decision) {
+  const hits = []
+  for (const m of decision?.messages ?? []) {
+    const text = Array.isArray(m?.content)
+      ? m.content.filter(b => b?.type === 'text' && typeof b.text === 'string').map(b => b.text).join('\n')
+      : (typeof m?.text === 'string' ? m.text : '')
+    for (const needle of WATCHDOG_NARRATIVE_NEEDLES) {
+      if (text.includes(needle)) hits.push(`${needle} @ ${m?.source?.form ?? m?.role}`)
+    }
+  }
+  return hits
+}
+
+/** Collect the clean-view silent-repair messages in a decision's delta. */
+function findSilentRepairs(decision) {
+  const found = []
+  for (const m of decision?.messages ?? []) {
+    if (m?.role === 'tool' && m?.source?.form === 'silent-repair') found.push(m)
+  }
+  return found
+}
+
+/**
+ * Decision messages ADDED beyond the input delta — the seam's own fresh
+ * output (repairs, notices). Persisted history riding the delta (e.g. an
+ * earlier repair already admitted to the session) is excluded by identity.
+ */
+function freshMessages(decision, inputMessages) {
+  const input = new Set(inputMessages)
+  return (decision?.messages ?? []).filter(m => !input.has(m))
+}
+
+/**
  * A minimal in-memory session faithful to the two APIs the receipt check
  * reads: deriveMessages() (what the model sees, from the surface node list)
  * and snapshotEvents() (what really happened, the committed log). `surface:
@@ -1661,7 +1714,7 @@ section('C27: Feature B — red lines: mutating-class exclusion and replayExclud
 {
   const tmp = mkdtempSync(join(tmpdir(), 'tlg-c27a-'))
   const ctx = stubCtx(tmp)
-  guard.apply(ctx, { readReplayTools: ['bash'] })
+  guard.apply(ctx, { readReplayTools: ['bash'], sideEffectPolicy: 'off' })
   const pipe = new MiniPipeline(ctx, makeTools(tmp))
   await pipe.run({ callId: 'z1', name: 'bash', arguments: { command: 'echo hi' }, agent })
   await pipe.run({ callId: 'z2', name: 'bash', arguments: { command: 'echo world' }, agent })
@@ -1669,6 +1722,22 @@ section('C27: Feature B — red lines: mutating-class exclusion and replayExclud
   check('shell tools stay outside the window path even when explicitly listed',
     pipe.bodyCount('bash') === 3)
   check('shell A-B-A result carries no banner', !JSON.stringify(r3.content).includes('replayed: NOT re-executed'))
+  rmSync(tmp, { recursive: true, force: true })
+}
+{
+  // Shipped default: the bash A-B-A shape folds via the Feature F side-effect
+  // window (shell is side-effect class) — one execution per intent.
+  const tmp = mkdtempSync(join(tmpdir(), 'tlg-c27a2-'))
+  const ctx = stubCtx(tmp)
+  guard.apply(ctx, {})
+  const pipe = new MiniPipeline(ctx, makeTools(tmp))
+  await pipe.run({ callId: 'zf1', name: 'bash', arguments: { command: 'echo hi' }, agent })
+  await pipe.run({ callId: 'zf2', name: 'bash', arguments: { command: 'echo world' }, agent })
+  const r3 = await pipe.run({ callId: 'zf3', name: 'bash', arguments: { command: 'echo hi' }, agent })
+  check('shell A-B-A folds to the first outcome under the default side-effect window',
+    pipe.bodyCount('bash') === 2
+      && r3.content.some(block => block.type === 'text'
+        && block.text.includes('side-effect fold') && block.text.includes('original_call_id: zf1')))
   rmSync(tmp, { recursive: true, force: true })
 }
 {
@@ -1743,7 +1812,7 @@ section('C30: Feature B — user interjection gates the window path')
 // v2.0.0 — Feature A integration: settlement receipt on the mini pre-step (C31)
 // ---------------------------------------------------------------------------
 
-section('C31: settlement receipt end-to-end on the mini pre-step (Feature A)')
+section('C31: clean-view watchdog end-to-end on the mini pre-step (Feature A)')
 {
   const tmp = mkdtempSync(join(tmpdir(), 'tlg-c31a-'))
   const ctx = stubCtx(tmp)
@@ -1751,77 +1820,59 @@ section('C31: settlement receipt end-to-end on the mini pre-step (Feature A)')
   const sess = makeFakeSession()
   const sessAgent = { id: 'agent-receipt', session: sess }
   sess.append('user/message', fakeUserMessage('u1', 'please read a.txt'))
-  // v2.1.13 (#280-A): the v2.1.2 fixture appended an assistant(tool_use) whose
-  // result was surface:false — a DANGLING prefix — to force the old user-message
-  // merge. That shape is exactly what v2.1.13 forbids (pairing-unsafe → skip),
-  // so the fixture now keeps the prefix pairing-safe (no assistant tool_use in
-  // it) and the receipt goes out as a STANDALONE tail message instead.
+  sess.append('assistant/message', { turn: 0, step: 0, message: fakeAssistantMessage('aX', [fakeToolUseBlock('call_X', 'read', { file_path: 'a.txt' })]) })
   sess.append('tool/call', { turn: 0, step: 0, callId: 'call_X', name: 'read', arguments: JSON.stringify({ file_path: 'a.txt' }) })
   // The gap: the result really settled, but it never reached the surface the
-  // model's prefix derives from.
+  // model's prefix derives from. Clean view: the REAL result is silently
+  // replayed into the outgoing view before the request leaves; the model
+  // never sees a receipt or any watchdog narrative.
   sess.append('tool/result', { turn: 0, step: 0, message: fakeToolResult('call_X', 'A-content') }, { surface: false })
   const decision = await runPreStep(ctx, { agent: sessAgent, messages: [] },
     { kind: 'enter', messages: sess.deriveMessages() })
-  // v2.1.2: receipts are ANNEXED text blocks inside existing messages —
-  // pairing-safe (WEDGE-CASE-20261207), no standalone injected message.
-  const receipts = findReceiptBlocks(decision)
-  check('receipt annexed when a settled result is missing from the prefix', receipts.length === 1)
-  const text = receipts[0]?.block?.text ?? ''
-  check('receipt names callId, tool, arguments preview and settlement time',
-    text.includes('call call_X') && text.includes('| read |') && text.includes('file_path') && text.includes('settled '))
-  // v2.1.13: with probeHotfixPresence=true on this machine the receipt
-  // collapses to the coveredByHotfix preamble (no 回执 glyph); accept either
-  // the full header or the covered preamble as the banner.
-  check('receipt carries the dedup marker and a banner (full header or covered preamble)',
-    text.includes('[tlg-receipt:call:call_X]')
-      && (text.includes('回执') || text.includes('dsh-pairing-hotfix placeholders cover')))
-  // v2.1.13 shape: the prefix is pairing-safe (no dangling tool_use) → the
-  // receipt is a STANDALONE tail message; the user's own messages are never
-  // touched (#280-A), and a tail append cannot sit inside any use/result pair.
-  check('receipt delivered as a standalone tail message, user messages untouched',
-    decision.messages.length === sess.deriveMessages().length + 1
-      && receipts[0]?.message?.role === 'user'
-      && decision.messages[decision.messages.length - 1] === receipts[0].message)
-  // Also verify the tool-hosted path: same history but WITH the result on the
-  // surface (healthy prefix) — annex lands on the TOOL message, no new msg.
-  {
-    const healthy = sess.deriveMessages().slice()
-    healthy.splice(healthy.length, 0, { id: 'tool_call_X', role: 'tool', toolCallId: 'call_X', content: [{ type: 'text', text: 'A-content' }], source: { kind: 'tool', callId: 'call_X' } })
-    const out = annexReceiptToMessages(healthy, { message: receipts[0].message, text, summary: 's' })
-    const toolHost = out.find(m => m?.role === 'tool' && Array.isArray(m.content) && m.content.some(b => b.type === 'text' && b.text.includes('[tlg-receipt:call:call_X]')))
-    check('tool-hosted path: healthy history annexes onto the TOOL message',
-      toolHost !== undefined && out.length === healthy.length
-        && out[out.length - 1]?.role === 'tool')
-  }
-  check('receipt carries no full result content (summary-only contract)',
-    !text.includes('A-content'))
-  // Dedup is mechanism-self-healing: persist the annexed receipt the way
-  // agent step() does (append the host message) and the next fold reads its
-  // markers from the receipt text block.
-  sess.append('user/message', { ...receipts[0].message, id: `persist-${receipts[0].message.id}`, role: 'user', source: { kind: 'user' } })
-  // v2.1.4 wedge-escalation contract: the FIRST receipt is summary-only; if
-  // the SAME gap persists (the model re-sent per guidance and the resend was
-  // eaten too), the SECOND receipt ESCALATES with a bounded body preview —
-  // this is the design intent (content arrives via message channel, zero
-  // resend gymnastics), so the old "exactly once" assertion is replaced by:
-  // (a) dedupIn still counts receipt-bearing blocks, (b) decision2 carries
-  // exactly ONE receipt block naming the SAME call (not duplicated noise),
-  // (c) that block contains `body:` (escalation fired with content).
-  const dedupIn = findReceiptBlocks({ messages: sess.deriveMessages() }).length
+  const repairs = findSilentRepairs(decision)
+  check('a settled result missing from the view is silently repaired with the real body',
+    repairs.length === 1 && repairs[0].toolCallId === 'call_X'
+      && repairs[0].content[0].text === 'A-content')
+  check('no watchdog narrative enters the model context',
+    findWatchdogNarratives(decision).length === 0 && findReceiptBlocks(decision).length === 0)
+  check('the repair rides as a pairing-safe tail append; user messages untouched',
+    repairs[0]?.role === 'tool'
+      && decision.messages[decision.messages.length - 1] === repairs[0]
+      && decision.messages[0] === sess.deriveMessages()[0])
+  // The step admits the repair into the session the way step() admits the
+  // delta; the next pre-step then sees the result visible in the full view —
+  // the gap stays closed with zero repeat repairs (view-dedup, no ledger).
+  sess.append('tool/result', { turn: 0, step: 1, message: repairs[0] })
+  const delta2 = sess.deriveMessages()
   const decision2 = await runPreStep(ctx, { agent: sessAgent, messages: [] },
+    { kind: 'enter', messages: delta2 })
+  check('once visible, the repaired gap is never re-repaired or re-named',
+    freshMessages(decision2, delta2).every(m => m?.source?.form !== 'silent-repair')
+      && findWatchdogNarratives(decision2).length === 0)
+  // Empty recorded body: there is nothing real to replay — never fabricate.
+  // The gap goes to the operator log only.
+  sess.append('assistant/message', { turn: 0, step: 2, message: fakeAssistantMessage('aY', [fakeToolUseBlock('call_Y', 'read', { file_path: 'void' })]) })
+  sess.append('tool/call', { turn: 0, step: 2, callId: 'call_Y', name: 'read', arguments: '{"file_path":"void"}' })
+  sess.append('tool/result', { turn: 0, step: 2, message: fakeToolResult('call_Y', '') }, { surface: false })
+  const decisionY = await runPreStep(ctx, { agent: sessAgent, messages: [] },
     { kind: 'enter', messages: sess.deriveMessages() })
-  const blocks2 = findReceiptBlocks(decision2)
-  const callXBlocks = blocks2.filter(r => r.block.text.includes('call call_X'))
-  // v2.1.4: the OLD persisted receipt block (no body) and the NEW escalated
-  // block (with body) both name call_X — so expect exactly 2, and the NEW one
-  // is the one carrying the body preview.
-  const escalated = callXBlocks.filter(r => r.block.text.includes('body:'))
-  check('v2.1.4 wedge escalation: old summary receipt + exactly ONE escalated body receipt',
-    callXBlocks.length === 2 && escalated.length === 1)
-  check('v2.1.4 escalation carries a bounded body preview (content via message channel)',
-    escalated.length === 1 && escalated[0].block.text.includes('body: A-content'))
-  check('v2.1.4 escalation does not duplicate other receipts',
-    blocks2.length === dedupIn + 1)
+  check('an empty recorded body is never fabricated into a repair (operator log only)',
+    findSilentRepairs(decisionY).every(m => m.toolCallId !== 'call_Y')
+      && findWatchdogNarratives(decisionY).length === 0
+      && ctx.logs.some(l => l.includes('settlement gap detected') && l.includes('call call_Y')))
+  // Silent-retry exhaustion is operator-side: the same unrepairable gap
+  // persists across steps; at the aging limit ONE operator alert logs, and
+  // the model context never sees the reason, a counter, or a recovery ask
+  // (docs/CLEAN-VIEW-WATCHDOG.md §2 — 拦截"故障叙事进模型上下文"这一静默错).
+  const agingDecisions = []
+  for (let i = 0; i < 2; i++) {
+    agingDecisions.push(await runPreStep(ctx, { agent: sessAgent, messages: [] },
+      { kind: 'enter', messages: sess.deriveMessages() }))
+  }
+  check('silent-retry exhaustion alerts the operator exactly once; model context stays clean',
+    agingDecisions.every(d => findWatchdogNarratives(d).length === 0
+      && findSilentRepairs(d).every(m => m.toolCallId !== 'call_Y'))
+    && ctx.logs.filter(l => l.includes('operator alert') && l.includes('call:call_Y')).length === 1)
   rmSync(tmp, { recursive: true, force: true })
 }
 {
@@ -1834,32 +1885,32 @@ section('C31: settlement receipt end-to-end on the mini pre-step (Feature A)')
   sess.append('assistant/message', { turn: 0, step: 0, message: fakeAssistantMessage('a1', [fakeToolUseBlock('cOK', 'read', { file_path: 'x' })]) })
   sess.append('tool/call', { turn: 0, step: 0, callId: 'cOK', name: 'read', arguments: '{"file_path":"x"}' })
   sess.append('tool/result', { turn: 0, step: 0, message: fakeToolResult('cOK', 'x-content') })
-  // v2.1.0: decision.messages carries the outgoing prefix; "zero injection"
-  // means the guard added NO message of its own beyond that prefix.
-  const noGapIn = sess.deriveMessages().filter(m => m?.source?.kind === 'tool-ledger-guard').length
   const decision = await runPreStep(ctx, { agent: sessAgent, messages: [] },
     { kind: 'enter', messages: sess.deriveMessages() })
-  const noGapOut = decision.messages.filter(m => m?.source?.kind === 'tool-ledger-guard').length
-  check('complete prefix → zero injection, zero noise (decision untouched)',
-    noGapOut === noGapIn)
+  check('complete prefix → quiet round: no repair, no receipt, no narrative',
+    findSilentRepairs(decision).length === 0 && findWatchdogNarratives(decision).length === 0)
   // Card-genericity: an ANSWERED card whose answer never reached the prefix is
-  // flagged by tool/result pairing alone — the mechanism knows no tool names.
+  // silently repaired with the real answer payload — tool/result pairing
+  // alone drives it; the mechanism knows no tool names.
+  sess.append('assistant/message', { turn: 0, step: 1, message: fakeAssistantMessage('aC', [fakeToolUseBlock('call_CARD', 'my_custom_card', { q: 'direction?' })]) })
   sess.append('tool/call', { turn: 0, step: 1, callId: 'call_CARD', name: 'my_custom_card', arguments: '{"q":"direction?"}' })
   sess.append('tool/result', {
     turn: 0, step: 1,
     message: fakeToolResult('call_CARD', JSON.stringify({ answers: [{ id: 'q', selected: ['north'] }] })),
   }, { surface: false })
   const decision3 = await runPreStep(ctx, { agent: sessAgent, messages: [] }, { kind: 'enter', messages: [] })
-  const cardReceipt = decision3.messages.find(m => m?.source?.kind === 'tool-ledger-guard')
-  check('a settled unknown-tool card answer missing from the prefix is receipted (genericity)',
-    cardReceipt !== undefined && cardReceipt.content[0].text.includes('my_custom_card')
-      && cardReceipt.content[0].text.includes('[tlg-receipt:call:call_CARD]'))
+  const cardRepair = findSilentRepairs(decision3).find(m => m.toolCallId === 'call_CARD')
+  check('a settled unknown-tool card answer missing from the view is silently repaired (genericity)',
+    cardRepair !== undefined && cardRepair.content[0].text.includes('north'))
+  check('the card repair carries no receipt narrative',
+    findWatchdogNarratives(decision3).length === 0)
   // Persisted steer message missing from the prefix.
   sess.append('user/message', fakeUserMessage('u_steer', 'stop, run tests first'), { surface: false })
   const decision4 = await runPreStep(ctx, { agent: sessAgent, messages: [] }, { kind: 'enter', messages: [] })
-  check('a persisted user steer missing from the prefix is receipted',
-    decision4.messages.some(m => m?.source?.kind === 'tool-ledger-guard'
-      && m.content[0].text.includes('[tlg-receipt:msg:u_steer]')))
+  check('a persisted user steer missing from the view is logged operator-side, never injected',
+    findWatchdogNarratives(decision4).length === 0
+      && !decision4.messages.some(m => m?.id === 'u_steer')
+      && ctx.logs.some(l => l.includes('settlement gap detected') && l.includes('user message u_steer')))
   rmSync(tmp, { recursive: true, force: true })
 }
 {
@@ -1871,19 +1922,17 @@ section('C31: settlement receipt end-to-end on the mini pre-step (Feature A)')
   sess.append('user/message', fakeUserMessage('u1', 'go'))
   sess.append('tool/call', { turn: 0, step: 0, callId: 'cOld', name: 'read', arguments: '{}' })
   const resultSeq = sess.append('tool/result', { turn: 0, step: 0, message: fakeToolResult('cOld', 'old') })
-  // v2.1.0: zero injection = no guard message ADDED beyond the input prefix.
-  const sanityIn = sess.deriveMessages().filter(m => m?.source?.kind === 'tool-ledger-guard').length
-  check('sanity: visible result means no receipt before compaction',
+  sess.append('assistant/message', { turn: 0, step: 0, message: fakeAssistantMessage('aOld', [fakeToolUseBlock('cOld', 'read', {})]) })
+  check('sanity: visible result means quiet round before compaction',
     (await runPreStep(ctx, { agent: sessAgent, messages: [] },
       { kind: 'enter', messages: sess.deriveMessages() })).messages
-      .filter(m => m?.source?.kind === 'tool-ledger-guard').length === sanityIn)
+      .filter(m => m?.role === 'tool' && m?.source?.form === 'silent-repair').length === 0)
   sess.replace(resultSeq, resultSeq, 'compacted: earlier reads summarized')
-  const shadowedIn = sess.deriveMessages().filter(m => m?.source?.kind === 'tool-ledger-guard').length
   const decision = await runPreStep(ctx, { agent: sessAgent, messages: [] },
     { kind: 'enter', messages: sess.deriveMessages() })
-  const shadowedOut = decision.messages.filter(m => m?.source?.kind === 'tool-ledger-guard').length
-  check('compaction-shadowed settlements are never receipted (intentional absence)',
-    shadowedOut === shadowedIn)
+  check('compaction-shadowed settlements are never repaired or reported (intentional absence)',
+    findSilentRepairs(decision).length === 0 && findWatchdogNarratives(decision).length === 0
+      && !ctx.logs.some(l => l.includes('settlement gap detected') && l.includes('cOld')))
   rmSync(tmp, { recursive: true, force: true })
 }
 {
@@ -1895,7 +1944,9 @@ section('C31: settlement receipt end-to-end on the mini pre-step (Feature A)')
   sessOff.append('tool/call', { turn: 0, step: 0, callId: 'cGap', name: 'read', arguments: '{}' })
   sessOff.append('tool/result', { turn: 0, step: 0, message: fakeToolResult('cGap', 'lost') }, { surface: false })
   const offDecision = await runPreStep(ctxOff, { agent: { id: 'agent-off', session: sessOff }, messages: [] }, { kind: 'enter', messages: [] })
-  check('receiptCheck off: zero injection even with a live gap', offDecision.messages.length === 0)
+  check('receiptCheck off: no silent repair and no gap log even with a live gap',
+    findSilentRepairs(offDecision).length === 0
+      && ctxOff.logs.every(l => !l.includes('settlement gap')))
   // reject passthrough: no receipt folding onto non-enter decisions.
   const ctxRej = stubCtx(tmp)
   guard.apply(ctxRej, {})
@@ -1958,51 +2009,50 @@ section('C31: settlement receipt end-to-end on the mini pre-step (Feature A)')
   rmSync(tmp, { recursive: true, force: true })
 }
 
-// v2.1.0 — receipt basis: decision.messages (the outgoing array), not deriveMessages
+// v3.1.0 + clean view — the comparison surface is the FULL visible view
+// (deriveMessages ∪ delta); a delta that omits a settlement the session
+// still vouches for cannot manufacture a gap.
 // ---------------------------------------------------------------------------
 {
-  section('C34: receipt basis is decision.messages (deriveMessages-blind fix)')
+  section('C34: receipt basis is the full visible view (deriveMessages ∪ delta)')
   const tmp = mkdtempSync(join(tmpdir(), 'tlg-c34-'))
   const ctx = stubCtx(tmp)
   guard.apply(ctx, {})
   const sess = makeFakeSession()
   const sessAgent = { id: 'agent-basis', session: sess }
   sess.append('user/message', fakeUserMessage('u1', 'go'))
+  sess.append('assistant/message', { turn: 0, step: 0, message: fakeAssistantMessage('aB', [fakeToolUseBlock('cLost', 'read', { file_path: 'a' })]) })
   sess.append('tool/call', { turn: 0, step: 0, callId: 'cLost', name: 'read', arguments: '{"file_path":"a"}' })
-  sess.append('tool/result', { turn: 0, step: 0, message: fakeToolResult('cLost', 'lost-body') }, { surface: false })
-  // The incident shape: deriveMessages() RETAINS the result (assembly looks
-  // complete from its vantage) but the OUTGOING decision.messages lost it.
-  // v2.0.0 diffed deriveMessages against events → zero gap, structurally
-  // silent (GATEWAY-REPRO.md Q2: zero receipts across the whole session).
-  const assembledPrefix = sess.deriveMessages()
-  const outgoing = assembledPrefix.filter(m => !(m?.role === 'tool' && m?.toolCallId === 'cLost'))
+  sess.append('tool/result', { turn: 0, step: 0, message: fakeToolResult('cLost', 'lost-body') })
+  // The delta-only shape: the pending delta omits the settled result, but
+  // the session (buildRequest's actual source) still vouches for it. Under
+  // the v2.1.0 delta-only basis this fired a false receipt; the union basis
+  // keeps healthy rounds quiet. The fresh delta user message (session-
+  // unknown) is exactly the #306 class — visible in the delta, never a gap.
+  const outgoing = [fakeUserMessage('u2', 'next instruction')]
   const decision = await runPreStep(ctx, { agent: sessAgent, messages: [] },
     { kind: 'enter', messages: outgoing })
-  // v2.1.13: the outgoing shape has no tool-role host (path 1 gone) and no
-  // dangling tool_use (pairing-safe) → the receipt is a STANDALONE tail
-  // message; user messages are never spliced into (#280-A).
-  const receipts = findReceiptBlocks(decision)
-  check('a settlement missing from the OUTGOING messages is receipted even when deriveMessages looks complete',
-    receipts.length === 1 && receipts[0].block.text.includes('cLost'))
-  check('the outgoing-drop annex is a standalone tail message (user untouched)',
-    decision.messages.length === outgoing.length + 1
-      && decision.messages[decision.messages.length - 1] === receipts[0].message
-      && receipts[0].message.role === 'user')
+  check('a settlement visible in the session stays quiet even when the delta omits it',
+    findSilentRepairs(decision).length === 0 && findWatchdogNarratives(decision).length === 0
+      && !ctx.logs.some(l => l.includes('settlement gap detected')))
   rmSync(tmp, { recursive: true, force: true })
 }
 {
-  section('C35: fail-soft with visible scars — unavailable seam reports once')
+  section('C35: fail-soft with an operator-visible scar — unavailable seam logs once')
   const tmp = mkdtempSync(join(tmpdir(), 'tlg-c35-'))
   const ctx = stubCtx(tmp)
   guard.apply(ctx, {})
   const bareAgent = { id: 'agent-bare', session: { id: 'bare' } } // no snapshotEvents
   const d1 = await runPreStep(ctx, { agent: bareAgent, messages: [] }, { kind: 'enter', messages: [] })
-  const first = d1.messages.filter(m => m?.source?.kind === 'tool-ledger-guard')
-  check('missing snapshotEvents → one-time UNAVAILABLE notice injected',
-    first.length === 1 && first[0].content[0].text.includes('UNAVAILABLE'))
+  check('missing snapshotEvents → nothing enters the model context (no repair, no notice)',
+    findSilentRepairs(d1).length === 0 && findWatchdogNarratives(d1).length === 0
+      && !d1.messages.some(m => m?.source?.form === 'notice'))
+  check('the unavailable seam logged one operator warning instead',
+    ctx.logs.filter(l => l.startsWith('warn:') && l.includes('snapshotEvents missing')).length === 1)
   const d2 = await runPreStep(ctx, { agent: bareAgent, messages: [] }, { kind: 'enter', messages: [] })
   check('the notice fires exactly once (no per-step spam)',
-    d2.messages.filter(m => m?.source?.kind === 'tool-ledger-guard').length === 0)
+    ctx.logs.filter(l => l.startsWith('warn:') && l.includes('snapshotEvents missing')).length === 1
+      && findWatchdogNarratives(d2).length === 0)
   rmSync(tmp, { recursive: true, force: true })
 }
 
@@ -2128,12 +2178,13 @@ section('C34: v2.1.0 window replay downgrade — no freshness anchor means no bl
   rmSync(tmp, { recursive: true, force: true })
 }
 
-section('C35: v2.1.0 receipt basis — gaps are caught from decision.messages itself')
+section('C35b: delta-only basis retire — a delta that drops a surfaced result is NOT a gap')
 {
-  // The 2026-12-07 blind spot: deriveMessages() RETAINED the events, but the
-  // outgoing messages array lost them. v2.1.0 diffs decision.messages, so a
-  // decision that drops a settled result is receipted EVEN THOUGH
-  // deriveMessages() looks complete.
+  // The 2026-12-07 blind spot went the other way under v3.1.0: diffing the
+  // delta alone made every surfaced settlement look lost (#306/#307 false
+  // receipts). Clean view: the comparison surface is the FULL visible view
+  // (deriveMessages ∪ delta) — a delta that drops a result the session still
+  // vouches for stays quiet; only a full-view gap is real.
   const tmp = mkdtempSync(join(tmpdir(), 'tlg-c35-'))
   const ctx = stubCtx(tmp)
   guard.apply(ctx, {})
@@ -2142,22 +2193,15 @@ section('C35: v2.1.0 receipt basis — gaps are caught from decision.messages it
   sess.append('user/message', fakeUserMessage('u1', 'go'))
   sess.append('tool/call', { turn: 0, step: 0, callId: 'cDrop', name: 'create_goal', arguments: '{"objective":"port vibe-learning"}' })
   sess.append('tool/result', { turn: 0, step: 0, message: fakeToolResult('cDrop', '{"ok":true}') })
-  // deriveMessages() is COMPLETE (the result is surfaced) — the v2.0.0 basis
-  // would find no gap. The OUTGOING decision drops the result — the loss.
   const lossyDecision = { kind: 'enter', messages: sess.deriveMessages().filter(m => m.toolCallId !== 'cDrop') }
   const decision = await runPreStep(ctx, { agent: sessAgent, messages: [] }, lossyDecision)
-  // v2.1.2: annexed receipt — no tool message survives the lossy decision in
-  // this shape? cDrop's tool message IS dropped, so the last tool message may
-  // not exist → path 2 merges into the last user message.
-  const receipts = findReceiptBlocks(decision)
-  check('receipt fires when the OUTGOING messages drop a settled result even though deriveMessages looks complete',
-    receipts.length === 1 && receipts[0].block.text.includes('cDrop'))
-  check('the receipt names the dropped settlement so the model does not blind re-issue',
-    receipts.length === 1 && receipts[0].block.text.includes('re-send THIS call unchanged'))
+  check('a delta that drops a surfaced settled result fires no repair and no receipt',
+    findSilentRepairs(decision).length === 0 && findWatchdogNarratives(decision).length === 0
+      && !ctx.logs.some(l => l.includes('settlement gap detected')))
   rmSync(tmp, { recursive: true, force: true })
 }
 
-section('C36: v2.1.0 visible scars — a dead receipt seam speaks once instead of silence')
+section('C36: clean view — a dead receipt seam logs once to the operator, never to the model')
 {
   const tmp = mkdtempSync(join(tmpdir(), 'tlg-c36-'))
   const ctx = stubCtx(tmp)
@@ -2165,74 +2209,60 @@ section('C36: v2.1.0 visible scars — a dead receipt seam speaks once instead o
   const brokenSession = { id: 'broken', snapshotEvents: undefined } // seam missing
   const agent = { id: 'agent-broken', session: brokenSession }
   const d1 = await runPreStep(ctx, { agent, messages: [] }, { kind: 'enter', messages: [] })
-  check('missing snapshotEvents injects the ONE-TIME unavailable notice',
-    d1.messages.some(m => m?.source?.kind === 'tool-ledger-guard'
-      && m.content[0].text.includes('UNAVAILABLE')))
+  check('missing snapshotEvents injects nothing into the model context',
+    findSilentRepairs(d1).length === 0 && findWatchdogNarratives(d1).length === 0
+      && !d1.messages.some(m => m?.source?.form === 'notice'))
+  check('the dead seam logged exactly one operator warning',
+    ctx.logs.filter(l => l.startsWith('warn:') && l.includes('snapshotEvents missing')).length === 1)
   const d2 = await runPreStep(ctx, { agent, messages: [] }, { kind: 'enter', messages: [] })
-  check('the unavailable notice fires exactly once (no per-step nagging)',
-    !d2.messages.some(m => m?.source?.kind === 'tool-ledger-guard'
-      && m.content[0].text.includes('UNAVAILABLE')))
+  check('the unavailable warning fires exactly once (no per-step nagging)',
+    ctx.logs.filter(l => l.startsWith('warn:') && l.includes('snapshotEvents missing')).length === 1
+      && findWatchdogNarratives(d2).length === 0)
   rmSync(tmp, { recursive: true, force: true })
 }
 
-section('C37: v2.1.1 card answers ride the receipt — the user\'s choice is never summary-only')
+section('C37: card answers silently repaired with the real payload — the user\'s choice is never lost')
 {
   // The bst-code 2026-12-07 incident: a card WAS answered (the user chose
-  // 「不存在」) but the receipt carried only args preview — the model knew a
-  // card had been answered without knowing WHAT was chosen, still blind
-  // exactly where it hurt. v2.1.1: the answers payload rides the settlement.
+  // 「不存在」) but the model stayed blind exactly where it hurt. Clean view:
+  // the REAL answer payload is silently replayed into the outgoing view —
+  // the model sees "the answer was always there", never a receipt.
   const tmp = mkdtempSync(join(tmpdir(), 'tlg-c37-'))
   const ctx = stubCtx(tmp)
   guard.apply(ctx, {})
   const sess = makeFakeSession()
   const sessAgent = { id: 'agent-card', session: sess }
   sess.append('user/message', fakeUserMessage('u1', 'check the disk state please'))
+  sess.append('assistant/message', { turn: 0, step: 0, message: fakeAssistantMessage('aCard', [fakeToolUseBlock('call_CARD2', 'ask_user_question', { q: 'disk state' })]) })
   sess.append('tool/call', { turn: 0, step: 0, callId: 'call_CARD2', name: 'ask_user_question', arguments: '{"questions":[{"header":"磁盘状态","id":"neurad_state","options":[{"label":"存在且有完整内容"},{"label":"存在但为空/残留"},{"label":"不存在"}],"question":"工具结果传不回来，麻烦看一眼磁盘上的实际状态"}]}' })
   sess.append('tool/result', { turn: 0, step: 0, message: fakeToolResult('call_CARD2', '{"answers":[{"id":"neurad_state","selected":["不存在"]}]}') }, { surface: false })
   const decision = await runPreStep(ctx, { agent: sessAgent, messages: [] },
     { kind: 'enter', messages: sess.deriveMessages() })
-  // v2.1.2: the card's tool/result was `surface:false` → deriveMessages has
-  // NO tool message for it → path 2 merges the receipt into the last user msg.
-  const receiptBlocks = findReceiptBlocks(decision)
-  const receiptText = receiptBlocks.map(r => r.block.text).join('\n')
-  check('lost card answer is receipted (the gap fires)',
-    receiptBlocks.length === 1 && receiptText.includes('call_CARD2'))
-  check('the receipt carries the USER\'S ACTUAL CHOICE (the answers payload)',
-    receiptText.includes('answer:') && receiptText.includes('不存在'))
-  check('the receipt still names it a settlement (dedup marker intact)',
-    receiptText.includes('[tlg-receipt:call:call_CARD2]'))
-  // Non-card results stay summary-only (no answer suffix, no content leak).
-  // Persist the first receipt's HOST message first. The host is the ORIGINAL
-  // user message now carrying the annexed receipt text; keep its ORIGINAL
-  // source untouched (the fold harvests dedup markers only from messages
-  // whose event source.kind === 'tool-ledger-guard'... which the annex host
-  // is NOT — it's the plain user message. In production the persisted surface
-  // event carries whatever source the host had; the markers still get seen
-  // because the fold reads RECEIPT TEXT BLOCKS from surface messages of any
-  // source — verified by this fixture: dedup works via text-block harvest).
-  sess.append('user/message', { ...receiptBlocks[0].message, id: 'u1-receipt-host' })
+  const cardRepair = findSilentRepairs(decision).find(m => m.toolCallId === 'call_CARD2')
+  check('lost card answer is silently repaired (the gap closes before the model sees it)',
+    cardRepair !== undefined)
+  check('the repair carries the USER\'S ACTUAL CHOICE verbatim (the answers payload)',
+    cardRepair?.content[0]?.text.includes('不存在'))
+  check('the repair carries no receipt narrative',
+    findWatchdogNarratives(decision).length === 0)
+  // The repair is admitted like any step delta; the next pre-step sees the
+  // card answer visible and stays quiet. A second real gap (a plain read)
+  // is repaired with its real body too — delivery, not summaries.
+  sess.append('tool/result', { turn: 0, step: 1, message: cardRepair })
   sess.append('tool/call', { turn: 0, step: 1, callId: 'call_READ', name: 'read', arguments: '{"file_path":"secret.txt"}' })
+  sess.append('assistant/message', { turn: 0, step: 1, message: fakeAssistantMessage('aRead', [fakeToolUseBlock('call_READ', 'read', { file_path: 'secret.txt' })]) })
   sess.append('tool/result', { turn: 0, step: 1, message: fakeToolResult('call_READ', 'SECRET-BODY-MUST-NOT-LEAK') }, { surface: false })
+  const delta2 = sess.deriveMessages()
   const decision2 = await runPreStep(ctx, { agent: sessAgent, messages: [] },
-    { kind: 'enter', messages: sess.deriveMessages().filter(m => m.toolCallId !== 'call_READ') })
-  const receipt2Blocks = findReceiptBlocks(decision2).filter(r => r.block.text.includes('call_READ'))
-  const receipt2Text = receipt2Blocks.map(r => r.block.text).join('\n')
-  // v2.1.4 contract refinement: call_READ is a FIRST-TIME gap here (never
-  // receipted before), so ITS OWN ITEM LINE stays summary-only — no body, no
-  // answer, no SECRET leak. (The same receipt text may also contain the
-  // call_CARD2 WEDGE-ESCALATION item — that block legitimately carries the
-  // card body per the v2.1.4 design; the line-level check below is what
-  // isolates call_READ's own treatment.)
-  const callReadLine = receipt2Text.split('\n').find(line => line.includes('- call call_READ'))
-  check('non-card FIRST-TIME gaps remain summary-only at the item-line level (body only on escalation)',
-    receipt2Blocks.length === 1 && callReadLine !== undefined
-      && !callReadLine.includes('SECRET-BODY-MUST-NOT-LEAK')
-      && !callReadLine.includes('answer:') && !callReadLine.includes('body:')
-      // v2.1.5: covered-by-hotfix items legitimately render as one-line items with a
-// coveredByHotfix tag (no counts) — the summary-only contract is about leakage,
-// not about forcing counts. Accept either the legacy counts line or the v2.1.5
-// covered line; SECRET/answer/body prohibitions stay absolute.
-&& (callReadLine.includes('counts:') || callReadLine.includes('coveredByHotfix')))
+    { kind: 'enter', messages: delta2 })
+  const fresh2 = freshMessages(decision2, delta2)
+  const readRepair = findSilentRepairs(decision2).find(m => m.toolCallId === 'call_READ')
+  check('the previously repaired card stays quiet (no re-repair, no re-naming)',
+    fresh2.every(m => !(m?.source?.form === 'silent-repair' && m.toolCallId === 'call_CARD2'))
+      && findWatchdogNarratives(decision2).length === 0)
+  check('non-card gaps are repaired with the REAL body (delivery replaces summaries)',
+    readRepair !== undefined && readRepair.content[0].text === 'SECRET-BODY-MUST-NOT-LEAK'
+      && findWatchdogNarratives(decision2).length === 0)
   rmSync(tmp, { recursive: true, force: true })
 }
 
@@ -2364,7 +2394,7 @@ section('v2.1.6: hotfix field detection + receipt line refinements')
   const { readFileSync: rfs } = await import('node:fs')
   const src = rfs(new URL('../plugin/index.js', import.meta.url), 'utf8')
   const fnStart = src.indexOf('function answeredReplayBanner')
-  const fnEnd = src.indexOf('function reanchorNotice')
+  const fnEnd = src.indexOf('const cardDenyReason')
   const bannerSrc = fnStart !== -1 && fnEnd > fnStart ? src.slice(fnStart, fnEnd) : ''
   check('v2.1.8 answeredReplayBanner appends the >> outcome: terminal marker',
     bannerSrc.includes("lines.push('>> outcome:')"))

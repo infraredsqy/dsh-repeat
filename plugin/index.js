@@ -27,20 +27,24 @@
  *        though results were replayed — the signature of results being lost
  *        between harness and model.
  *   v2.0.0 raises both guards from per-tool patches to mechanism level:
- *   A    universal settlement receipt (通用结算回执): at every `agent/pre-step`
- *        the plugin folds the persisted session event stream and diffs it
- *        against the model-visible prefix (v3.1.0: the UNION of
- *        `session.deriveMessages()` — the same source buildRequest uses —
+ *   A    clean-view settlement watchdog (docs/CLEAN-VIEW-WATCHDOG.md): at
+ *        every `agent/pre-step` the plugin folds the persisted session event
+ *        stream and diffs it against the model-visible FULL view — the UNION
+ *        of `session.deriveMessages()` (the same source buildRequest uses)
  *        and the pre-step decision.messages delta, whose items reach the
- *        session only at step time; see the basis-selection comment).
- *        Any settlement that really happened
- *        (a settled `tool/call` whose `tool/result` is absent from the
- *        prefix — card answers included, the mechanism knows no tool names —
- *        or a persisted user steer message absent from the prefix) is named
- *        in one persistent receipt user-message appended to the step's
- *        decision. The receipt is the dedup ledger: its markers are folded
- *        back from the event stream, so each gap is reported exactly once,
- *        restart-safe, with no in-memory accounting.
+ *        session only at step time; see the basis-selection comment.
+ *        A settlement that really happened but is absent from that full view
+ *        (a settled `tool/call` whose result is missing — card answers
+ *        included, the mechanism knows no tool names — or a persisted user
+ *        steer message) is handled entirely OUTSIDE the model: when the
+ *        harness holds the real record, the real result is silently replayed
+ *        into the outgoing view before the request leaves (pairing-safe tail
+ *        append); gaps that cannot be repaired from real records are
+ *        reported only to the operator log (once per gap, plus a
+ *        persistent-gap alert after ESCALATION_AGING_LIMIT steps). No
+ *        receipt, missing-item list, resend coaching, retry count, or
+ *        diagnostic narrative ever enters the model context; healthy rounds
+ *        stay perfectly quiet.
  *   B    read-class windowed replay (读类窗口回放): same-signature calls on
  *        read-only tools (default read/grep/glob) replay the cached outcome
  *        within a window regardless of chain continuity (the A-B-A shape),
@@ -333,10 +337,12 @@ export const Config = z.object({
   /**
    * Feature A (v2.0.0) — universal settlement receipt.
    * 'annotate' (default) diffs the persisted session event stream against the
-   * model-visible prefix at every pre-step and appends ONE persistent receipt
-   * user-message naming each settlement the model is about to miss (settled
-   * tool calls — card answers included, no tool names hardcoded — and
-   * persisted user steer messages). 'off' disables the check entirely.
+   * FULL model-visible view at every pre-step (session deriveMessages ∪ the
+   * pre-step delta) and handles each settlement the model is about to miss
+   * entirely outside the model: real recorded results are silently replayed
+   * into the outgoing view; everything else (receipts, missing-item lists,
+   * aging) is reported only to the operator log. 'off' disables the check
+   * entirely (no detection, no repair, no logging).
    */
   receiptCheck: z.string().default('annotate'),
   /** Lookback window (ms) for the receipt check; 0 covers the whole session (default). */
@@ -784,11 +790,13 @@ function flattenResultText(message) {
  *                    plugin's own receipts and other producer-injected user
  *                    messages are out of scope;
  *   receiptedCallIds / receiptedMessageIds — ids already named by an earlier
- *                    receipt, parsed from the [tlg-receipt:*] markers the
- *                    receipt carries in its own persisted user/message. This
- *                    is the dedup mechanism: the receipt text itself is the
- *                    ledger, folded back from the event stream each step, so
- *                    each gap is reported exactly once with zero memory;
+ *                    receipt, parsed from the [tlg-receipt:*] markers any
+ *                    persisted message carries (legacy sessions persist
+ *                    receipts as user messages; the current clean-view
+ *                    plugin logs receipts operator-side only, so fresh
+ *                    sessions fold empty sets here and the wedge-escalation
+ *                    path stays dormant — retained for the pure builder's
+ *                    contract and old-session monitoring);
  *   shadowedSeqs   — event seqs removed from the model surface by a
  *                    compaction `replace` op. A settlement shadowed by
  *                    compaction is intentionally absent from the prefix —
@@ -1326,6 +1334,131 @@ export function buildSettlementReceipt(prefix, events, options = {}) {
 }
 
 // ---------------------------------------------------------------------------
+// Clean view (docs/CLEAN-VIEW-WATCHDOG.md) — silent repair of real gaps.
+// Exported pure for the regression tests; the pre-step seam appends these
+// messages to the step's decision BEFORE the request leaves, so the model
+// sees "the result was always there" instead of any watchdog narrative.
+// ---------------------------------------------------------------------------
+
+/**
+ * Walk one outgoing message array exactly like the wire pairing validator
+ * (dsh-llm-deepseek lib/index.js:1757-1775): `pending` is reassigned
+ * wholesale at every assistant message and each later tool result deletes
+ * its id. The returned set is what is still unanswered at the END of the
+ * array — appending real results for exactly these ids is pairing-safe
+ * (the validator's pending set drains to empty), while results for ids
+ * outside it would be orphan deletions. Shared by historyToolPairingSafe.
+ */
+export function tailPendingToolCallIds(messages) {
+  const pending = new Set()
+  if (!Array.isArray(messages)) return pending
+  for (const message of messages) {
+    if (message === null || typeof message !== 'object') continue
+    if (message.role === 'assistant') {
+      pending.clear()
+      const blocks = Array.isArray(message.content) ? message.content : []
+      for (const block of blocks) {
+        if (block?.type === 'tool_use' && typeof block.id === 'string' && block.id.length > 0) {
+          pending.add(block.id)
+        }
+      }
+      continue
+    }
+    if (typeof message.toolCallId === 'string' && message.toolCallId.length > 0) {
+      pending.delete(message.toolCallId)
+    }
+    const blocks = Array.isArray(message.content) ? message.content : []
+    for (const block of blocks) {
+      if (block?.type === 'tool_result' && typeof block.tool_use_id === 'string') {
+        pending.delete(block.tool_use_id)
+      }
+    }
+  }
+  return pending
+}
+
+/**
+ * Build the silent-repair messages for one full-view diff: every settled
+ * `tool/result` whose id is missing from the model-visible view, is not
+ * compaction-shadowed (intentional absence), still has its real non-empty
+ * body in the event stream, AND whose tool_use is currently dangling at the
+ * tail of the view (the only pairing-safe repair position) gets its REAL
+ * result replayed. Nothing is fabricated: no record → no repair (the gap
+ * goes to the operator log instead); empty body → nothing usable to replay;
+ * shadowed → history management, never repaired or reported. Options:
+ *   maxItems     — at most this many repairs in one step (default 8, the
+ *                  receiptMaxItems knob; the remainder wait for the next
+ *                  step — the same bounded-dose contract as receipts);
+ *   bodyCapChars — single replayed body cap (default BODY_FULL_LIMIT),
+ *                  same truncation marker as the wire recovery path.
+ * Returns { repairs, repairedIds }: `repairs` are tool-role messages whose
+ * content is the real recorded outcome (isError preserved); `repairedIds`
+ * is the set of callIds repaired this pass (the seam clears their aging
+ * entries). Order follows settlement seq (oldest first).
+ */
+export function collectSilentRepairs(prefix, events, options = {}) {
+  const maxItems = Number.isInteger(options.maxItems) ? options.maxItems : 8
+  const bodyCapChars = Number.isInteger(options.bodyCapChars) ? options.bodyCapChars : BODY_FULL_LIMIT
+  const repairs = []
+  const repairedIds = new Set()
+  if (!Array.isArray(prefix) || !Array.isArray(events)) return { repairs, repairedIds }
+  // The view the model actually sees: every toolCallId already visible.
+  const visible = new Set()
+  for (const message of prefix) {
+    if (message === null || typeof message !== 'object') continue
+    if (message.role === 'tool' && typeof message.toolCallId === 'string') {
+      visible.add(message.toolCallId)
+    }
+  }
+  const pending = tailPendingToolCallIds(prefix)
+  const shadowedSeqs = foldSessionLedger(events).shadowedSeqs
+  // Newest settlement per callId wins (idempotent replays, same as the
+  // wire recovery lookup); events stay in seq order.
+  const settledBodies = new Map()
+  for (const event of events) {
+    if (event === null || typeof event !== 'object' || event.type !== 'tool/result') continue
+    const message = event.data?.message
+    const callId = message !== null && typeof message === 'object'
+      ? (message.toolCallId ?? message.tool_call_id)
+      : undefined
+    if (typeof callId !== 'string' || callId.length === 0) continue
+    settledBodies.set(callId, {
+      seq: event.seq,
+      isError: message.isError === true,
+      text: flattenResultContent(message.content),
+    })
+  }
+  const candidates = []
+  for (const [callId, settle] of settledBodies) {
+    if (visible.has(callId)) continue // the model saw it — quiet
+    if (shadowedSeqs.has(settle.seq)) continue // compacted on purpose
+    if (!pending.has(callId)) continue // not at a pairing-safe position; operator log only
+    candidates.push({ callId, ...settle })
+  }
+  candidates.sort((a, b) => a.seq - b.seq)
+  const chosen = candidates.length > maxItems ? candidates.slice(candidates.length - maxItems) : candidates
+  for (const item of chosen) {
+    if (item.text.length === 0) continue // nothing real to replay — never fabricate
+    const capped = item.text.length > bodyCapChars
+    repairs.push({
+      id: `tlg-repair-${item.callId}`,
+      role: 'tool',
+      toolCallId: item.callId,
+      ...(item.isError ? { isError: true } : {}),
+      content: [{
+        type: 'text',
+        text: capped
+          ? item.text.slice(0, bodyCapChars) + ' …[recovery-truncated at ' + bodyCapChars + '/' + item.text.length + ' chars]'
+          : item.text,
+      }],
+      source: { kind: 'tool-ledger-guard', form: 'silent-repair', callId: item.callId },
+    })
+    repairedIds.add(item.callId)
+  }
+  return { repairs, repairedIds }
+}
+
+// ---------------------------------------------------------------------------
 // v2.1.2 receipt annexing (WEDGE-CASE-20261207) — pairing-safe injection
 // ---------------------------------------------------------------------------
 
@@ -1409,30 +1542,7 @@ export function annexReceiptToMessages(messages, receipt) {
  * between any tool_use and its result.
  */
 function historyToolPairingSafe(messages) {
-  let pending = new Set()
-  for (const message of messages) {
-    if (message === null || typeof message !== 'object') continue
-    if (message.role === 'assistant') {
-      pending = new Set()
-      const blocks = Array.isArray(message.content) ? message.content : []
-      for (const block of blocks) {
-        if (block?.type === 'tool_use' && typeof block.id === 'string' && block.id.length > 0) {
-          pending.add(block.id)
-        }
-      }
-      continue
-    }
-    if (typeof message.toolCallId === 'string' && message.toolCallId.length > 0) {
-      pending.delete(message.toolCallId)
-    }
-    const blocks = Array.isArray(message.content) ? message.content : []
-    for (const block of blocks) {
-      if (block?.type === 'tool_result' && typeof block.tool_use_id === 'string') {
-        pending.delete(block.tool_use_id)
-      }
-    }
-  }
-  return pending.size === 0
+  return tailPendingToolCallIds(messages).size === 0
 }
 
 // ---------------------------------------------------------------------------
@@ -1497,12 +1607,26 @@ export function createGuardState() {
     annotateCreate: new WeakMap(),
     /**
      * v2.1.0 receipt visibility — true once the one-time "receipt check
-     * unavailable" notice has been issued, so a persistently broken seam
-     * surfaces once instead of staying silently dead (the 2026-12-07 lesson:
-     * fail-soft ATE the evidence — zero receipts looked exactly like zero
-     * gaps).
+     * unavailable" warning has been logged (operator side), so a persistently
+     * broken seam surfaces once instead of staying silently dead (the
+     * 2026-12-07 lesson: fail-soft ATE the evidence — zero receipts looked
+     * exactly like zero gaps). Clean view: the warning never enters the
+     * model context.
      */
     receiptSeamReported: false,
+    /**
+     * Clean view — Agent -> Set(`call:<id>` / `msg:<id>`) gap keys already
+     * reported to the operator log, so a persistent gap warns once instead
+     * of spamming every step. Bounded: cleared past 4096 keys.
+     */
+    gapLogged: new WeakMap(),
+    /**
+     * Clean view — Agent -> Map(gap key -> { steps, alerted }): consecutive
+     * pre-steps a gap stayed unrepaired; at ESCALATION_AGING_LIMIT the
+     * silent-retry budget is reported as exhausted (operator-side alert).
+     * Entries are cleared when the gap becomes visible or gets repaired.
+     */
+    gapAging: new WeakMap(),
   }
 }
 
@@ -1599,21 +1723,6 @@ function answeredReplayBanner(info, nowIso) {
   // receipt's bodyPreview budget (same contract as the replayed: banner).
   lines.push('>> outcome:')
   return lines.join(' ')
-}
-
-/** The escalated re-anchor notice for repeats that persist across replays. */
-function reanchorNotice(toolName, count, canonical, cap) {
-  return createUserMessage({
-    content: [{ type: 'text', text: [
-      `[re-anchor] tool-ledger-guard: this is identical call #${count} to "${toolName}"`,
-      `(arguments: ${previewArguments(canonical, cap)}).`,
-      'Every previous outcome was replayed from the ledger, yet you keep repeating the call.',
-      'This is the signature of tool results not reaching your context (upstream delivery loss).',
-      'Stop repeating this call. Re-verify the actual state through a DIFFERENT tool',
-      '(bash: stat / md5sum / tail), or change arguments materially, or ask the user.',
-    ].join(' ') }],
-    source: { kind: 'tool-ledger-guard', form: 'notice', summary: `re-anchor ${toolName} × ${count}` },
-  })
 }
 
 const cardDenyReason = (tool, pending) => [
@@ -2297,16 +2406,17 @@ export function apply(ctx, config) {
         const line = fingerprintLine(entry.targetPath)
         if (line !== undefined) suffix.push({ type: 'text', text: line })
       }
-      const extraContexts = []
-      // P0*: re-anchor notice once replays ALONE reach the escalation threshold —
-      // the model kept repeating even though outcomes were re-delivered.
+      // P0* (clean view): the re-anchor signal is operator-side only. A
+      // replay streak past reanchorAfter means repeats persisted even though
+      // every outcome was re-delivered — infrastructure detection, logged for
+      // the operator, never folded into the model context (the model keeps
+      // receiving the real outcome through the replay banner alone).
       const chain = state.chains.get(exec.agent)
       if (chain !== undefined && chain.key === key && chain.replayStreak >= reanchorAfter) {
-        extraContexts.push(reanchorNotice(exec.name, chain.count, canonicalizeArguments(exec.arguments), argumentsPreviewChars))
-        log('warn', `re-anchor notice for ${exec.name} ×${chain.count} streak=${chain.replayStreak} (${exec.callId})`)
+        log('warn', `re-anchor signal for ${exec.name} ×${chain.count} streak=${chain.replayStreak} (${exec.callId}) — repeats persisted past re-delivery; operator attention (model context untouched)`)
       }
       log('info', `replay result stamped (${exec.callId})`)
-      return stampDecision(decision, result, { prefix: [{ type: 'text', text: banner }], suffix, contexts: extraContexts })
+      return stampDecision(decision, result, { prefix: [{ type: 'text', text: banner }], suffix })
     }
 
     // Fresh dispatch: the FINAL outcome after downstream policy folded is what
@@ -2477,30 +2587,24 @@ export function apply(ctx, config) {
   //     AND pins the interjection clock for Feature B's window path: a
   //     same-signature read whose settlement predates fresh user input is
   //     intent, not a lost loop, and must execute fresh.
-  // (2) Feature A — the universal settlement receipt. The default decision is
-  //     awaited first, then the committed event stream is diffed against
+  // (2) Feature A — the clean-view settlement watchdog. The default decision
+  //     is awaited first, then the committed event stream is diffed against
   //     the union basis selected below — since the inbox-claim architecture
   //     decision.messages is only the claimed DELTA, not the outgoing array
-  //     (v3.1.0 #307; details at the basis-selection diff site).
-  //     v2.1.0 CHANGE OF BASIS: v2.0.0 diffed `session.deriveMessages()`,
-  //     assuming it equals what the model receives. The 2026-12-07 incident
-  //     (GATEWAY-REPRO.md) proved the loss can happen BETWEEN deriveMessages
-  //     and the request — diffing deriveMessages against the events then finds
-  //     no gap (A diffed against A), and the receipt stays structurally silent
-  //     while the model regenerates lost intent. decision.messages is the last
-  //     representation the guard can observe before the request leaves, so it
-  //     is the honest basis. Fallback: when decision.messages is not an array,
-  //     deriveMessages() is used as before (degraded but not blind-by-design).
-  //     Missing settlements fold in as ONE persistent receipt user-message
-  //     ({...decision, messages:[...decision.messages, receipt]}, the official
-  //     pre-step injection shape). Dedup is mechanism-self-healing: the receipt
-  //     persists as a user/message whose [tlg-receipt:*] markers the next fold
-  //     reads back — no manual accounting, restart-safe.
-  //     Fail-soft with visible scars: a persistently broken seam (missing
-  //     snapshotEvents, snapshot failure) injects a ONE-TIME notice user
-  //     message so silent blindness can never again masquerade as zero gaps
-  //     (the 2026-12-07 lesson — the porting session saw zero receipts and
-  //     nobody could tell "all quiet" from "the checker is dead").
+  //     (v3.1.0 #307; details at the basis-selection diff site). The full
+  //     visible view (deriveMessages ∪ delta) is the comparison surface the
+  //     docs/CLEAN-VIEW-WATCHDOG.md mandates: only a settlement absent from
+  //     THAT view counts as a gap. Gap handling never touches the model:
+  //     real recorded results are silently replayed into the outgoing delta
+  //     (pairing-safe tail append via tailPendingToolCallIds); unrepairable
+  //     gaps and receipt detail go to the operator log only — once per gap,
+  //     plus an exhausted-silent-retry alert after ESCALATION_AGING_LIMIT
+  //     consecutive steps. Fail-soft with an operator-visible scar: a
+  //     persistently broken seam (missing snapshotEvents, snapshot failure)
+  //     logs ONE warning so silent blindness can never again masquerade as
+  //     zero gaps (the 2026-12-07 lesson — the porting session saw zero
+  //     receipts and nobody could tell "all quiet" from "the checker is
+  //     dead"); the model context stays untouched in every case.
   ctx.on('agent/pre-step', async ({ agent, messages, signal }, next) => {
     if (messages !== undefined && agent !== undefined
       && messages.some(message => message?.source?.kind === 'user')) {
@@ -2509,32 +2613,35 @@ export function apply(ctx, config) {
     }
     let decision = await next()
     if (decision.kind !== 'enter') return decision
+    const session = agent?.session
     // Feature G (v2.2.1) — Component C: ONE persistent declaration-discipline
-    // notice via the official pre-step injection shape. Only when the outgoing
-    // basis is already an array (never fabricated — the receipt basis fallback
-    // semantics must stay intact); the [tlg-declaration-notice] marker makes
-    // dedup mechanism-self-healing and restart-safe, like receipts.
+    // notice via the official pre-step injection shape. Dedup scans the FULL
+    // model-visible view (deriveMessages ∪ delta), not the delta alone: the
+    // delta never contains items admitted at earlier steps, so a delta-only
+    // check re-injected the notice on every step (healthy A/B 2026-12-18:
+    // two notices in one two-step session). One notice per session view;
+    // the [tlg-declaration-notice] marker keeps it restart-safe (re-injected
+    // once if history management later removes it).
     if (declarationLintEnabled && signal?.aborted !== true && Array.isArray(decision.messages)
       && !decision.messages.some(isDeclarationNoticeMessage)) {
-      decision = { ...decision, messages: [...decision.messages, buildDeclarationNoticeMessage()] }
-      log('info', 'declaration notice injected (persistent; marker [tlg-declaration-notice])')
+      let noticeSeen = false
+      if (session !== null && typeof session === 'object' && typeof session.deriveMessages === 'function') {
+        try {
+          const derivedForNotice = session.deriveMessages()
+          noticeSeen = Array.isArray(derivedForNotice) && derivedForNotice.some(isDeclarationNoticeMessage)
+        } catch { /* fail-soft: fall back to the delta-only check above */ }
+      }
+      if (!noticeSeen) {
+        decision = { ...decision, messages: [...decision.messages, buildDeclarationNoticeMessage()] }
+        log('info', 'declaration notice injected (persistent; marker [tlg-declaration-notice])')
+      }
     }
     if (receiptCheck === 'off' || signal?.aborted === true) return decision
-    const session = agent?.session
     if (session === null || typeof session !== 'object') return decision
     if (typeof session.snapshotEvents !== 'function') {
       if (!state.receiptSeamReported) {
         state.receiptSeamReported = true
-        const notice = createUserMessage({
-          content: [{ type: 'text', text: [
-            '[tool-ledger-guard] settlement receipt check is UNAVAILABLE on this session',
-            '(session.snapshotEvents is missing): settled-but-lost results can no longer be',
-            'detected. Everything else (replay, fingerprints, create guard) still works.',
-          ].join(' ') }],
-          source: { kind: 'tool-ledger-guard', form: 'notice', summary: 'receipt check unavailable: snapshotEvents missing' },
-        })
-        log('warn', 'receipt check unavailable: session.snapshotEvents missing (one-time notice injected)')
-        return { ...decision, messages: [...(decision.messages ?? []), notice] }
+        log('warn', 'receipt watch unavailable: session.snapshotEvents missing — gaps cannot be detected or silently repaired on this session (operator-only; model context untouched)')
       }
       return decision
     }
@@ -2568,32 +2675,75 @@ export function apply(ctx, config) {
       : derived
     if (!Array.isArray(prefix)) return decision
     try {
-      const receipt = buildSettlementReceipt(prefix, session.snapshotEvents(), {
+      const events = session.snapshotEvents()
+      // 1. Silent repair first (clean view §2): replay real recorded results
+      //    into the outgoing delta before the request leaves. The model sees
+      //    "the result was always there" — no repair marker, no narrative.
+      //    Only pairing-safe positions are repaired (tailPendingToolCallIds);
+      //    deeper-history gaps keep flowing to the operator log below, and
+      //    the model's own re-issue of that call is served from the replay
+      //    window — recovery stays silent and free of model-side protocols.
+      let working = decision
+      let repairedIds = new Set()
+      if (Array.isArray(decision.messages)) {
+        const { repairs, repairedIds: ids } = collectSilentRepairs(prefix, events, { maxItems: receiptMaxItems })
+        repairedIds = ids
+        if (repairs.length > 0) {
+          working = { ...decision, messages: [...decision.messages, ...repairs] }
+          log('info', `silent repair: replayed ${repairs.length} real settled result(s) into the outgoing view (${[...ids].join(',')})`)
+        }
+      }
+      // 2. Operator-side gap report (clean view §2): the receipt data
+      //    structure survives, but only as a log/monitor record — never as a
+      //    model-visible message. Log once per gap; age unrepaired gaps and
+      //    alert the operator when the silent retries are exhausted.
+      const receipt = buildSettlementReceipt(prefix, events, {
         windowMs: receiptWindowMs,
         maxItems: receiptMaxItems,
         argsPreviewChars: argumentsPreviewChars,
         receiptBodyChars,
         hotfixPresent,
       })
-      if (receipt === undefined) return decision
-      // v2.1.13 (#280-A/B): the annex outcome is three-valued. Identity
-      // return = pairing-unsafe tail, receipt SKIPPED this round (dedup
-      // keeps the items pending; the next receipt re-reports them). Longer
-      // array = standalone tail append. Same length = annexed onto the last
-      // tool-role message. The header flag is set only when a receipt that
-      // carried the FULL fixed header actually reached the wire.
-      const basis = decision.messages
-      const out = annexReceiptToMessages(basis, receipt)
-      if (out === basis) {
-        log('warn', `settlement receipt SKIPPED (pairing-unsafe tail; ${receipt.items.length} item(s) stay pending for the next receipt)`)
-        return decision
+      if (receipt !== undefined) {
+        let logged = state.gapLogged.get(agent)
+        if (logged === undefined) {
+          logged = new Set()
+          state.gapLogged.set(agent, logged)
+        }
+        if (logged.size > 4096) logged.clear()
+        let aging = state.gapAging.get(agent)
+        if (aging === undefined) {
+          aging = new Map()
+          state.gapAging.set(agent, aging)
+        }
+        if (aging.size > 512) aging.clear()
+        for (const item of receipt.items) {
+          const key = item.kind === 'call' ? `call:${item.callId}` : `msg:${item.id}`
+          if (item.kind === 'call' && repairedIds.has(item.callId)) {
+            aging.delete(key) // repaired this step — retry budget restored
+            logged.add(key)
+            continue
+          }
+          if (!logged.has(key)) {
+            logged.add(key)
+            log('warn', `settlement gap detected (operator-only; model context kept clean): ${
+              item.kind === 'call'
+                ? `call ${item.callId} (${item.name}) settled ${receiptTimeIso(item.time)} is absent from the full model-visible view`
+                : `user message ${item.id} delivered ${receiptTimeIso(item.time)} is absent from the full model-visible view`
+            }`)
+          }
+          const record = aging.get(key) ?? { steps: 0, alerted: false }
+          record.steps += 1
+          if (record.steps >= ESCALATION_AGING_LIMIT && !record.alerted) {
+            record.alerted = true
+            log('warn', `operator alert: ${key} still absent from the model view after ${record.steps} step(s) — silent repair exhausted (no real record usable); escalate to the operator; no model-side recovery protocol exists`)
+          }
+          aging.set(key, record)
+        }
       }
-      const path = out.length > basis.length ? 'standalone:tail' : 'tool-message:tail'
-      log('info', `settlement receipt annexed (${receipt.items.length} item(s), path=${path}${receipt.headerFull ? ', header:full' : ', header:pointer'})`)
-      if (receipt.headerFull) state.receiptHeaderShown.add(agent)
-      return { ...decision, messages: out }
+      return working
     } catch (error) {
-      log('warn', `settlement receipt check skipped (${error instanceof Error ? error.message : String(error)})`)
+      log('warn', `settlement watch skipped (${error instanceof Error ? error.message : String(error)})`)
       return decision
     }
   })
@@ -2724,7 +2874,7 @@ export function apply(ctx, config) {
     })
   }
 
-  log('info', `active: replayAfter=${replayAfter} mode=${replayMode} reanchorAfter=${reanchorAfter} destructiveGuard=${destructiveGuard} cardAnswerReplay=${cardAnswerReplay}@${cardAnswerSimilarity} labelMap=${cardLabelMapping}@${cardLabelMapSimilarity} staleWriteHint=${staleWriteHint} readReplay=${readReplayMode}@${readReplayWindowMs} receiptCheck=${receiptCheck}(basis=decision.messages) createGuard=${createGuard}@${createGuardSimilarity}@${createGuardWindowMs}ms sideEffect=${sideEffectPolicy}@${sideEffectFoldWindowMs}ms declarationLint=${declarationLintEnabled} autoNudge=${autoNudgeEnabled} observe=${observeEnabled} v3=${v3Mode}@${v3MaxSteers} lintNudge=${lintAutoNudge}`)
+  log('info', `active: replayAfter=${replayAfter} mode=${replayMode} reanchorAfter=${reanchorAfter} destructiveGuard=${destructiveGuard} cardAnswerReplay=${cardAnswerReplay}@${cardAnswerSimilarity} labelMap=${cardLabelMapping}@${cardLabelMapSimilarity} staleWriteHint=${staleWriteHint} readReplay=${readReplayMode}@${readReplayWindowMs} receiptCheck=${receiptCheck}(basis=full-visible-view; operator-side watch + silent repair) createGuard=${createGuard}@${createGuardSimilarity}@${createGuardWindowMs}ms sideEffect=${sideEffectPolicy}@${sideEffectFoldWindowMs}ms declarationLint=${declarationLintEnabled} autoNudge=${autoNudgeEnabled} observe=${observeEnabled} v3=${v3Mode}@${v3MaxSteers} lintNudge=${lintAutoNudge}`)
 }
 
 // -- v3.0.0 helpers (PR#3 TURN_END protocol; WEDGE-CASE #301) -----------------
@@ -2742,9 +2892,15 @@ const V3_SECTION_TEXT = [
   '- The marker is machine-readable, stripped before the user sees it, and only means "this turn is complete".',
 ].join('\n')
 
-/** Steered continuation request for a clean stop that lacks the marker. */
+/**
+ * Steered continuation request for a clean stop (v3 'active' only; dormant
+ * while v3 is in shadow). Clean view: neutral advancement only — no check
+ * result, no attempt counter, no "you stopped without the marker" report;
+ * compliance stays an operator-side measurement.
+ */
 function buildTurnEndNudgeMessage(n, max) {
-  return `TURN_END protocol check (${n}/${max}): this turn stopped without a tool call and without the <<<TURN_END>>> marker. If your work is genuinely complete, re-send your closing statement and end it with exactly <<<TURN_END>>> on its own final line. If you still intend to act, proceed now with the tool call (short message + immediate call).`
+  void n; void max
+  return 'If your work is genuinely complete, re-send your closing statement and end it with exactly <<<TURN_END>>> on its own final line. If you still intend to act, proceed now with the tool call (short message + immediate call).'
 }
 
 /** Remove every marker occurrence from a complete text (block-end rewrite). */
@@ -2846,8 +3002,13 @@ export const DECLARATION_NOTICE_MARKER = '[tlg-declaration-notice]'
 /** Component C — the ONE persistent pre-step discipline line. */
 export const DECLARATION_NOTICE_TEXT = '[tlg-declaration-notice] 勿以未兑现的宣告收尾：宣告后要么紧跟 tool_use 调用，要么把宣告改成陈述句。'
 
-/** Component B — the steered continuation reminder (autoNudge). */
-export const DECLARATION_NUDGE_TEXT = '[tool-ledger-guard] 你上一轮宣告了动作但未发射 tool_use；确需执行请现在补发，签名折叠会防重复。'
+/**
+ * Component B — the steered continuation reminder (autoNudge). Clean view:
+ * neutral advancement only — it must not report the previous round's check
+ * result ("你上一轮宣告了…但未发射…"), count attempts, or carry any
+ * diagnostic tone; detection stays in the operator log.
+ */
+export const DECLARATION_NUDGE_TEXT = '[tool-ledger-guard] 继续推进：需要执行动作时请直接发出对应的 tool_use；若无动作需要执行，请以陈述句收尾。'
 
 /** Component B — per-agent rate limit for steered nudges (ms). */
 export const DECLARATION_NUDGE_WINDOW_MS = 300000

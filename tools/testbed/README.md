@@ -88,6 +88,8 @@ exists/size/mtimeMs 快照，任何变化即报 `isolation breaches`。
 
 ## 当前插件基线（实测，DSH 0.3.0-rc.3 + 插件 3.1.0，2026-12-18）
 
+- 健康回合 A/B：两臂正常完成、会话闭环；启用臂最终请求仅 1 条
+  declaration-notice 约定行、回执数 0。
 - 吞工具调用：DSH 零错误零重试、completed、最终答复为空——进程级不可见。
 - 吞正文：DSH 静默重试一次（约 0.5s）恢复完整正文；进程级不可见。
 - 截断正文：DSH 照单全收 16 字符截断答复；completed；完全不可见。

@@ -193,7 +193,11 @@ const receipt = {
   assert.ok(typeof r.text === 'string' && r.text.length > 0, 'v2.1.2 returns text')
   assert.ok(r.text.includes('TO RECOVER'), 'P2 wording v3 present')
   assert.ok(r.text.includes('ONE call per'), 'single-resend guidance present')
-  assert.ok(r.text.includes('wedged'), 'storm signal present')
+  // v2.3.0 (#296): the falsified "channel is wedged" verdict was removed; the
+  // storm signal is the NOEMIT wording now (receipt-only resend = no tool_use
+  // emitted, nothing lost). The builder is operator-log-facing since the
+  // clean-view change — this still pins its storm-signal contract.
+  assert.ok(r.text.includes('NOEMIT'), 'storm signal present (NOEMIT wording)')
   assert.ok(!r.text.includes('materially DIFFERENT'), 'old misleading wording gone')
   assert.ok(r.items[0].text === undefined || typeof r.items[0].text !== 'string', 'no stray text field on items')
   const out = annexReceiptToMessages([

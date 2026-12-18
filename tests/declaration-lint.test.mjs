@@ -217,7 +217,9 @@ ok('B3d non-string input', !isDeclarationTail(null))
 {
   const handlers = new Map()
   const fakeCtx = { on: (event, handler) => handlers.set(event, handler), logger: { info: () => {}, warn: () => {} } }
-  apply(fakeCtx, { observe: false, declarationLint: false })
+  // v3 seam 8 owns its own agent/turn-stopping listener while v3 is non-off;
+  // seam 6+7 removal is asserted with v3 off so the G switches are isolated.
+  apply(fakeCtx, { observe: false, declarationLint: false, v3Mode: 'off' })
   ok('F5 switches remove seams 6+7',
     handlers.get('agent/assistant-stream') === undefined && handlers.get('agent/turn-stopping') === undefined)
   const preStepOff = handlers.get('agent/pre-step')
@@ -227,6 +229,29 @@ ok('B3d non-string input', !isDeclarationTail(null))
     async () => ({ kind: 'enter', messages: [userMsg('yo')] }),
   )
   ok('F6 declarationLint=off also gates component C', decision.messages.length === 1)
+}
+{
+  // Clean view (docs/CLEAN-VIEW-WATCHDOG.md): the persistent discipline notice
+  // is a CONVENTION line (allowed), but it must appear exactly ONCE per
+  // session view. The pre-step delta never contains items admitted at earlier
+  // steps, so the dedup must scan the FULL view (deriveMessages ∪ delta) —
+  // otherwise real sessions re-inject the notice on every step (healthy A/B
+  // 2026-12-18: two notices in one two-step session).
+  const handlers = new Map()
+  const fakeCtx = { on: (event, handler) => handlers.set(event, handler), logger: { info: () => {}, warn: () => {} } }
+  apply(fakeCtx, {})
+  const preStep = handlers.get('agent/pre-step')
+  // A session whose derived history already carries the notice (admitted at
+  // an earlier step), while the fresh delta does not.
+  const admitted = buildDeclarationNoticeMessage()
+  const session = { id: 'sess-c', deriveMessages: () => [admitted] }
+  const userMsg = (text) => ({ role: 'user', id: `u-${text.length}`, content: [{ type: 'text', text }] })
+  const decision = await preStep(
+    { agent: { id: 'a11', session }, messages: [userMsg('next')], signal: undefined },
+    async () => ({ kind: 'enter', messages: [userMsg('next')] }),
+  )
+  ok('F7 notice dedup scans the full view: no re-injection when the session view already has it',
+    decision.messages.length === 1 && isDeclarationNoticeMessage(decision.messages[0]) === false)
 }
 
 console.log(`\n${pass + fail} checks: ${pass} pass, ${fail} fail`)

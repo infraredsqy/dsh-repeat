@@ -6,8 +6,8 @@ DSH 稳定性插件 `@local/tool-ledger-guard` 及其配套热补丁、回归测
 
 ## 从哪看起
 
-- `docs/CLEAN-VIEW-WATCHDOG.md` — 当前设计方向与下一步实施输入
-- `plugin/README.md` — 插件能力、回执协议与开关（产品入口）
+- `docs/CLEAN-VIEW-WATCHDOG.md` — 当前设计方向与现行机制
+- `plugin/README.md` — 插件能力、操作者侧缺口告警与开关（产品入口）
 - `skill/dsh-pairing-hotfix/SKILL.md` — wire 层配对校验器热补丁（产品入口）
 - `REPRODUCE.md` — 唯一测试入口：环境要求、测试命令、可复现边界
 

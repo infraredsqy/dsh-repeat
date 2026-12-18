@@ -44,7 +44,7 @@ import('./plugin/index.js').then(async (g) => {
 })"
 ```
 
-三行输出均为 true = 回执独立追加、user 消息原样不动。
+三行输出均为 true = 回执独立追加、user 消息原样不动。该检查钉的是纯构建器契约：回执数据结构仅存于操作者侧（日志与监控之用），不再注入模型上下文。
 
 ## 可复现边界（诚实声明）
 
@@ -54,7 +54,7 @@ import('./plugin/index.js').then(async (g) => {
 
 | 层 | 产物 | 位置 |
 |---|---|---|
-| Agent 层（检测+缓冲） | 插件：结算回执、同签名重放缓存、宣告尾检查、TURN_END 协议 | `plugin/` |
+| Agent 层（检测+缓冲） | 插件：静默补回 + 操作者侧缺口看门狗、同签名重放缓存、宣告尾检查、TURN_END 协议 | `plugin/` |
 | Wire 层（根治放大器） | skill：pending 校验 throw → 合成占位 tool_result | `skill/dsh-pairing-hotfix/` |
 
 历史调查与过程记录只在 Git 历史里，正文不再保留。
