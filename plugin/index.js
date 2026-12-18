@@ -309,6 +309,19 @@ export const Config = z.object({
   declarationLint: z.boolean().default(true),
   /** Gate for the lint's steered continuation reminder; detection stays observe-only when false. */
   autoNudge: z.boolean().default(true),
+  /**
+   * v3.0.0 (PR#3 TURN_END) — forward turn-end declaration protocol.
+   * 'off' keeps v2.3 behavior. 'shadow' (default) registers the <<<TURN_END>>>
+   * protocol section, strips the marker from committed history via the
+   * llm/stream waterfall, and RECORDS clean-stop compliance without steering
+   * (the compliance-rate instrument). 'active' additionally steers a bounded
+   * continuation request (v3MaxSteers per turn) when a turn stops with no
+   * tool call and no marker. Env TLG_V3 overrides at boot; the declaration
+   * lint's autoNudge is forced observe-only while v3 is non-off.
+   */
+  v3Mode: z.string().default('shadow'),
+  /** v3.0.0 — steer bound per turn before the marker protocol stands down. */
+  v3MaxSteers: z.number().default(3),
   readReplayMode: z.string().default('replay'),
   /** Wildcard tool-name patterns eligible for the read-class window path. */
   readReplayTools: z.array(z.string()).default(['read', 'grep', 'glob']),
@@ -1661,6 +1674,19 @@ export function apply(ctx, config) {
   const declarationLintEnabled = cfg.declarationLint !== false
   const autoNudgeEnabled = cfg.autoNudge !== false
 
+  // v3.0.0 — env TLG_V3 wins over config; an invalid env value warns and
+  // falls back (never crash DSH boot on an ops-typed env var). While v3 is
+  // non-off the declaration lint is forced observe-only: one steer channel.
+  const v3Env = String(process.env.TLG_V3 ?? '').trim().toLowerCase()
+  const v3Mode = ['off', 'shadow', 'active'].includes(v3Env)
+    ? v3Env
+    : (['off', 'shadow', 'active'].includes(String(cfg.v3Mode)) ? String(cfg.v3Mode) : 'shadow')
+  if (v3Env && !['off', 'shadow', 'active'].includes(v3Env)) {
+    console.warn(`[tool-ledger-guard] TLG_V3="${v3Env}" invalid — falling back to v3Mode=${v3Mode} (valid: off|shadow|active)`)
+  }
+  const v3MaxSteers = Number.isInteger(cfg.v3MaxSteers) && cfg.v3MaxSteers >= 1 ? cfg.v3MaxSteers : 3
+  const lintAutoNudge = v3Mode === 'off' ? autoNudgeEnabled : false
+
   // Fail-loud validation (mirrors repeat-tool-reminder's contract).
   if (!Number.isInteger(replayAfter) || replayAfter < 2) {
     throw new Error(`tool-ledger-guard: invalid replayAfter ${replayAfter} — must be an integer >= 2`)
@@ -2553,7 +2579,7 @@ export function apply(ctx, config) {
     ctx.on('agent/turn-stopping', ({ agent, turn, signal }) => {
       if (signal?.aborted === true) return
       try {
-        let verdict = lintDeclarationTail(agent, turn, state, { autoNudge: autoNudgeEnabled }).verdict
+        let verdict = lintDeclarationTail(agent, turn, state, { autoNudge: lintAutoNudge }).verdict
         if (verdict === 'no-stream') {
           // Live finding 2026-12-18: assistant-stream frames may not reach
           // plugin listeners — the lint must NOT depend on the observer.
@@ -2561,7 +2587,7 @@ export function apply(ctx, config) {
           // last assistant message straight from the session.
           const session = agent?.session
           const messages = typeof session?.deriveMessages === 'function' ? session.deriveMessages() : undefined
-          const fallback = lintDeclarationTailFromMessages(agent, Array.isArray(messages) ? messages : undefined, state, { autoNudge: autoNudgeEnabled })
+          const fallback = lintDeclarationTailFromMessages(agent, Array.isArray(messages) ? messages : undefined, state, { autoNudge: lintAutoNudge })
           if (fallback.verdict !== 'no-stream' && fallback.verdict !== 'not-declaration' && fallback.verdict !== 'has-tool-calls') {
             log('info', `declaration lint: session fallback engaged (observer record missing, turn=${turn})`)
           }
@@ -2578,7 +2604,156 @@ export function apply(ctx, config) {
     })
   }
 
-  log('info', `active: replayAfter=${replayAfter} mode=${replayMode} reanchorAfter=${reanchorAfter} destructiveGuard=${destructiveGuard} cardAnswerReplay=${cardAnswerReplay}@${cardAnswerSimilarity} labelMap=${cardLabelMapping}@${cardLabelMapSimilarity} staleWriteHint=${staleWriteHint} readReplay=${readReplayMode}@${readReplayWindowMs} receiptCheck=${receiptCheck}(basis=decision.messages) createGuard=${createGuard}@${createGuardSimilarity}@${createGuardWindowMs}ms sideEffect=${sideEffectPolicy}@${sideEffectFoldWindowMs}ms declarationLint=${declarationLintEnabled} autoNudge=${autoNudgeEnabled} observe=${observeEnabled}`)
+  // -- Seam 8 (v3.0.0, PR#3): TURN_END forward declaration protocol -----------
+  // Positive stop declaration replaces the negative "no call = done" guess.
+  // shadow: register the protocol section, strip markers from committed
+  // history, and log clean-stop compliance (no steering — the instrument).
+  // active: additionally steer a bounded continuation when a turn stops
+  // without tool calls and without the marker. The declaration lint above is
+  // observe-only while v3 is non-off (one steer channel per turn). The
+  // TLG_DISABLE kill-switch above still wins over everything v3 does.
+  if (v3Mode !== 'off') {
+    const v3StreamRecords = new Map() // sessionId -> { hadMarker, hadToolCall, at }
+    const v3SteerCounts = new Map() // "sessionId@turn" -> steers issued
+    try {
+      // Optional access can be unreachable from a plugin fiber's scope; the
+      // bundle patch declares inject:['systemPrompt'] so ctx.systemPrompt
+      // resolves through the declared hard dependency.
+      const sp = ctx.systemPrompt ?? ctx.get?.('systemPrompt')
+      if (sp && typeof sp.section === 'function') {
+        sp.section({ name: V3_SECTION_NAME, order: V3_SECTION_ORDER, text: V3_SECTION_TEXT, interpolate: false })
+        log('info', `v3: TURN_END protocol section registered (order=${V3_SECTION_ORDER}, mode=${v3Mode})`)
+      } else {
+        log('warn', 'v3: systemPrompt service unavailable — protocol section not registered')
+      }
+    } catch (error) {
+      log('warn', `v3: section registration suppressed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    try {
+      // Waterfall around EVERY streaming model call (retry, replay, routing).
+      // Loop-built requests arrive deep-frozen and read-only; we only wrap the
+      // outgoing chunk iterator, so frozen options are never mutated.
+      ctx.on('llm/stream', (options, next) => {
+        const sid = options?.sessionId ? String(options.sessionId) : null
+        const record = { hadMarker: false, hadToolCall: false, at: Date.now() }
+        if (sid) v3StreamRecords.set(sid, record)
+        return wrapStreamForMarker(next(), record)
+      })
+      log('info', `v3: llm/stream marker stripper installed (mode=${v3Mode})`)
+    } catch (error) {
+      log('warn', `v3: llm/stream install suppressed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    ctx.on('agent/turn-stopping', ({ agent, turn, signal }) => {
+      if (signal?.aborted === true) return
+      try {
+        const sid = agent?.session?.id ? String(agent.session.id) : null
+        const record = sid ? v3StreamRecords.get(sid) : undefined
+        if (!record) return // no wrapped final stream observed; nothing to judge
+        if (record.hadMarker) {
+          log('info', `v3: marker-compliant stop (turn=${turn})`)
+          return
+        }
+        if (record.hadToolCall) return // plans to continue; not a stop candidate
+        const tag = agentTag(agent)
+        if (v3Mode === 'shadow') {
+          log('info', `v3 shadow: clean stop WITHOUT marker (turn=${turn}; agent=${tag}) — compliance miss recorded`)
+          return
+        }
+        const key = `${sid}@${turn}`
+        const steered = v3SteerCounts.get(key) ?? 0
+        if (steered >= v3MaxSteers) {
+          log('warn', `v3: clean stop without marker, steer bound reached (${steered}/${v3MaxSteers}, turn=${turn}) — standing down`)
+          return
+        }
+        if (typeof agent?.steer !== 'function') {
+          log('warn', `v3: agent.steer unavailable (turn=${turn}) — observe-only`)
+          return
+        }
+        if (v3SteerCounts.size > 512) v3SteerCounts.clear()
+        v3SteerCounts.set(key, steered + 1)
+        agent.steer(buildTurnEndNudgeMessage(steered + 1, v3MaxSteers))
+        log('info', `v3: steered bounded continuation ${steered + 1}/${v3MaxSteers} (turn=${turn}; agent=${tag})`)
+      } catch (error) {
+        log('warn', `v3 marker steer suppressed: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    })
+  }
+
+  log('info', `active: replayAfter=${replayAfter} mode=${replayMode} reanchorAfter=${reanchorAfter} destructiveGuard=${destructiveGuard} cardAnswerReplay=${cardAnswerReplay}@${cardAnswerSimilarity} labelMap=${cardLabelMapping}@${cardLabelMapSimilarity} staleWriteHint=${staleWriteHint} readReplay=${readReplayMode}@${readReplayWindowMs} receiptCheck=${receiptCheck}(basis=decision.messages) createGuard=${createGuard}@${createGuardSimilarity}@${createGuardWindowMs}ms sideEffect=${sideEffectPolicy}@${sideEffectFoldWindowMs}ms declarationLint=${declarationLintEnabled} autoNudge=${autoNudgeEnabled} observe=${observeEnabled} v3=${v3Mode}@${v3MaxSteers} lintNudge=${lintAutoNudge}`)
+}
+
+// -- v3.0.0 helpers (PR#3 TURN_END protocol; WEDGE-CASE #301) -----------------
+
+const V3_SECTION_NAME = 'tool-ledger-guard:turn-end-protocol'
+// Between DELIVERABLE_FILE_REFERENCES (9000) and STRUCTURED_OUTPUT (9900) in
+// dsh-system-prompt SECTION_ORDERS; harness tail metadata (>=10000) untouched.
+const V3_SECTION_ORDER = 9500
+const V3_MARKER = '<<<TURN_END>>>'
+
+const V3_SECTION_TEXT = [
+  '### Turn-end protocol',
+  '- When you plan to END this turn without any further tool call, your reply MUST end with a final line containing exactly `<<<TURN_END>>>`.',
+  '- When you plan to call a tool, do NOT emit the marker.',
+  '- The marker is machine-readable, stripped before the user sees it, and only means "this turn is complete".',
+].join('\n')
+
+/** Steered continuation request for a clean stop that lacks the marker. */
+function buildTurnEndNudgeMessage(n, max) {
+  return `TURN_END protocol check (${n}/${max}): this turn stopped without a tool call and without the <<<TURN_END>>> marker. If your work is genuinely complete, re-send your closing statement and end it with exactly <<<TURN_END>>> on its own final line. If you still intend to act, proceed now with the tool call (short message + immediate call).`
+}
+
+/** Remove every marker occurrence from a complete text (block-end rewrite). */
+function stripMarkerAll(text) {
+  if (typeof text !== 'string' || text.indexOf(V3_MARKER) === -1) return text
+  return text.split(V3_MARKER).join('')
+}
+
+/**
+ * Wrap one stream: withhold text-delta tails that could form the marker
+ * across chunk boundaries, rewrite text block-ends from the original full
+ * text, and record marker/tool-call presence on `record`. All other chunks
+ * pass through untouched. The block-end text is authoritative (it contains
+ * everything the deltas carried), so a withheld tail is DISCARDED there,
+ * never appended twice.
+ */
+async function* wrapStreamForMarker(inner, record) {
+  const holds = new Map() // block index -> withheld tail (possible partial marker)
+  for await (const chunk of inner) {
+    if (chunk.type === 'tool-call-delta') {
+      record.hadToolCall = true
+      yield chunk
+    } else if (chunk.type === 'text-delta') {
+      let buffer = (holds.get(chunk.index) ?? '') + chunk.text
+      holds.delete(chunk.index)
+      let emit = ''
+      for (;;) {
+        const at = buffer.indexOf(V3_MARKER)
+        if (at === -1) break
+        emit += buffer.slice(0, at)
+        buffer = buffer.slice(at + V3_MARKER.length)
+        record.hadMarker = true
+      }
+      if (buffer.length > V3_MARKER.length - 1) {
+        emit += buffer.slice(0, buffer.length - (V3_MARKER.length - 1))
+        buffer = buffer.slice(buffer.length - (V3_MARKER.length - 1))
+      }
+      if (buffer) holds.set(chunk.index, buffer)
+      if (emit) yield { ...chunk, text: emit }
+    } else if (chunk.type === 'block-end' && chunk.block && chunk.block.type === 'text') {
+      holds.delete(chunk.index)
+      const full = typeof chunk.block.text === 'string' ? chunk.block.text : ''
+      const clean = stripMarkerAll(full)
+      if (clean !== full) record.hadMarker = true
+      yield { ...chunk, block: { ...chunk.block, text: clean } }
+    } else {
+      yield chunk
+    }
+  }
+  // Defensive flush: a malformed stream that never sent block-end still gets
+  // its withheld tail back (marker-stripped), after the loop, before return.
+  for (const [index, tail] of holds) {
+    if (tail) yield { type: 'text-delta', index, text: stripMarkerAll(tail) }
+  }
 }
 
 function agentTag(agent) {

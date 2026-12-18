@@ -474,3 +474,46 @@
 - 未做（挂账）: §3.1/3.3/3.4 译码层信号直通上层（组件A 通路断点）；§5 重试接管（底座自带重试仍叠加，未动）
 - §6 三问全可答: ①现场静默=第六种（生成侧 NOEMIT）②收尾标记完整（message 级 stream 两 store 全程在录）③原编号补发可行（wire 同 id 同签名，热修占位+重放护栏接住）
 - 处置: 本条即用户「当前模式符合朋友文档吗」的答案落档；随 #297 后 commit+push
+
+## #299 [统筹 2026-12-18] PR#1 CONCLUSION 复核 + PR#3 TURN_END 方案评审：判词半对半过强，压缩后探测其方案
+- PR#1（infraredsqy CONCLUSION.md，12-17 提，快照=案卷#281+TLG v2.1.13+0.3.0-rc.2）复核: 12-07「DSH 放大器」判词与热修考古一致，其 §3「合成占位」建议即已上线的 dsh-pairing-hotfix 形态；「尺子坏了」部分活体成立——本会话每轮都有回执+用户消息被反复报缺失（当轮刚送达的 checkpoint 消息也在列），机制吻合其 preStep 增量基准论；但「世界没歪」被 #296 推翻（NOEMIT 是尺子外的真事件，store 级真值表独立于插件基准）；「别重复 vs 原样重发」机制打架至今未解，立 v2.4 候选票（重放豁免信号）
+- PR#3（TECHNICAL-SOLUTION-TURN-END-MARKER.md，12-18 15:41 提，123 行 docs-only 零代码）评审: 核心=「回合是否完成」从负向推测（无 call 即答完）改成正向声明——条件标记（计划收手才发 `<<<TURN_END>>>`，计划动手不发），无标记无调用→注入一句「继续」同回合续走（复用 turn-stopping+agent.steer，即组件B 同款机制），N=3 有界放弃。站得住: ①对组件A 判词准确（干净流缺块非五伤形态恒报 healthy，#294/#296 已实证通路死）②杠杆选得准（伤害=故障×「无call当答完」，第二项在我们手里）③零故障叙事与 v2.3 文案哲学一致④信息灵通（引用 #296 真值表「块配平零例外」、assistant-stream 分发死路、deriveMessages 忽略空消息、pre-step 插话时钟、TLG_DISABLE 开关）
+- 推回/待核四条: ①「检测走不通」表述过强——declaration-lint 消息层对照活体逮 3+ 断裂，但属启发式有漏报（句号照断、短文照断在册），标记信号严格更优，正确定性是「启发式升级为协议信号」②「NOEMIT」命名让半步——模型未生成 vs 网关剥掉在客户端同形不可分，其方案妙在不需裁决此问题 ③模型遵从率是最大未知数（标记命中率必须实测，已列其验收）④落点需对照本机 DSH 版本核实（llm/stream 缝插件可达性、systemPrompt.section；其定位写的是 0.3.0-rc.2）；迁移=与 declaration-lint 二选一，lint 降级 observe-only
+- 处置: 文档本地留档 6v\dsh_repeat\TECHNICAL-SOLUTION-TURN-END-MARKER.md（PR#3 blob 8ccd398 全文 123 行，自 diff 原文落盘；git fetch 自 fork 因网络 GnuTLS -110 失败未走通）；用户计划=压缩后探测其方案（本机 seam 可达性 + TLG_DISABLE A/B + 遵从率实测）；CONCLUSION.md 仅评审未取档
+
+## #300 [统筹 2026-12-18] TLG_DISABLE=1 A/B 取消（用户拍板）：判读面太窄，不抵「越修越卡」观感风险
+- 决定: #296(3) 保留的开关与 #299 探测计划第 2 项（TLG_DISABLE=1 对照臂）不再执行；开关代码保留不动（随时可启用，属可检验中立性工具，非承诺要跑的实验）
+- 理由: OFF 臂护栏全撤→总轮次不可比，只能数「无声卡住」这类低频事件，短窗口测不出统计意义；等价活体证据已在手——#296 行为侧结论（短消息+调用前置后连续 7 次全出膛）+ declaration-tail 断裂 ×6+ 全被组件 B nudge 逮住，护栏有效性无需再证
+- 影响: 探测 PR#3 待核项收敛为三条——seam 可达性（llm/stream 包裹、systemPrompt.section、对照本机 DSH 实际版本）/ 模型遵从率实测（标记命中率）/ 迁移设计（与 declaration-lint 二选一不双重 steer）
+
+## #301 [探测 2026-12-18] PR#3 seam 可达性核验完成（cordis_inspect 只读实测）：四项全在，0.3.0-rc.3
+- 版本: Runtime.getVersion 实测=0.3.0-rc.3（本会话首次确认运行版本；其方案定位 0.3.0-rc.2，仅 +1 rc，API 面一致）
+- ① llm/stream waterfall 在: Event 'llm/stream' mode=waterfall，签名 `(this: LlmRuntime, options, next) => AsyncIterable<StreamChunk>`，next() 透传 adapter 流或自 yield chunks 短路；llm 服务描述原文 "interceptable via the llm/stream waterfall"
+- ② agent-loop 过滤底座在: LOOP 请求带进程内 markAgentLoopRequest 身份且深冻结（mutation throws），手建调用无标记；监听器对 options 只读不改写（方案零改写需求正合）；StreamChunk 七型含 tool-call-delta+finish(reason: stop/tool-calls/max-tokens/aborted/error)，块级检测可行
+- ③ systemPrompt.section() 在: `section(section: PromptSection): () => void`，PromptSection={name,order,text|fn,complete?,replacement?,retirement?}——其方案 API 一字不差；另有 context()/variable()/tools()/assemble() 注册面
+- ④ 工程要点（超出其文档）: (a) 剥标记准确卡点=waterfall 内 transform next() 流的 text-delta——AssistantStreamRecord 自源头失标记，store/UI 同净，不碰 tool-call-chunks 真值表信号 (b) 检测可完全在事件层做：'turn/end' 带 reason 七值（completed/aborted/blocked/error/max-tokens/interrupted/forked），'assistant/message' 自带 stream: AssistantStreamRecord[]（'tool-call-chunks' 记录类型在列=#296 真值表信号本体）——「completed 且无 TC 且无标记」事件层可判，waterfall 只需承担剥标记 (c) steer=组件B 本会话活体生效多次，无需另验
+- 分析结论: (1) 迁移=标记接 nudge 职能、lint 降级 observe-only，灰度=双信号影子对照若干轮再切，防双重 steer（pre-step 插话时钟会放出 Feature F 该折叠的重复）(2) 标记不免疫 NOEMIT——标记文本同样会被吞，但形态从「无声卡住」变「有界续走」（N=3 可见恢复），严格更优 (3) 遵从率协议=口头约定近似测：用户声明采用标记规则后跑 N≥20 个计划收手回合，统计两向命中（收手有标记|动手无标记）+ 标记自身 NOEMIT 吞失率
+- 方法: cordis_inspect 四查（Runtime.getVersion / Service.listService llm+systemPrompt / Event.listEvents llm/stream），全只读零改动；TLG_DISABLE 未动（A/B 已按 #300 取消）
+
+## #302 [施工 2026-12-18] v3.0.0 落地：TURN_END 正向声明协议（PR#3 采纳案），shadow 默认 + 有界 steer + 提交前剥标记
+- 采纳决定: 用户拍板「直接开 v3.0.0」；采纳范围=PR#3 方向（正向声明替代负向推测），修正两条——「检测走不通」判词不采纳（lint 活体存活仅降级 observe-only）、遵从率不靠假设而以 shadow 影子模式实测（shadow 本身即测量仪，无需另做实验）
+- 施工: plugin\index.js 2885→3057 行（+172）。① config schema +`v3Mode`(z.enum off|shadow|active，默认 shadow)+`v3MaxSteers`(3)；env TLG_V3 启动优先、非法值 console.warn 回落不炸启动 ② Seam 8（apply 内）: systemPrompt.section 注册协议段（name=tool-ledger-guard:turn-end-protocol，order=9500 落 SECTION_ORDERS 9000–9900 空档，dsh-system-prompt lib 实读）；ctx.on('llm/stream') waterfall 剥标记——text-delta 跨分片 holdback（marker 长 14，扣尾 13 字符防半截）+ text block-end 全文 stripMarkerAll 重写，冻结 options 零触碰，per-sessionId 记 hadMarker/hadToolCall；agent/turn-stopping 标记检测——有标记=合规收手记日志，无标记无调用=shadow 记「v3 shadow: clean stop WITHOUT marker」/active 发 buildTurnEndNudgeMessage steer（turn-keyed `sid@turn` N=3 有界，超界 stand down，steer 不可用降级 observe-only）③ helpers 区: V3_SECTION_NAME/ORDER(9500)/MARKER/V3_SECTION_TEXT + buildTurnEndNudgeMessage + stripMarkerAll + wrapStreamForMarker（async generator，防御性 flush）④ lint 降级: v3 非 off 时 lintAutoNudge=false，Seam 7 两处 lint 调用换参（复用既有 autoNudge=false observe-only 通路），单 steer 通道防双重 steer ⑤ 启动日志尾 +`v3=@max lintNudge=`；package.json 2.3.0→3.0.0 + description 追加 v3 段；README.md 35→46 行（v3 变更段 + 生效/采集说明 + 案卷链 #291–#302）
+- 施工插曲（活标本再添两例）: apply_patch README 首发成功后重发被拒（context 已变，护栏正确拒绝=无重复叠加）；本会话 declaration-tail 断裂持续，组件 B nudge 多次逮住补发
+- 验证: node --check SYNTAX OK（两跑一致）；结构计数 seam8=1（无双插）order=3 nudge=2 wrap=2 mode=12 lines=3057；目检 2607–2754 全块逻辑形状；README 全文复读 46 行无叠残；pkg md5 3b45c7d82913abecbc384aaadc055ff2
+- 生效条件: repo==install junction 同址，运行中 DSH 仍载旧模块——**重启后 v3 生效**，默认 shadow；重启日志见「v3: TURN_END protocol section registered」即激活
+- 遵从率采集（shadow 期）: grep `v3: marker-compliant stop`（合规）vs `v3 shadow: clean stop WITHOUT marker`（漏报，含 NOEMIT 吞标记形态），N≥20 干净收手回合后用户拍板 TLG_V3=active
+- 挂账: v2.4 候选票（重放豁免信号，#299）未动；PR#3 回评（两让步+三核实+两工程发现）稿在案卷未发
+
+## #303 [部署验证 2026-12-18] v3.0.0 上线翻车与复活全记：一次启动竞态 + inject 声明修复，协议段已入系统提示
+- 翻车: 用户 16:13 重启后 TLG 全护栏消失（零回执/零 nudge/observe 流日志不创建），Config 条目 status=inactive。诊断排除了磁盘侧全部嫌疑（junction 穿透可见 3.0.0、bundles/lockfile/patch 三处都在、裸 import 与 junction import 双路全过、schemastery 求值正常、loadProfileDirectory 本地复现 layers 含 TLG 且 skippedBundles 为空）——组装层无罪，死点在 daemon 启动挂载的一次性故障，被 loadProfileDirectory 的静默 skip（skippedBundles 只进列表不阻断启动）吞掉
+- 翻车: 用户 16:13 重启后 TLG 全护栏消失（零回执/零 nudge/observe 流日志不创建），Config 条目 status=inactive。诊断排除了磁盘侧全部嫌疑（junction 穿透可见 3.0.0、bundles/lockfile/patch 三处都在、裸 import 与 junction import 双路全过、schemastery 求值正常、loadProfileDirectory 本地复现 layers 含 TLG 且 skippedBundles 为空）——组装层无罪，死点在 daemon 启动挂载的一次性故障，被 loadProfileDirectory 的静默 skip（skippedBundles 只进列表不阻断启动）吞掉
+- 判定工具链: Config.listConfigs 的 status 语义自源码实锤（dsh-cordis-host-runner liveConfig：fiber 缺失/uid null/disabled → inactive）；判定锚=会话投影缓存 systemSections（TLG 死时无 9500 协议段，活时 committed hits=1）；观察载体=每轮回执横幅（coveredByHotfix 消失=护栏死的活体信号）
+- 复活: touch profile cordis.patch.yml 触发 patchReload:"live" 重新组装——status 立即翻 schema（Config 投影含 v3Mode/v3MaxSteers），回执横幅全面回归
+- 修复: section 注册未生效的第二段问题（挂载后 systemSections 仍无协议段）→ 根因=插件 fiber 的 optional 服务访问不可达，补两条——①profile patch 给 TLG 条目声明 `inject: ['systemPrompt']`（服务经硬依赖注入）②apply 里注释留档。生效标志三连：协议段直接出现在会话上下文（system-reminder 可见）+ committed systemSections hits=1（seq 4928→4937 推进中）+ node --check SYNTAX OK
+- 施工插曲: profile patch 编辑一次误删 ui-theme 条目（old_string 锚定错误），下一 edit 补回（167 行终态：六原条目+TLG inject 条目+ui-theme 全齐）；本会话 NOEMIT 断裂持续但全部被护栏接住——诊断期间的补发/重放/receipt 全程按设计工作
+- 遗留: 16:13 启动竞态的确切报错仍在 daemon stdout（未捕获），备查不阻塞；shadow 期遵从率采集正式开始（协议段已在系统提示内）；sync-commit 前 message 需更新（挂 #299–#303 + v3.0.0）
+
+## #304 [备忘 2026-12-18] shadow 采集期检查协议（压缩前落档）
+- 用法: 用户正常使用，任意时刻说「检查下」→ 我对账 v3 shadow 数据并汇报；N≥20 干净收手回合后用户拍板 TLG_V3=active（env 设置后重启生效）
+- 已知坑: ①启动竞态可复发（症状=回执横幅消失），解法=touch profiles/web/cordis.patch.yml 触发 live patchReload ②v3 shadow 日志走 daemon stdout（rc.3 不落文件），「检查下」的数据源待定——或请用户复制终端输出，或给插件补 JSONL 落盘（仿 appendStreamLog 加 tool-ledger-guard-v3.log，改后需重挂载），首次检查时现场定 ③sync-commit 前改硬编码 message（挂 #299–#303 + v3.0.0）
+- 本会话状态: 上下文约 46%，用户拟压缩；压缩后凭本条+#303+#301 恢复现场。v3 部署后本会话 NOEMIT 断裂仍发生（v3 不治断裂只逮断裂），全部被回执/补发/重放接住——协议段的减速效果待 shadow 数据说话
