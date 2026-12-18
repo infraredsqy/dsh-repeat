@@ -76,6 +76,16 @@ export function createGuardState() {
      * Entries are cleared when the gap becomes visible or gets repaired.
      */
     gapAging: new WeakMap(),
+    /**
+     * v3.3.0 fallback continuation — sessionId -> { turn, step } of the loop
+     * step whose request is about to stream, recorded at agent/pre-step so
+     * the llm/stream wrapper can budget per turn and dedupe per step.
+     */
+    loopSteps: new Map(),
+    /** v3.3.0 fallback — `${sessionId}@${turn}` -> injections made this turn. */
+    fallbackCounts: new Map(),
+    /** v3.3.0 fallback — `${sessionId}@${turn}@${step}` steps already judged. */
+    fallbackSteps: new Set(),
   }
 }
 

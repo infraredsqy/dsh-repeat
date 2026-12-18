@@ -71,6 +71,19 @@ export function stubCtx(cwd = process.cwd()) {
     },
     // Mirrors WorkingDirectoryService.get(session): per-session absolute dir.
     workingDirectory: { get: () => cwd },
+    // v3.3.0 — minimal tools-registry stand-in: records registrations so the
+    // fallback suites can assert the recovery tool's definition; additive and
+    // inert for every other suite.
+    tools: {
+      registered: [],
+      register(definition) {
+        this.registered.push(definition)
+        return () => {
+          const at = this.registered.indexOf(definition)
+          if (at !== -1) this.registered.splice(at, 1)
+        }
+      },
+    },
   }
 }
 

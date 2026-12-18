@@ -98,6 +98,7 @@
  */
 
 import { join as pathJoin } from 'node:path'
+import { isAgentLoopRequest } from '@deepseek-ai/dsh-llm'
 
 import {
   canonicalizeArguments,
@@ -143,6 +144,11 @@ import {
   lintDeclarationTail,
   lintDeclarationTailFromMessages,
 } from './lib/declaration-lint.js'
+import {
+  RECOVERY_TOOL_NAME,
+  buildRecoveryToolDefinition,
+  wrapStreamForFallback,
+} from './lib/fallback-continue.js'
 
 export const name = 'tool-ledger-guard'
 
@@ -323,6 +329,12 @@ export function apply(ctx, config) {
   const v3MaxSteers = Number.isInteger(cfg.v3MaxSteers) && cfg.v3MaxSteers >= 1 ? cfg.v3MaxSteers : 3
   const lintAutoNudge = v3Mode === 'off' ? autoNudgeEnabled : false
 
+  // v3.3.0 — incomplete-output fallback continuation switches (default on).
+  const fallbackContinue = cfg.fallbackContinue !== false
+  const fallbackMaxPerTurn = Number.isInteger(cfg.fallbackMaxPerTurn) && cfg.fallbackMaxPerTurn >= 1
+    ? cfg.fallbackMaxPerTurn
+    : 3
+
   // Fail-loud validation (mirrors repeat-tool-reminder's contract).
   if (!Number.isInteger(replayAfter) || replayAfter < 2) {
     throw new Error(`tool-ledger-guard: invalid replayAfter ${replayAfter} — must be an integer >= 2`)
@@ -405,6 +417,7 @@ export function apply(ctx, config) {
     'wait_agent', 'job_output', 'job_list', 'job_kill',
     'terminal_read', 'terminal_send', 'terminal_signal',
     'user_terminal_read', 'ask_user_question',
+    RECOVERY_TOOL_NAME, // v3.3.0: the recovery call's repeat is the protocol working, never a replay candidate
   ])
   const fingerprintPatterns = WildcardArray(fingerprintTools, null)
   const cardPatterns = WildcardArray(cardTools, null)
@@ -420,6 +433,28 @@ export function apply(ctx, config) {
       ctx.logger?.[level]?.(`[tool-ledger-guard] ${message}`)
     } catch {
       /* logging must never break the guarded call */
+    }
+  }
+
+  if (cfg.fallbackMaxPerTurn !== undefined
+    && (!Number.isInteger(cfg.fallbackMaxPerTurn) || cfg.fallbackMaxPerTurn < 1)) {
+    log('warn', `fallbackMaxPerTurn "${cfg.fallbackMaxPerTurn}" invalid — falling back to ${fallbackMaxPerTurn} (must be an integer >= 1)`)
+  }
+
+  // v3.3.0 — register the dedicated recovery tool for the fallback
+  // continuation. It must be declared in EVERY request's tool list (that is
+  // the injection gate), which a registration here, in the plugin's scope,
+  // guarantees. Fail-soft: an unavailable tools service or a name conflict
+  // disables the fallback (injection is gated on the declaration anyway) —
+  // a loud operator warning instead of a broken harness boot.
+  let fallbackToolReady = false
+  if (fallbackContinue) {
+    try {
+      if (typeof ctx.tools?.register !== 'function') throw new Error('ctx.tools.register unavailable')
+      ctx.tools.register(buildRecoveryToolDefinition())
+      fallbackToolReady = true
+    } catch (error) {
+      log('warn', `fallback continuation disabled: recovery tool registration failed (${error instanceof Error ? error.message : String(error)})`)
     }
   }
 
@@ -1114,7 +1149,15 @@ export function apply(ctx, config) {
   //     zero gaps (the 2026-12-07 lesson — the porting session saw zero
   //     receipts and nobody could tell "all quiet" from "the checker is
   //     dead"); the model context stays untouched in every case.
-  ctx.on('agent/pre-step', async ({ agent, messages, signal }, next) => {
+  ctx.on('agent/pre-step', async ({ agent, messages, signal, turn, step }, next) => {
+    // v3.3.0 fallback continuation — pin the loop position of the step whose
+    // request is about to stream, keyed like the llm/stream wrapper reads it
+    // (String(session.id) === String(options.sessionId)). Pure bookkeeping:
+    // one Map.set per step, never model-visible.
+    if (agent?.session?.id !== undefined) {
+      if (state.loopSteps.size > 512) state.loopSteps.clear()
+      state.loopSteps.set(String(agent.session.id), { turn, step })
+    }
     if (messages !== undefined && agent !== undefined
       && messages.some(message => message?.source?.kind === 'user')) {
       state.chains.delete(agent)
@@ -1363,7 +1406,35 @@ export function apply(ctx, config) {
     })
   }
 
-  log('info', `active: replayAfter=${replayAfter} mode=${replayMode} reanchorAfter=${reanchorAfter} destructiveGuard=${destructiveGuard} cardAnswerReplay=${cardAnswerReplay}@${cardAnswerSimilarity} labelMap=${cardLabelMapping}@${cardLabelMapSimilarity} staleWriteHint=${staleWriteHint} readReplay=${readReplayMode}@${readReplayWindowMs} receiptCheck=${receiptCheck}(basis=full-visible-view; operator-side watch; in-context repair removed — v3.2.0 P0) createGuard=${createGuard}@${createGuardSimilarity}@${createGuardWindowMs}ms sideEffect=${sideEffectPolicy}@${sideEffectFoldWindowMs}ms declarationLint=${declarationLintEnabled} autoNudge=${autoNudgeEnabled} observe=${observeEnabled} v3=${v3Mode}@${v3MaxSteers} lintNudge=${lintAutoNudge}`)
+  // -- Seam 9 (v3.3.0): incomplete-output fallback continuation --------------
+  // Roadmap 第三解 (docs/CLEAN-VIEW-ROADMAP.md): a loop step DSH finally
+  // hands over clearly incomplete gets ONE synthesized `turn_continue` call
+  // appended to its model output stream — BEFORE the loop commits the
+  // assistant message — so DSH executes it as a real model action and the
+  // fixed protocol result reaches the model in the next request. The
+  // original output is passed through untouched; the injection is appended
+  // after it and stays identifiable (tool name, `tlg-continue-` call-id
+  // prefix, `[tlg-continue-turn]` result marker, this operator log).
+  //
+  // This listener is registered LAST on `llm/stream` ON PURPOSE: cordis
+  // waterfall order makes the first-registered listener the outermost
+  // wrapper, so registering after the v3 marker stripper puts THIS wrapper
+  // closest to the adapter — it must judge the RAW text (the marker is
+  // still present here) and let its synthetic chunks flow outward through
+  // the stripper into the loop's durable record.
+  if (fallbackContinue && fallbackToolReady) {
+    ctx.on('llm/stream', (options, next) => wrapStreamForFallback(next(), {
+      state,
+      log,
+      isLoopRequest: isAgentLoopRequest(options),
+      sessionId: options?.sessionId ? String(options.sessionId) : null,
+      signal: options?.signal,
+      declaredTools: Array.isArray(options?.tools) ? options.tools.map(tool => tool?.name) : [],
+      maxPerTurn: fallbackMaxPerTurn,
+    }))
+  }
+
+  log('info', `active: replayAfter=${replayAfter} mode=${replayMode} reanchorAfter=${reanchorAfter} destructiveGuard=${destructiveGuard} cardAnswerReplay=${cardAnswerReplay}@${cardAnswerSimilarity} labelMap=${cardLabelMapping}@${cardLabelMapSimilarity} staleWriteHint=${staleWriteHint} readReplay=${readReplayMode}@${readReplayWindowMs} receiptCheck=${receiptCheck}(basis=full-visible-view; operator-side watch; in-context repair removed — v3.2.0 P0) createGuard=${createGuard}@${createGuardSimilarity}@${createGuardWindowMs}ms sideEffect=${sideEffectPolicy}@${sideEffectFoldWindowMs}ms declarationLint=${declarationLintEnabled} autoNudge=${autoNudgeEnabled} observe=${observeEnabled} v3=${v3Mode}@${v3MaxSteers} lintNudge=${lintAutoNudge} fallback=${fallbackContinue && fallbackToolReady}@${fallbackMaxPerTurn}/turn`)
 }
 
 function StringArray(value, fallback) {
@@ -1425,3 +1496,9 @@ export {
   observeAssistantStreamFrame, lintDeclarationTail, countAssistantToolCalls,
   lastAssistantTail, lintDeclarationTailFromMessages,
 } from './lib/declaration-lint.js'
+export { V3_TURN_END_MARKER } from './lib/turn-end.js'
+export {
+  RECOVERY_TOOL_NAME, RECOVERY_CALL_ID_PREFIX, RECOVERY_RESULT_MARKER,
+  RECOVERY_TOOL_DESCRIPTION, recoveryProtocolText, buildRecoveryToolDefinition,
+  judgeStepClosure, synthesizeRecoveryCall, wrapStreamForFallback,
+} from './lib/fallback-continue.js'

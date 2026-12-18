@@ -8,6 +8,7 @@ DSH（DeepSeek Harness）profile 级插件：按 agent 记录每一次工具调�
 - **同签名重放**：对缺失结果体重发「参数完全一致」的调用时返回缓存结果（`replayed: NOT re-executed` + freshness verified），副作用绝不二次执行；读类工具另有窗口路径（A-B-A 形态也回放，写类/变更类硬排除）。
 - **宣告尾检查**：assistant 消息以「宣告」收尾却无 tool_use 发射时，turn-stopping 检出并可 steer 提醒补发（限频）。
 - **TURN_END 回合收尾协议**：系统提示常驻协议段教模型「计划收手才发 `<<<TURN_END>>>`，计划动手不发」；llm/stream waterfall 剥除标记，shadow 模式只记遵从率，active 模式发有界续走 steer。
+- **残缺续走（第三解，兼容 hack）**：步收口明确残缺（无调用无 END／声称调用但装配无调用／max-tokens 截断且无调用增量）时，向模型输出流尾合成一次专用恢复工具 `turn_continue` 的调用——DSH 按真实模型动作执行它，固定的三层协议文案（未以 END 收尾／完成就单独一行打印 END／还需工具就直接发出、可批量）随下一请求回到模型；原输出原样保留，注入凭工具名、`tlg-continue-` call id 前缀、`[tlg-continue-turn]` 结果短标记与操作者日志识别；按回合计注入（默认上限 3），耗尽后回合以 DSH 错误收场交操作者。真实 rc.3 上的端到端回路待隔离测试台节点验收。
 - **其他护栏**：变更指纹、卡片幂等、已答卡片变体回放（选项标签模糊映射）、破坏性近重复拦截、create 近重复、re-anchor 升级、stale-write 回读提示。
 
 ## 操作者侧信号（模型上下文零叙事）
@@ -17,6 +18,7 @@ DSH（DeepSeek Harness）profile 级插件：按 agent 记录每一次工具调�
 1. **缺口日志**：完整可见视图确缺已结算结果时，记一条 `settlement gap detected` warn（每个缺口只记一次）。
 2. **老化告警**：同一缺口连续 `ESCALATION_AGING_LIMIT`（默认 3）步未愈合时，升级一条 `operator alert`，仍只在操作者侧。
 3. **re-anchor 信号**：同签名重放连续超过 `reanchorAfter`（默认 4）次仍重复时，记一条 `re-anchor signal` 提示操作者；模型继续经 `replayed` 横幅拿到真实结果，上下文不动。
+4. **fallback 日志**：残缺续走每次注入记一条 `fallback: injected …` warn（含工具名、call id、步位置与本回合计数）；预算耗尽记一条 `fallback budget exhausted` warn，并把回合以 DSH 错误收场（`agent/error` + `turn/end` error 原因），对操作者可见。
 
 回执数据结构仅存于操作者侧（日志与监控之用），不进模型上下文。
 

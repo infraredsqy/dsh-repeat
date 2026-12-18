@@ -22,6 +22,9 @@ export const Config = z.object({
     'wait_agent', 'job_output', 'job_list', 'job_kill',
     'terminal_read', 'terminal_send', 'terminal_signal',
     'user_terminal_read', 'ask_user_question',
+    // v3.3.0 — the dedicated recovery tool: its repeat IS the protocol at
+    // work; a cached answer must never stand in for the fixed result text.
+    'turn_continue',
   ]),
   /** Wildcard tool-name patterns that get an on-disk fingerprint appended. */
   fingerprintTools: z.array(z.string()).default([
@@ -246,4 +249,19 @@ export const Config = z.object({
   createGuardSimilarity: z.number().default(0.35),
   /** Window (ms) in which a prior similar creation counts for the create guard. */
   createGuardWindowMs: z.number().default(600000),
+  /**
+   * v3.3.0 — incomplete-output fallback continuation (第三解, docs/
+   * CLEAN-VIEW-ROADMAP.md). true: a loop step that closes clearly incomplete
+   * (no tool call and no turn-end marker; finish claiming calls with none
+   * assembled; max-token truncation without tool-call deltas) gets ONE
+   * synthesized `turn_continue` call appended to its output stream, DSH
+   * executes it, and the fixed protocol result steers the next attempt.
+   * Per-turn injection budget: fallbackMaxPerTurn; exhausted ⇒ the next
+   * incomplete step ends the turn with a DSH-visible error. false disables
+   * judgment and injection entirely (the recovery tool stays registered but
+   * inert).
+   */
+  fallbackContinue: z.boolean().default(true),
+  /** v3.3.0 — fallback injections allowed per turn before the error terminal. */
+  fallbackMaxPerTurn: z.number().default(3),
 })

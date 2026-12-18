@@ -17,6 +17,7 @@ node tests/c41-pairing-safety.mjs    # C41 配对安全断言组
 node tests/hotfix-verify.test.mjs    # hotfix 占位合成对抗性用例
 node tests/declaration-lint.test.mjs # 宣告尾检查用例
 node tests/session-legality.test.mjs # 会话合法性：真实 vendored DSH 校验/恢复/分叉不变量
+node tests/fallback-continue.test.mjs # v3.3.0 残缺续走：三类残缺判定、回合预算、恢复工具与流式契约
 ```
 
 本页是全仓唯一测试入口。`tests/` 其余脚本为一次性探针：`tests/debug-*.mjs` 调试、`tests/repro_demo.mjs` 病灶 A/B 演示、`tests/calibration_check.mjs` 相似度标定。

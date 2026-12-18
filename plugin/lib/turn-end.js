@@ -4,7 +4,9 @@ export const V3_SECTION_NAME = 'tool-ledger-guard:turn-end-protocol'
 // Between DELIVERABLE_FILE_REFERENCES (9000) and STRUCTURED_OUTPUT (9900) in
 // dsh-system-prompt SECTION_ORDERS; harness tail metadata (>=10000) untouched.
 export const V3_SECTION_ORDER = 9500
-const V3_MARKER = '<<<TURN_END>>>'
+/** The machine-readable closing marker; also the END the fallback module judges. */
+export const V3_TURN_END_MARKER = '<<<TURN_END>>>'
+const V3_MARKER = V3_TURN_END_MARKER
 
 export const V3_SECTION_TEXT = [
   '### Turn-end protocol',
