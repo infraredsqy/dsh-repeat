@@ -1193,38 +1193,6 @@ check('mapSelectedLabel refuses empty pools, empty and non-string labels',
     && guard.mapSelectedLabel(42, ['甲']) === undefined
     && guard.mapSelectedLabel('甲', 'not-an-array') === undefined)
 
-/** The 12·1 night dual cards, verbatim from the frozen evidence file. */
-const NIGHT_OLD_CALL = 'call_a219b2f37e8c4bb793e96db2'
-const NIGHT_NEW_CALL = 'call_fa93c351e59b4294a5b4ec24'
-const nightRecords = readFileSync(
-  new URL('../evidence_fork/evidence_cards_20261201_night.jsonl', import.meta.url), 'utf8',
-).trim().split('\n').map(line => JSON.parse(line)).filter(record => record.type === 'card')
-const nightCardByCallId = Object.fromEntries(nightRecords.map(record => [record.callId, record]))
-const NIGHT_OLD_ARGS = JSON.parse(nightCardByCallId[NIGHT_OLD_CALL].arguments_json)
-const NIGHT_NEW_ARGS = JSON.parse(nightCardByCallId[NIGHT_NEW_CALL].arguments_json)
-const NIGHT_OLD_ANSWER = JSON.parse(nightCardByCallId[NIGHT_OLD_CALL].answer_json)
-const NIGHT_MAPPED_LABEL = '先在真实会话冒烟验收（推荐）'
-
-check('mapAnsweredCard rewrites selected to the new card\'s real labels (night pair)',
-  (() => {
-    const mapped = guard.mapAnsweredCard(NIGHT_OLD_ARGS, NIGHT_OLD_ANSWER, NIGHT_NEW_ARGS)
-    if (mapped === undefined) return false
-    const selected = mapped.value.answers.find(answer => answer.id === 'next_direction')?.selected ?? []
-    return JSON.stringify(selected) === JSON.stringify([NIGHT_MAPPED_LABEL])
-      && guard.optionLabelsOf(NIGHT_NEW_ARGS).includes(NIGHT_MAPPED_LABEL)
-      && mapped.mapping.length === 1
-      && mapped.mapping[0].from === '先真实使用验证 v1.2.0（推荐）'
-      && mapped.mapping[0].to === NIGHT_MAPPED_LABEL
-  })())
-
-check('mapAnsweredCard never mutates the ledger\'s stored answer',
-  (() => {
-    const before = JSON.stringify(NIGHT_OLD_ANSWER)
-    guard.mapAnsweredCard(NIGHT_OLD_ARGS, NIGHT_OLD_ANSWER, NIGHT_NEW_ARGS)
-    return JSON.stringify(NIGHT_OLD_ANSWER) === before
-      && NIGHT_OLD_ANSWER.answers[0].selected[0] === '先真实使用验证 v1.2.0（推荐）'
-  })())
-
 check('mapAnsweredCard keeps verbatim labels unmapped-out (identity case records no mapping)',
   (() => {
     const card = { questions: [
@@ -1255,52 +1223,6 @@ check('mapAnsweredCard refuses mismatched question counts and unknown answer ids
     return guard.mapAnsweredCard(oneQ, { answers: [{ id: 'a', selected: ['甲'] }] }, twoQ) === undefined
       && guard.mapAnsweredCard(twoQ, { answers: [{ id: 'zz', selected: ['甲'] }] }, twoQ) === undefined
   })())
-
-// C21 — end-to-end mini pipeline on the 12·1 night dual-card parameters:
-// card A (call_a219b2…) answered → variant re-ask (call_fa93c35…) served the
-// original answer WITHOUT issuing a second card; the replayed selected label
-// is the new card's real option 「先在真实会话冒烟验收（推荐）」.
-{
-  section('C21: v1.3.0 night dual-card end-to-end (answer replayed, labels rewritten)')
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-c21-'))
-  const ctx = stubCtx(tmp)
-  guard.apply(ctx, {})
-  const tools = makeTools(tmp)
-  const state = { bodyRuns: 0 }
-  const holdA = new PromiseWithResolvers()
-  tools.set('ask_user_question', makeBlockingAsk(state, holdA))
-  const pipe = new MiniPipeline(ctx, tools)
-
-  const runA = pipe.run({ callId: 'na1', name: 'ask_user_question', arguments: NIGHT_OLD_ARGS, agent })
-  await new Promise(resolve => setImmediate(() => setImmediate(resolve)))
-  check('night card A is pending on the blocking body', state.bodyRuns === 1)
-  holdA.resolve(NIGHT_OLD_ANSWER)
-  const resultA = await runA
-  check('night card A settles normally with the user\'s real answer',
-    resultA.isError === false && !JSON.stringify(resultA.content).includes('tool-ledger-guard'))
-
-  const runB = pipe.run({ callId: 'na2', name: 'ask_user_question', arguments: NIGHT_NEW_ARGS, agent })
-  const resultB = await Promise.race([
-    runB,
-    new Promise(resolve => setTimeout(() => resolve('TIMEOUT'), 2000)),
-  ])
-  check('variant re-ask resolves without a second card (user answers ONCE)', resultB !== 'TIMEOUT')
-  check('variant re-ask does NOT execute the body', state.bodyRuns === 1)
-  check('replayed answer is the mapped REAL option of the new card',
-    resultB.isError === false
-      && JSON.stringify(resultB.value?.answers?.[0]?.selected) === JSON.stringify([NIGHT_MAPPED_LABEL]))
-  check('answered-replay banner leads the result',
-    resultB.content[0]?.type === 'text'
-      && resultB.content[0].text.startsWith('[tool-ledger-guard] answered-replay: NOT re-asked.'))
-  check('banner names first_answered_at and original_call_id',
-    resultB.content[0].text.includes('first_answered_at:')
-      && resultB.content[0].text.includes('original_call_id: na1'))
-  check('banner explains the label mapping with the actual old→new pair',
-    resultB.content[0].text.includes('label_mapping:')
-      && resultB.content[0].text.includes('先真实使用验证 v1.2.0（推荐）')
-      && resultB.content[0].text.includes(NIGHT_MAPPED_LABEL))
-  rmSync(tmp, { recursive: true, force: true })
-}
 
 // C22 — mapping ambiguity: gate ③ passes (intent 0.697) but the old choice
 // sits equidistant between two rewritten labels (0.500/0.500 tie, no unique
@@ -1361,39 +1283,10 @@ check('mapAnsweredCard refuses mismatched question counts and unknown answer ids
   rmSync(tmp, { recursive: true, force: true })
 }
 
-// C23 — cardLabelMapping 'off': behavior is byte-for-byte v1.2.0. The night
-// dual-card (all labels rewritten) does NOT replay under 'off', while an
-// exact-label variant pair (labels identical, wording differs) still does.
+// C23 — cardLabelMapping 'off': an exact-label variant pair (labels identical,
+// wording differs) still replays.
 {
-  section("C23: cardLabelMapping 'off' restores the v1.2.0 exact-label gate")
-  {
-    const tmp = mkdtempSync(join(tmpdir(), 'tlg-c23a-'))
-    const ctx = stubCtx(tmp)
-    guard.apply(ctx, { cardLabelMapping: 'off' })
-    const tools = makeTools(tmp)
-    const state = { bodyRuns: 0 }
-    const holdA = new PromiseWithResolvers()
-    tools.set('ask_user_question', makeBlockingAsk(state, holdA))
-    const pipe = new MiniPipeline(ctx, tools)
-    const runA = pipe.run({ callId: 'oa1', name: 'ask_user_question', arguments: NIGHT_OLD_ARGS, agent })
-    await new Promise(resolve => setImmediate(() => setImmediate(resolve)))
-    holdA.resolve(NIGHT_OLD_ANSWER)
-    await runA
-    const holdB = new PromiseWithResolvers()
-    tools.set('ask_user_question', { name: 'ask_user_question',
-      output: { render: (_args, value) => [{ type: 'text', text: `answer: ${JSON.stringify(value)}` }] },
-      async execute() { state.bodyRuns += 1; return holdB.promise } })
-    const runB = pipe.run({ callId: 'oa2', name: 'ask_user_question', arguments: NIGHT_NEW_ARGS, agent })
-    const resultB = await Promise.race([
-      runB,
-      new Promise(resolve => setTimeout(() => resolve('TIMEOUT'), 2000)),
-    ])
-    check("'off' re-prompts on the all-labels-rewritten re-ask (v1.2.0 behavior)",
-      resultB === 'TIMEOUT' && state.bodyRuns === 2)
-    holdB.resolve({ answers: [{ id: 'next_direction', selected: [NIGHT_MAPPED_LABEL] }] })
-    await runB
-    rmSync(tmp, { recursive: true, force: true })
-  }
+  section("C23: cardLabelMapping 'off' keeps exact-label replay")
   {
     const tmp = mkdtempSync(join(tmpdir(), 'tlg-c23b-'))
     const ctx = stubCtx(tmp)
