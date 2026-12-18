@@ -517,3 +517,9 @@
 - 用法: 用户正常使用，任意时刻说「检查下」→ 我对账 v3 shadow 数据并汇报；N≥20 干净收手回合后用户拍板 TLG_V3=active（env 设置后重启生效）
 - 已知坑: ①启动竞态可复发（症状=回执横幅消失），解法=touch profiles/web/cordis.patch.yml 触发 live patchReload ②v3 shadow 日志走 daemon stdout（rc.3 不落文件），「检查下」的数据源待定——或请用户复制终端输出，或给插件补 JSONL 落盘（仿 appendStreamLog 加 tool-ledger-guard-v3.log，改后需重挂载），首次检查时现场定 ③sync-commit 前改硬编码 message（挂 #299–#303 + v3.0.0）
 - 本会话状态: 上下文约 46%，用户拟压缩；压缩后凭本条+#303+#301 恢复现场。v3 部署后本会话 NOEMIT 断裂仍发生（v3 不治断裂只逮断裂），全部被回执/补发/重放接住——协议段的减速效果待 shadow 数据说话
+
+## #305 [统筹 2026-12-18] 大肥鱼质询「不退役三论据」证据附录入仓 + push
+- PRE: 用户转述 infraredsqy 质询——要求对「v3 部署后 NOEMIT 并没有消失…退役=静默分叉」出示实录证据，附上后 push
+- 三论据证据锚: ①v3 后 NOEMIT 未消失=案卷 L456 按日率(12/18=83% 恰为部署日)+L460 活体6次+L468 施工断裂×3+L495 标记不免疫但形态严格更优+本 push 会话标本(宣告定向提取后该轮窗口零结算且其后各回执无条目，换签名补发 call_faf918ae settled 09:32:29Z；另本会话 09:33-09:34Z 两连：幂等追加宣告与案卷尾读宣告各自连续两回执零结算，write 参照 call_4655a6e9 一轮即达——非快照滞后量级) ②护栏此刻仍在接活=本会话回执链 10+ 条全带 call id+时间戳(4 user msg 正文迟到 msg 01d40264/c70bc515/6563045c/626023d0；3 调用正文迟到 call_9ef61aa8/call_52a5fe7b/call_82e94bbc settled 09:23:12-09:23:20Z；sync 首跑 Permission denied 与 ReadOnly 修复→commit 15d5b7e 均由迟到正文揭示)，v3 协议段每轮在场([tlg-declaration-notice]) ③shadow 未对账=磁盘实测 tool-ledger-guard-stream.log 不存在(09:29Z，rc.3 shadow 只走 daemon stdout #304 已记)，N≥20 协议零回合
+- 诚实注记: 回执快照与调用结算存在竞态，「宣告后窗口零结算」内含删失；真值裁决需 store 级 stream 真值表(#296 口径 EMIT⟺tool-call-chunks)，客户端内不可分——证据文档只报可观察量
+- 处置: docs/RETIRE-VETO-EVIDENCE-20261218.md 入仓(源 6v\dsh_repeat\ 同名 md5 a25ca1c3c404424e37f703b2fc53c33a 46L，call_4655a6e9 settled 09:33:56Z)+本条目
