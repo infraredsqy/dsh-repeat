@@ -466,3 +466,11 @@
 - 证据链: edit#1 fingerprint 2879行(+7)、edit#2 fingerprint 2885行(+6)、两轮 node --check 均 SYNTAX OK；`result-delivery channel is wedged` Select-String 计数=0；repo md5 8B3B2315D488FB59F2C887D82ADAA8C0 == install md5（junction 确证，live=repo 无需拷贝）；package.json 2.2.1→2.3.0 + description 追加 v2.3 摘要
 - A/B 用法: 用户 `$env:TLG_DISABLE='1'` 后重启 DSH = 纯透传（无回执/无nudge/无observe 写）；unset 或 =0 恢复护栏。GUI 停用插件的替代路径仍有效但需审批（当前审批禁用故走 env）
 - 施工期间活标本: 本会话 declaration-tail 断裂 ×3 全被组件B nudge 逮住补发；同签名重放护栏全程按设计（replay: NOT re-executed + freshness verified）——#296 行为结论在施工会话自身再次成立
+
+## #298 [统筹 2026-12-18] SEND-SIDE-20261217（朋友文档·第三份）符合性核对：方法层全对齐，现场=文档未列的第六种静默
+- 文档: SEND-SIDE-20261217.md（sha256 30cee631a8c4354949053c2605017a588dbc20602d8aee331b6c6bd962f287c1，6892 字节 158 行，附件存证 ~/.dsh/attachments/v1/files/30/…；本地留档 6v\dsh_repeat\SEND-SIDE-20261217.md）——Feature G 五静默分类器的原始出处（index.js 注释 `silence family 2.1/2.5` 即引其 §2 编号；「第三份」，前提=重复侧 Feature F 已落地）
+- 方法层六项全符: §4.2 原编号原签名补发→同签名重放护栏（本会话缺体 read/grep 全靠 replayed: NOT re-executed 取回）；§4.3 宁折叠不双执行→副作用折叠（重复 gh-push 被折叠未二次推送）；§4.1 按「可能已执行」处理→回执 "really happened" 口径 + outcome markers 判成败；§2 五静默→组件A 分类器；§0/§3 不靠超时秒判→turn-stopping 宣告尾 lint（本会话逮 3 断裂）；§3.2 块闭合抓「宣布了但没做」→#296 真值表（文本块 vs stream tool-call-chunks，两 store 零例外）
+- 诊断层超出文档: §2 五种静默全为传输/网关侧假设（2.3 预判「TC 块开了未闭合」）；#296 帧级实证=stream 零 tool-call-chunks（TC 块从未开启）、wire 全程健康、发送侧录制无一丢失——现场是生成侧第六种（NOEMIT），五格无座位。文档方法论原封适用：检测仍 §3.2 块闭合、处置仍 §4 幂等补发，变的只是静默的住址
+- 未做（挂账）: §3.1/3.3/3.4 译码层信号直通上层（组件A 通路断点）；§5 重试接管（底座自带重试仍叠加，未动）
+- §6 三问全可答: ①现场静默=第六种（生成侧 NOEMIT）②收尾标记完整（message 级 stream 两 store 全程在录）③原编号补发可行（wire 同 id 同签名，热修占位+重放护栏接住）
+- 处置: 本条即用户「当前模式符合朋友文档吗」的答案落档；随 #297 后 commit+push
