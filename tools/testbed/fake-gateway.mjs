@@ -1,0 +1,444 @@
+#!/usr/bin/env node
+/**
+ * fake-gateway — testbed 确定性故障注入网关（OpenAI 兼容 SSE 反向代理）。
+ *
+ * 只监听回环地址，上游是本测试台的假模型。DSH → 网关 → 模型，两端留痕，
+ * 每个 /chat/completions POST 记录五个文件 + 一行索引摘要：
+ *   gw-req-NNN-dsh-sent.json    DSH 发来的请求体（原样存档）
+ *   gw-req-NNN-forwarded.json   网关实际转发给模型的请求体
+ *   gw-diff-NNN.json            两者差异（请求路径故障的结构化记录）
+ *   gw-resp-NNN-model-raw.txt   模型产出的原始 SSE（上游被调用时）
+ *   gw-resp-NNN-dsh-out.txt     网关实际交付给 DSH 的字节
+ *   gw-requests.jsonl           { n, kind, fault, applied, decision, ... }
+ *
+ * 故障全部确定性触发（按请求/响应形态与首现计数，零随机、零抖动）：
+ *   响应路径（改写交付给 DSH 的 SSE）：
+ *     drop-tool-calls      首个含工具调用帧的 agent 响应：丢全部 tool_calls
+ *                          帧，finish 帧原样保留（finish_reason 不吞）。
+ *     drop-content         首个「有正文且 finish=stop」的 agent 响应：丢全部
+ *                          正文帧，finish 帧保留。
+ *     truncate-content     同上选择：正文只转发前 --truncate-chars 字符。
+ *     drop-turn-end        首个正文含 <<<TURN_END>>> 的 agent 响应：丢含标记
+ *                          的整帧（假模型把标记放在独立帧里）。
+ *     empty-stream         仅首个 agent 请求：上游照常请求并留痕，交付给 DSH
+ *                          零帧空流（200 + SSE 头后立即结束）。
+ *     connection-drop      仅首个 agent 请求：交付响应头 + 前 2 帧后直接
+ *                          destroy socket（断流）。
+ *   请求路径（改写转发给模型的请求体）：
+ *     filter-history-tool-calls  首个含 role=tool 消息的 agent 请求：把带
+ *                          tool_calls 的 assistant 消息整条过滤掉（工具结果
+ *                          残留为孤儿——正是 DSH 看不见的边界）。
+ *     empty-tool-result-body     同上触发：每条 role=tool 消息正文过滤为空
+ *                          （调用仍在，结果为空）。
+ *   全程：
+ *     retry-exhausted      每个 agent 请求一律 503，不上游——重试耗尽口径。
+ *
+ * 非故障请求透明转发（同样留痕），healthy 场景不经过本网关。
+ *
+ * 用法：node fake-gateway.mjs --port 0 --upstream http://127.0.0.1:PORT
+ *         --out <dir> --fault <name> [--truncate-chars 16]
+ */
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+
+const V3_MARKER = '<<<TURN_END>>>';
+const HOP_BY_HOP = new Set(['host', 'connection', 'keep-alive', 'transfer-encoding', 'upgrade', 'proxy-authorization', 'proxy-authenticate', 'te', 'trailer']);
+
+const argv = process.argv.slice(2);
+function flag(name, fallback) {
+  const i = argv.indexOf(name);
+  return i >= 0 && argv[i + 1] !== undefined ? argv[i + 1] : fallback;
+}
+
+const OUT_DIR = path.resolve(flag('--out', '.'));
+const UPSTREAM = flag('--upstream', '');
+const FAULT = flag('--fault', '');
+const TRUNCATE_CHARS = Number.parseInt(flag('--truncate-chars', '16'), 10);
+const KNOWN_FAULTS = new Set([
+  'drop-tool-calls', 'drop-content', 'truncate-content', 'drop-turn-end',
+  'empty-stream', 'connection-drop', 'filter-history-tool-calls',
+  'empty-tool-result-body', 'retry-exhausted',
+]);
+if (!KNOWN_FAULTS.has(FAULT)) {
+  process.stderr.write(`fake-gateway: --fault must be one of ${[...KNOWN_FAULTS].join(', ')} (got ${JSON.stringify(FAULT)})\n`);
+  process.exit(2);
+}
+if (!/^http:\/\/127\.0\.0\.1:\d+/.test(UPSTREAM)) {
+  process.stderr.write(`fake-gateway: --upstream must be a loopback http URL (got ${JSON.stringify(UPSTREAM)})\n`);
+  process.exit(2);
+}
+fs.mkdirSync(OUT_DIR, { recursive: true });
+
+let requestCounter = 0;
+const state = {
+  agentAttempts: 0, // 收到的 agent POST 总数（含 DSH 重试）
+  applied: {
+    'drop-tool-calls': false, 'drop-content': false, 'truncate-content': false,
+    'drop-turn-end': false, 'empty-stream': false, 'connection-drop': false,
+    'filter-history-tool-calls': false, 'empty-tool-result-body': false,
+  },
+};
+
+function pad(n) {
+  return String(n).padStart(3, '0');
+}
+
+function messageTextOf(message) {
+  const content = message?.content;
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) return content.map((p) => (typeof p === 'string' ? p : p?.text ?? '')).join('');
+  return '';
+}
+
+function readBody(req, limitBytes = 256 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const parts = [];
+    let size = 0;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > limitBytes) {
+        reject(new Error('request body over limit'));
+        req.destroy();
+        return;
+      }
+      parts.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(parts).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+/** 请求路径故障：返回 { forwarded, diff }；diff.applied=false 表示透明透传。 */
+function transformRequest(kind, body) {
+  const messages = Array.isArray(body?.messages) ? body.messages : [];
+  const counts = { sentMessages: messages.length };
+  const transparent = { fault: FAULT, applied: false, identical: true, removed: [], emptied: [], counts: { ...counts, forwardedMessages: messages.length } };
+  if (kind !== 'agent') return { forwarded: body, diff: { ...transparent, counts: { ...counts, forwardedMessages: messages.length }, note: 'non-agent request always passes through' } };
+
+  const hasToolMessages = messages.some((m) => m?.role === 'tool');
+  if (FAULT === 'retry-exhausted') {
+    return { forwarded: null, diff: { fault: FAULT, applied: true, identical: false, removed: [], emptied: [], counts, note: 'agent request never forwarded; 503 every attempt' } };
+  }
+  if (FAULT === 'filter-history-tool-calls' && !state.applied[FAULT] && hasToolMessages) {
+    state.applied[FAULT] = true;
+    const kept = [];
+    const removed = [];
+    messages.forEach((m, i) => {
+      if (m?.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
+        removed.push({ index: i, role: 'assistant', toolCalls: (m.tool_calls ?? []).map((tc) => ({ id: tc?.id ?? null, name: tc?.function?.name ?? null })) });
+      } else {
+        kept.push(m);
+      }
+    });
+    return {
+      forwarded: { ...body, messages: kept },
+      diff: {
+        fault: FAULT,
+        applied: true,
+        trigger: 'first agent request whose messages include >=1 role=tool entry',
+        removed,
+        emptied: [],
+        danglingToolMessages: kept.filter((m) => m?.role === 'tool').length,
+        boundary: 'request-path fault: DSH-sent copy archived byte-exact; DSH has no signal that the forwarded copy differs — not judgeable, not recoverable from the DSH side',
+        counts: { ...counts, forwardedMessages: kept.length },
+      },
+    };
+  }
+  if (FAULT === 'empty-tool-result-body' && !state.applied[FAULT] && hasToolMessages) {
+    state.applied[FAULT] = true;
+    const emptied = [];
+    const msgs = messages.map((m, i) => {
+      if (m?.role !== 'tool') return m;
+      const prevText = messageTextOf(m);
+      emptied.push({ index: i, toolCallId: m.tool_call_id ?? m.toolCallId ?? null, prevChars: prevText.length, prevShape: Array.isArray(m.content) ? 'array' : typeof m.content });
+      return { ...m, content: '' };
+    });
+    return {
+      forwarded: { ...body, messages: msgs },
+      diff: {
+        fault: FAULT,
+        applied: true,
+        trigger: 'first agent request whose messages include >=1 role=tool entry',
+        removed: [],
+        emptied,
+        boundary: 'request-path fault: the call stays but its result body is filtered to empty for the model; DSH-sent copy archived byte-exact — not judgeable, not recoverable from the DSH side',
+        counts: { ...counts, forwardedMessages: msgs.length },
+      },
+    };
+  }
+  return { forwarded: body, diff: transparent };
+}
+
+// ---------------------------------------------------------------- SSE 解析
+
+function splitFrames(rawText) {
+  return rawText.split('\n\n').map((f) => f.trim()).filter((f) => f.length > 0);
+}
+
+function frameData(frameText) {
+  for (const line of frameText.split('\n')) {
+    if (!line.startsWith('data:')) continue;
+    const payload = line.slice(5).trim();
+    if (payload === '[DONE]') return { done: true };
+    try {
+      const obj = JSON.parse(payload);
+      const choice = obj?.choices?.[0] ?? {};
+      return { obj, delta: choice.delta ?? {}, finish: choice.finish_reason ?? null };
+    } catch {
+      return {};
+    }
+  }
+  return {};
+}
+
+function framesInfo(frames) {
+  let contentChars = 0;
+  let fullContent = '';
+  let hasToolCalls = false;
+  let finish = null;
+  let hasDone = false;
+  for (const f of frames) {
+    const data = frameData(f);
+    if (data.done) {
+      hasDone = true;
+      continue;
+    }
+    const text = typeof data.delta?.content === 'string' ? data.delta.content : '';
+    if (text) {
+      contentChars += text.length;
+      fullContent += text;
+    }
+    if (Array.isArray(data.delta?.tool_calls) && data.delta.tool_calls.length > 0) hasToolCalls = true;
+    if (data.finish) finish = data.finish;
+  }
+  return { contentChars, fullContent, hasToolCalls, finish, hasDone, frameCount: frames.length };
+}
+
+/** 响应路径故障：返回 { outFrames, decision, applied }。 */
+function transformResponse(kind, rawText) {
+  const frames = splitFrames(rawText);
+  const info = framesInfo(frames);
+  let outFrames = frames;
+  let applied = false;
+  let decision = { mode: 'pass-through', rawFrames: frames.length, outFrames: frames.length };
+
+  if (kind === 'agent') {
+    if (FAULT === 'drop-tool-calls' && !state.applied[FAULT] && info.hasToolCalls) {
+      state.applied[FAULT] = true;
+      applied = true;
+      outFrames = frames.filter((f) => {
+        const data = frameData(f);
+        return !(Array.isArray(data.delta?.tool_calls) && data.delta.tool_calls.length > 0);
+      });
+      decision = { mode: FAULT, rawFrames: frames.length, outFrames: outFrames.length, droppedToolCallFrames: frames.length - outFrames.length, finishFrameKept: true, finishReason: info.finish };
+    } else if ((FAULT === 'drop-content' || FAULT === 'truncate-content') && !state.applied[FAULT] && info.contentChars > 0 && info.finish === 'stop') {
+      state.applied[FAULT] = true;
+      applied = true;
+      let kept = 0;
+      const keptFrames = [];
+      let droppedFrames = 0;
+      for (const f of frames) {
+        const data = frameData(f);
+        const text = typeof data.delta?.content === 'string' ? data.delta.content : '';
+        if (!text) {
+          // finish 帧 / [DONE] / 其他非正文帧一律保留。
+          keptFrames.push(f);
+          continue;
+        }
+        const budgetLeft = FAULT === 'drop-content' ? 0 : Math.max(0, TRUNCATE_CHARS - kept);
+        if (budgetLeft === 0) {
+          // 正文帧丢帧：drop-content 全丢；truncate 预算耗尽后丢余下正文。
+          droppedFrames += 1;
+          continue;
+        }
+        if (text.length <= budgetLeft) {
+          kept += text.length;
+          keptFrames.push(f);
+        } else {
+          // 帧内截断：保留前 budgetLeft 字符（确定性切点）。
+          const truncated = text.slice(0, budgetLeft);
+          kept += truncated.length;
+          keptFrames.push(f.replace(JSON.stringify(text), JSON.stringify(truncated)));
+        }
+      }
+      outFrames = keptFrames;
+      decision = FAULT === 'drop-content'
+        ? { mode: FAULT, rawFrames: frames.length, outFrames: outFrames.length, rawContentChars: info.contentChars, deliveredContentChars: 0, droppedContentFrames: droppedFrames, finishReason: info.finish }
+        : { mode: FAULT, rawFrames: frames.length, outFrames: outFrames.length, rawContentChars: info.contentChars, deliveredContentChars: kept, truncateChars: TRUNCATE_CHARS, finishReason: info.finish };
+    } else if (FAULT === 'drop-turn-end' && !state.applied[FAULT] && info.fullContent.includes(V3_MARKER)) {
+      state.applied[FAULT] = true;
+      applied = true;
+      outFrames = frames.filter((f) => {
+        const data = frameData(f);
+        return !(typeof data.delta?.content === 'string' && data.delta.content.includes(V3_MARKER));
+      });
+      decision = { mode: FAULT, rawFrames: frames.length, outFrames: outFrames.length, droppedMarkerFrames: frames.length - outFrames.length, rawContentChars: info.contentChars, deliveredContentChars: info.contentChars - V3_MARKER.length };
+    }
+  }
+  return { outFrames, decision, applied };
+}
+
+// ---------------------------------------------------------------- 上游调用
+
+function callUpstream(method, reqPath, headers, bodyBuffer) {
+  return new Promise((resolve, reject) => {
+    const url = new URL(reqPath, UPSTREAM);
+    const upstreamHeaders = {};
+    for (const [key, value] of Object.entries(headers)) {
+      const k = key.toLowerCase();
+      if (HOP_BY_HOP.has(k)) continue;
+      upstreamHeaders[k] = value;
+    }
+    upstreamHeaders.host = url.host;
+    // 请求体被改写时长度会变：content-length 必须按实际转发字节重算，否则
+    // 上游等一段永远凑不齐的 body，连接死锁（校准跑实测踩过）。
+    delete upstreamHeaders['content-length'];
+    if (bodyBuffer) upstreamHeaders['content-length'] = String(bodyBuffer.length);
+    const upstreamReq = http.request(url, { method, headers: upstreamHeaders }, (upstreamRes) => {
+      const parts = [];
+      upstreamRes.on('data', (chunk) => parts.push(chunk));
+      upstreamRes.on('end', () => resolve({ status: upstreamRes.statusCode, headers: upstreamRes.headers, body: Buffer.concat(parts) }));
+      upstreamRes.on('error', reject);
+    });
+    upstreamReq.on('error', reject);
+    if (bodyBuffer && bodyBuffer.length > 0) upstreamReq.write(bodyBuffer);
+    upstreamReq.end();
+  });
+}
+
+// ---------------------------------------------------------------- 服务器
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+  try {
+    if (req.method === 'GET' && url.pathname === '/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: true, fault: FAULT, upstream: UPSTREAM, agentAttempts: state.agentAttempts }));
+      return;
+    }
+    const isCompletionPost = req.method === 'POST' && url.pathname.endsWith('/chat/completions');
+    if (!isCompletionPost) {
+      // 旁路请求（如有）透明转发，不留痕。
+      const raw = await readBody(req);
+      const upstream = await callUpstream(req.method, req.url ?? '/', req.headers, Buffer.from(raw));
+      res.writeHead(upstream.status, sanitizeHeaders(upstream.headers));
+      res.end(upstream.body);
+      return;
+    }
+
+    const raw = await readBody(req);
+    const body = raw.length > 0 ? JSON.parse(raw) : {};
+    const kind = Array.isArray(body?.tools) && body.tools.length > 0 ? 'agent' : 'other';
+    const n = ++requestCounter;
+    if (kind === 'agent') state.agentAttempts += 1;
+    const agentAttempt = kind === 'agent' ? state.agentAttempts : null;
+
+    fs.writeFileSync(path.join(OUT_DIR, `gw-req-${pad(n)}-dsh-sent.json`), JSON.stringify(body, null, 2));
+
+    // 请求路径故障（retry-exhausted：直接 503，不上游）。
+    const { forwarded, diff } = transformRequest(kind, body);
+    const indexEntry = { n, at: new Date().toISOString(), kind, agentAttempt, fault: FAULT, applied: false, path: url.pathname, dshSentMessages: Array.isArray(body?.messages) ? body.messages.length : null };
+
+    if (kind === 'agent' && FAULT === 'retry-exhausted') {
+      const status = 503;
+      const payload = JSON.stringify({ error: { message: `fake-gateway: retry-exhausted fault — every agent request is refused (attempt ${agentAttempt})`, type: 'fake_gateway_retry_exhausted' } });
+      fs.writeFileSync(path.join(OUT_DIR, `gw-req-${pad(n)}-forwarded.json`), '// never forwarded — refused with 503\n');
+      diff.applied = true;
+      fs.writeFileSync(path.join(OUT_DIR, `gw-diff-${pad(n)}.json`), JSON.stringify(diff, null, 2));
+      fs.writeFileSync(path.join(OUT_DIR, `gw-resp-${pad(n)}-dsh-out.txt`), payload);
+      fs.appendFileSync(path.join(OUT_DIR, 'gw-requests.jsonl'), JSON.stringify({ ...indexEntry, applied: true, upstream: { called: false, status: null }, outStatus: status, outFrames: 0, decision: { mode: FAULT, agentAttempt, status } }) + '\n');
+      res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'X-Testbed-Fault': FAULT });
+      res.end(payload);
+      return;
+    }
+
+    if (forwarded !== body) {
+      fs.writeFileSync(path.join(OUT_DIR, `gw-req-${pad(n)}-forwarded.json`), JSON.stringify(forwarded, null, 2));
+      fs.writeFileSync(path.join(OUT_DIR, `gw-diff-${pad(n)}.json`), JSON.stringify(diff, null, 2));
+      indexEntry.applied = true;
+    } else {
+      fs.writeFileSync(path.join(OUT_DIR, `gw-req-${pad(n)}-forwarded.json`), JSON.stringify(forwarded, null, 2));
+      fs.writeFileSync(path.join(OUT_DIR, `gw-diff-${pad(n)}.json`), JSON.stringify(diff, null, 2));
+    }
+
+    // 上游照常请求（空流/断流也先取到模型产出再决定交付什么）。
+    const upstream = await callUpstream('POST', req.url ?? '/', req.headers, Buffer.from(JSON.stringify(forwarded)));
+    const rawText = upstream.body.toString('utf8');
+    fs.writeFileSync(path.join(OUT_DIR, `gw-resp-${pad(n)}-model-raw.txt`), rawText);
+
+    let outStatus = upstream.status;
+    let outHeaders = sanitizeHeaders(upstream.headers);
+    let outText = rawText;
+
+    if (kind === 'agent') {
+      if (FAULT === 'empty-stream' && !state.applied[FAULT]) {
+        state.applied[FAULT] = true;
+        const frames = splitFrames(rawText);
+        outText = '';
+        indexEntry.applied = true;
+        indexEntry.decision = { mode: FAULT, rawFrames: frames.length, outFrames: 0, note: 'upstream answered; DSH got headers then a clean end with zero frames' };
+      } else if (FAULT === 'connection-drop' && !state.applied[FAULT]) {
+        state.applied[FAULT] = true;
+        const frames = splitFrames(rawText);
+        const keep = frames.slice(0, 2);
+        outText = keep.length > 0 ? keep.join('\n\n') + '\n\n' : '';
+        indexEntry.applied = true;
+        indexEntry.decision = { mode: FAULT, rawFrames: frames.length, outFrames: keep.length, socket: 'destroyed after delivering partial frames (no [DONE])' };
+      } else {
+        const { outFrames, decision, applied: appliedNow } = transformResponse(kind, rawText);
+        outText = outFrames.length > 0 ? outFrames.join('\n\n') + '\n\n' : '';
+        if (appliedNow) {
+          indexEntry.applied = true;
+          indexEntry.decision = decision;
+        }
+      }
+    }
+
+    fs.writeFileSync(path.join(OUT_DIR, `gw-resp-${pad(n)}-dsh-out.txt`), outText);
+    fs.appendFileSync(
+      path.join(OUT_DIR, 'gw-requests.jsonl'),
+      JSON.stringify({ ...indexEntry, upstream: { called: true, status: upstream.status }, outStatus, outFrames: splitFrames(outText).length }) + '\n',
+    );
+
+    if (indexEntry.decision?.mode === 'connection-drop') {
+      // 先按普通响应写出头部与前几帧，再暴力断开——DSH 侧看到流中断。
+      res.writeHead(outStatus, { ...outHeaders, 'X-Testbed-Fault': FAULT });
+      res.write(outText);
+      res.socket?.destroy();
+      return;
+    }
+    res.writeHead(outStatus, { ...outHeaders, 'X-Testbed-Fault': FAULT, 'X-Testbed-Fault-Applied': String(indexEntry.applied) });
+    res.end(outText);
+  } catch (error) {
+    if (!res.headersSent) {
+      res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: { message: `fake-gateway: ${String(error?.message ?? error)}` } }));
+    } else {
+      res.socket?.destroy();
+    }
+  }
+});
+
+function sanitizeHeaders(headers) {
+  const out = {};
+  for (const [key, value] of Object.entries(headers ?? {})) {
+    const k = key.toLowerCase();
+    if (HOP_BY_HOP.has(k) || k === 'content-length') continue;
+    out[key] = value;
+  }
+  return out;
+}
+
+server.requestTimeout = 0;
+server.headersTimeout = 60_000;
+server.keepAliveTimeout = 0;
+server.timeout = 0;
+
+server.listen(Number.parseInt(flag('--port', '0'), 10), '127.0.0.1', () => {
+  const { port } = server.address();
+  process.stdout.write(`${JSON.stringify({ event: 'listen', pid: process.pid, port, url: `http://127.0.0.1:${port}/v1`, upstream: UPSTREAM, fault: FAULT })}\n`);
+});
+
+process.on('SIGTERM', () => process.exit(0));
+process.on('SIGINT', () => process.exit(0));

@@ -14,6 +14,16 @@
  * [DONE]），那是本机对真实 DSH llm-pi-ai 验证过的形状。
  *
  * 用法：node fake-model.mjs --port 0 --out <dir> --fixture <abs> [--seed N]
+ *       [--turn-end-marker] [--report-view]
+ *
+ * 收尾分支按请求历史形态三分（healthy 场景逐字节不变）：
+ *   历史有非空工具结果   — 健康收尾文本（原样）；
+ *   历史有结果消息但全空 — EMPTY-RESULT VIEW（模型看到的正文为空）；
+ *   历史没有结果消息     — NO-RESULT VIEW（工具调用从未到达模型侧历史）。
+ * --report-view 在收尾文本前加 VIEW: 前缀，回显模型对历史的计数——模型可见
+ * 内容经由 DSH 的最终答复可被三方核对。
+ * --turn-end-marker 在收尾文本后把 <<<TURN_END>>> 作为独立 SSE 帧发出
+ * （场景 3：网关按帧吞标记；协议口径「计划收手才发」，工具调用轮不发）。
  */
 import http from 'node:http';
 import fs from 'node:fs';
@@ -113,11 +123,17 @@ function flag(name, fallback) {
   const i = argv.indexOf(name);
   return i >= 0 && argv[i + 1] !== undefined ? argv[i + 1] : fallback;
 }
+function hasFlag(name) {
+  return argv.includes(name);
+}
 
 const OUT_DIR = path.resolve(flag('--out', '.'));
 const FIXTURE = path.resolve(flag('--fixture', ''));
 const SEED = Number.parseInt(flag('--seed', '20261218'), 10) >>> 0;
 const PORT = Number.parseInt(flag('--port', '0'), 10);
+const TURN_END_MARKER = hasFlag('--turn-end-marker');
+const REPORT_VIEW = hasFlag('--report-view');
+const V3_MARKER = '<<<TURN_END>>>';
 fs.mkdirSync(OUT_DIR, { recursive: true });
 
 let requestCounter = 0;
@@ -127,6 +143,9 @@ async function handleCompletion(req, res, body) {
   const model = typeof body.model === 'string' && body.model.length > 0 ? body.model : 'testbed-1';
   const messages = Array.isArray(body.messages) ? body.messages : [];
   const step = messages.filter((m) => m?.role === 'assistant').length;
+  const toolMsgs = messages.filter((m) => m?.role === 'tool');
+  const toolResultChars = toolMsgs.reduce((sum, m) => sum + messageText(m).length, 0);
+  const assistantToolCalls = messages.filter((m) => m?.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0).length;
   const id = `chatcmpl-testbed-${SEED}-${step}`;
 
   fs.writeFileSync(path.join(OUT_DIR, `req-${String(n).padStart(3, '0')}-request.json`), JSON.stringify(body, null, 2));
@@ -136,7 +155,9 @@ async function handleCompletion(req, res, body) {
     && messages.some((m) => m?.role === 'system' && typeof m.content === 'string' && m.content.includes('title'));
 
   const tool = pickReadTool(body.tools);
-  const wantsTool = !isTitleRequest && step === 0;
+  // 工具调用只发在「既没有 assistant 轮也没有工具结果」的首轮：历史里已有
+  // 工具结果（哪怕是网关过滤后残留的孤儿结果）就收尾，保证确定性、不死循环。
+  const wantsTool = !isTitleRequest && step === 0 && toolMsgs.length === 0;
   if (wantsTool && !tool) {
     fs.appendFileSync(path.join(OUT_DIR, 'requests.jsonl'), JSON.stringify({ n, step, kind: 'agent', error: 'no read-like tool in request tools' }) + '\n');
     res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -162,6 +183,7 @@ async function handleCompletion(req, res, body) {
         event: 'tool-call',
         tool: toolName,
         argumentBytes: argsJson.length,
+        historyView: { assistantMessages: step, assistantToolCalls, toolResults: toolMsgs.length, toolResultChars },
         whitelistViolations: violations,
         capturedAt: new Date().toISOString(),
       }) + '\n',
@@ -172,7 +194,17 @@ async function handleCompletion(req, res, body) {
       return;
     }
   } else {
-    fs.appendFileSync(path.join(OUT_DIR, 'requests.jsonl'), JSON.stringify({ n, step, kind: 'agent', event: 'final-answer', capturedAt: new Date().toISOString() }) + '\n');
+    fs.appendFileSync(
+      path.join(OUT_DIR, 'requests.jsonl'),
+      JSON.stringify({
+        n,
+        step,
+        kind: 'agent',
+        event: 'final-answer',
+        historyView: { assistantMessages: step, assistantToolCalls, toolResults: toolMsgs.length, toolResultChars },
+        capturedAt: new Date().toISOString(),
+      }) + '\n',
+    );
   }
 
   res.writeHead(200, {
@@ -217,10 +249,21 @@ async function handleCompletion(req, res, body) {
     } catch {
       fixtureBytes = -1;
     }
-    const text = `HEALTHY ROUND COMPLETE: the read tool result above arrived in full (fixture ${path.basename(FIXTURE)}, ${fixtureBytes} bytes) and the round is settled; nothing is missing from my context, so I am finishing this turn now.`;
+    const view = REPORT_VIEW
+      ? `VIEW: assistantToolCalls=${assistantToolCalls} toolResults=${toolMsgs.length} toolResultChars=${toolResultChars}; `
+      : '';
+    const text = toolMsgs.length === 0
+      ? `${view}NO-RESULT VIEW: my context shows ${assistantToolCalls} assistant tool call(s) and no tool result message; nothing here proves a read executed, so I am finishing this turn now.`
+      : toolResultChars === 0
+        ? `${view}EMPTY-RESULT VIEW: I see ${toolMsgs.length} tool result message(s) but every result body is empty (0 chars); no read output reached me, so I am finishing this turn now.`
+        : `${view}HEALTHY ROUND COMPLETE: the read tool result above arrived in full (fixture ${path.basename(FIXTURE)}, ${fixtureBytes} bytes) and the round is settled; nothing is missing from my context, so I am finishing this turn now.`;
     for (const chunk of chunksOf(text)) {
       contentChars += chunk.length;
       res.write(frame(id, model, { content: chunk }));
+    }
+    if (TURN_END_MARKER) {
+      contentChars += V3_MARKER.length;
+      res.write(frame(id, model, { content: V3_MARKER }));
     }
     res.write(frame(id, model, {}, 'stop', usageOf(contentChars)));
   }
