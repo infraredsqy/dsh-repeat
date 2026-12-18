@@ -36,15 +36,17 @@
  *        A settlement that really happened but is absent from that full view
  *        (a settled `tool/call` whose result is missing — card answers
  *        included, the mechanism knows no tool names — or a persisted user
- *        steer message) is handled entirely OUTSIDE the model: when the
- *        harness holds the real record, the real result is silently replayed
- *        into the outgoing view before the request leaves (pairing-safe tail
- *        append); gaps that cannot be repaired from real records are
+ *        steer message) is handled entirely OUTSIDE the model: gaps are
  *        reported only to the operator log (once per gap, plus a
- *        persistent-gap alert after ESCALATION_AGING_LIMIT steps). No
- *        receipt, missing-item list, resend coaching, retry count, or
- *        diagnostic narrative ever enters the model context; healthy rounds
- *        stay perfectly quiet.
+ *        persistent-gap alert after ESCALATION_AGING_LIMIT steps).
+ *        The v3.2.0 P0 fix REMOVED the former silent-repair writer: it pushed
+ *        tool-role messages into the pre-step delta, and the loop admits every
+ *        delta message verbatim as a `user/message` session event, so each
+ *        repair landed on disk as a role-illegal user message that breaks
+ *        restart/resume/fork validation (lib/settlement.js header has the
+ *        evidence trail). No receipt, missing-item list, resend coaching,
+ *        retry count, repair content, or diagnostic narrative ever enters the
+ *        model context; healthy rounds stay perfectly quiet.
  *   B    read-class windowed replay (读类窗口回放): same-signature calls on
  *        read-only tools (default read/grep/glob) replay the cached outcome
  *        within a window regardless of chain continuity (the A-B-A shape),
@@ -88,7 +90,7 @@
  * re-exported below, so the public export surface and every importer path
  * stay unchanged: hotfix-probe (field detection), config (schema),
  * signature (call signature + fingerprints), card-similarity (intent and
- * label matching), settlement (fold / receipt / silent repair / annex /
+ * label matching), settlement (fold / receipt / operator aging / annex /
  * wire recovery), guard-state (state factory + guard predicates),
  * turn-end (v3 TURN_END protocol), declaration-lint (Feature G stack).
  *
@@ -123,7 +125,6 @@ import {
   publishSessionToRecoverySlot,
   lookupRecoveredResult,
   buildSettlementReceipt,
-  collectSilentRepairs,
 } from './lib/settlement.js'
 import { createGuardState, SHELL_TOOLS, matchAny, modeAllowsReplay } from './lib/guard-state.js'
 import { probeHotfixPresence, resolveHotfixPresent } from './lib/hotfix-probe.js'
@@ -1100,11 +1101,14 @@ export function apply(ctx, config) {
   //     visible view (deriveMessages ∪ delta) is the comparison surface the
   //     docs/CLEAN-VIEW-WATCHDOG.md mandates: only a settlement absent from
   //     THAT view counts as a gap. Gap handling never touches the model:
-  //     real recorded results are silently replayed into the outgoing delta
-  //     (pairing-safe tail append via tailPendingToolCallIds); unrepairable
-  //     gaps and receipt detail go to the operator log only — once per gap,
-  //     plus an exhausted-silent-retry alert after ESCALATION_AGING_LIMIT
-  //     consecutive steps. Fail-soft with an operator-visible scar: a
+  //     every gap goes to the operator log only — once per gap, plus an
+  //     operator alert after ESCALATION_AGING_LIMIT consecutive steps.
+  //     (v3.2.0 P0 fix: the former silent-repair replay into the outgoing
+  //     delta is REMOVED — the loop admits delta messages verbatim as
+  //     `user/message` events, so tool-role repairs landed on disk as
+  //     role-illegal user messages that fail restart/resume/fork validation.
+  //     lib/settlement.js's header holds the evidence trail.)
+  //     Fail-soft with an operator-visible scar: a
   //     persistently broken seam (missing snapshotEvents, snapshot failure)
   //     logs ONE warning so silent blindness can never again masquerade as
   //     zero gaps (the 2026-12-07 lesson — the porting session saw zero
@@ -1146,7 +1150,7 @@ export function apply(ctx, config) {
     if (typeof session.snapshotEvents !== 'function') {
       if (!state.receiptSeamReported) {
         state.receiptSeamReported = true
-        log('warn', 'receipt watch unavailable: session.snapshotEvents missing — gaps cannot be detected or silently repaired on this session (operator-only; model context untouched)')
+        log('warn', 'receipt watch unavailable: session.snapshotEvents missing — gaps cannot be detected on this session (operator-only; model context untouched)')
       }
       return decision
     }
@@ -1181,27 +1185,12 @@ export function apply(ctx, config) {
     if (!Array.isArray(prefix)) return decision
     try {
       const events = session.snapshotEvents()
-      // 1. Silent repair first (clean view §2): replay real recorded results
-      //    into the outgoing delta before the request leaves. The model sees
-      //    "the result was always there" — no repair marker, no narrative.
-      //    Only pairing-safe positions are repaired (tailPendingToolCallIds);
-      //    deeper-history gaps keep flowing to the operator log below, and
-      //    the model's own re-issue of that call is served from the replay
-      //    window — recovery stays silent and free of model-side protocols.
-      let working = decision
-      let repairedIds = new Set()
-      if (Array.isArray(decision.messages)) {
-        const { repairs, repairedIds: ids } = collectSilentRepairs(prefix, events, { maxItems: receiptMaxItems })
-        repairedIds = ids
-        if (repairs.length > 0) {
-          working = { ...decision, messages: [...decision.messages, ...repairs] }
-          log('info', `silent repair: replayed ${repairs.length} real settled result(s) into the outgoing view (${[...ids].join(',')})`)
-        }
-      }
-      // 2. Operator-side gap report (clean view §2): the receipt data
-      //    structure survives, but only as a log/monitor record — never as a
+      // Operator-side gap report (clean view §2): the receipt data structure
+      //    survives, but only as a log/monitor record — never as a
       //    model-visible message. Log once per gap; age unrepaired gaps and
-      //    alert the operator when the silent retries are exhausted.
+      //    alert the operator when the aging limit is reached. No in-context
+      //    write happens here: the delta the loop admits stays exactly what
+      //    the producers claimed (v3.2.0 P0 fix — see the seam comment).
       const receipt = buildSettlementReceipt(prefix, events, {
         windowMs: receiptWindowMs,
         maxItems: receiptMaxItems,
@@ -1224,11 +1213,6 @@ export function apply(ctx, config) {
         if (aging.size > 512) aging.clear()
         for (const item of receipt.items) {
           const key = item.kind === 'call' ? `call:${item.callId}` : `msg:${item.id}`
-          if (item.kind === 'call' && repairedIds.has(item.callId)) {
-            aging.delete(key) // repaired this step — retry budget restored
-            logged.add(key)
-            continue
-          }
           if (!logged.has(key)) {
             logged.add(key)
             log('warn', `settlement gap detected (operator-only; model context kept clean): ${
@@ -1241,12 +1225,12 @@ export function apply(ctx, config) {
           record.steps += 1
           if (record.steps >= ESCALATION_AGING_LIMIT && !record.alerted) {
             record.alerted = true
-            log('warn', `operator alert: ${key} still absent from the model view after ${record.steps} step(s) — silent repair exhausted (no real record usable); escalate to the operator; no model-side recovery protocol exists`)
+            log('warn', `operator alert: ${key} still absent from the model view after ${record.steps} step(s); escalate to the operator — no in-context repair is performed (the delta channel cannot carry tool-role content; it would be persisted as a role-illegal user message), no model-side recovery protocol exists`)
           }
           aging.set(key, record)
         }
       }
-      return working
+      return decision
     } catch (error) {
       log('warn', `settlement watch skipped (${error instanceof Error ? error.message : String(error)})`)
       return decision
@@ -1379,7 +1363,7 @@ export function apply(ctx, config) {
     })
   }
 
-  log('info', `active: replayAfter=${replayAfter} mode=${replayMode} reanchorAfter=${reanchorAfter} destructiveGuard=${destructiveGuard} cardAnswerReplay=${cardAnswerReplay}@${cardAnswerSimilarity} labelMap=${cardLabelMapping}@${cardLabelMapSimilarity} staleWriteHint=${staleWriteHint} readReplay=${readReplayMode}@${readReplayWindowMs} receiptCheck=${receiptCheck}(basis=full-visible-view; operator-side watch + silent repair) createGuard=${createGuard}@${createGuardSimilarity}@${createGuardWindowMs}ms sideEffect=${sideEffectPolicy}@${sideEffectFoldWindowMs}ms declarationLint=${declarationLintEnabled} autoNudge=${autoNudgeEnabled} observe=${observeEnabled} v3=${v3Mode}@${v3MaxSteers} lintNudge=${lintAutoNudge}`)
+  log('info', `active: replayAfter=${replayAfter} mode=${replayMode} reanchorAfter=${reanchorAfter} destructiveGuard=${destructiveGuard} cardAnswerReplay=${cardAnswerReplay}@${cardAnswerSimilarity} labelMap=${cardLabelMapping}@${cardLabelMapSimilarity} staleWriteHint=${staleWriteHint} readReplay=${readReplayMode}@${readReplayWindowMs} receiptCheck=${receiptCheck}(basis=full-visible-view; operator-side watch; in-context repair removed — v3.2.0 P0) createGuard=${createGuard}@${createGuardSimilarity}@${createGuardWindowMs}ms sideEffect=${sideEffectPolicy}@${sideEffectFoldWindowMs}ms declarationLint=${declarationLintEnabled} autoNudge=${autoNudgeEnabled} observe=${observeEnabled} v3=${v3Mode}@${v3MaxSteers} lintNudge=${lintAutoNudge}`)
 }
 
 function StringArray(value, fallback) {
@@ -1428,7 +1412,7 @@ export {
 } from './lib/card-similarity.js'
 export {
   previewArguments, lookupRecoveredResult, foldSessionLedger,
-  buildSettlementReceipt, tailPendingToolCallIds, collectSilentRepairs,
+  buildSettlementReceipt, tailPendingToolCallIds,
   annexReceiptToMessages,
 } from './lib/settlement.js'
 export { createGuardState } from './lib/guard-state.js'

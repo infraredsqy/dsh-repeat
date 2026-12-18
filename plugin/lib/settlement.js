@@ -592,10 +592,25 @@ export function buildSettlementReceipt(prefix, events, options = {}) {
 }
 
 // ---------------------------------------------------------------------------
-// Clean view (docs/CLEAN-VIEW-WATCHDOG.md) — silent repair of real gaps.
-// Exported pure for the regression tests; the pre-step seam appends these
-// messages to the step's decision BEFORE the request leaves, so the model
-// sees "the result was always there" instead of any watchdog narrative.
+// Clean view (docs/CLEAN-VIEW-WATCHDOG.md) — gap handling is operator-side
+// only. The former silent-repair writer (collectSilentRepairs) is REMOVED:
+// it appended tool-role messages into the pre-step delta, and dsh-agent-loop
+// admits every delta message verbatim as a `user/message` session event
+// (agent.ts firstAttempt admission), so each repair landed on disk as a
+// role-illegal user message that the real DSH seed/load validation rejects
+// (assertMessageEventShape: "user/message ... must have role \"user\"") —
+// restart, resume and fork all failed (P0). On real rc.3 the branch was also
+// unreachable: every appendable tool/result carries surfaceOp ('append' is
+// mandatory), so a settled result is always in deriveMessages unless a
+// compaction replace shadowed it (already excluded) — and a log whose
+// tool/result lacks the marker cannot even be restored. Gaps now age in the
+// operator log only (ESCALATION_AGING_LIMIT), per the sanctioned disable
+// branch of docs/CLEAN-VIEW-ROADMAP.md. If a future node re-opens an
+// in-context repair, the legal write shape is a `tool/result` event appended
+// to the session with the ORIGINAL call's turn/step, message.source.callId
+// === message.toolCallId, surfaceOp 'append' and sourceEventSeqs [callSeq]
+// (the dsh-tools BatchSettlement.commit shape) — probe:
+// nodes/7e66f87e-*/temp/probe-dsh-session-legality.mjs.
 // ---------------------------------------------------------------------------
 
 /**
@@ -633,87 +648,6 @@ export function tailPendingToolCallIds(messages) {
     }
   }
   return pending
-}
-
-/**
- * Build the silent-repair messages for one full-view diff: every settled
- * `tool/result` whose id is missing from the model-visible view, is not
- * compaction-shadowed (intentional absence), still has its real non-empty
- * body in the event stream, AND whose tool_use is currently dangling at the
- * tail of the view (the only pairing-safe repair position) gets its REAL
- * result replayed. Nothing is fabricated: no record → no repair (the gap
- * goes to the operator log instead); empty body → nothing usable to replay;
- * shadowed → history management, never repaired or reported. Options:
- *   maxItems     — at most this many repairs in one step (default 8, the
- *                  receiptMaxItems knob; the remainder wait for the next
- *                  step — the same bounded-dose contract as receipts);
- *   bodyCapChars — single replayed body cap (default BODY_FULL_LIMIT),
- *                  same truncation marker as the wire recovery path.
- * Returns { repairs, repairedIds }: `repairs` are tool-role messages whose
- * content is the real recorded outcome (isError preserved); `repairedIds`
- * is the set of callIds repaired this pass (the seam clears their aging
- * entries). Order follows settlement seq (oldest first).
- */
-export function collectSilentRepairs(prefix, events, options = {}) {
-  const maxItems = Number.isInteger(options.maxItems) ? options.maxItems : 8
-  const bodyCapChars = Number.isInteger(options.bodyCapChars) ? options.bodyCapChars : BODY_FULL_LIMIT
-  const repairs = []
-  const repairedIds = new Set()
-  if (!Array.isArray(prefix) || !Array.isArray(events)) return { repairs, repairedIds }
-  // The view the model actually sees: every toolCallId already visible.
-  const visible = new Set()
-  for (const message of prefix) {
-    if (message === null || typeof message !== 'object') continue
-    if (message.role === 'tool' && typeof message.toolCallId === 'string') {
-      visible.add(message.toolCallId)
-    }
-  }
-  const pending = tailPendingToolCallIds(prefix)
-  const shadowedSeqs = foldSessionLedger(events).shadowedSeqs
-  // Newest settlement per callId wins (idempotent replays, same as the
-  // wire recovery lookup); events stay in seq order.
-  const settledBodies = new Map()
-  for (const event of events) {
-    if (event === null || typeof event !== 'object' || event.type !== 'tool/result') continue
-    const message = event.data?.message
-    const callId = message !== null && typeof message === 'object'
-      ? (message.toolCallId ?? message.tool_call_id)
-      : undefined
-    if (typeof callId !== 'string' || callId.length === 0) continue
-    settledBodies.set(callId, {
-      seq: event.seq,
-      isError: message.isError === true,
-      text: flattenResultContent(message.content),
-    })
-  }
-  const candidates = []
-  for (const [callId, settle] of settledBodies) {
-    if (visible.has(callId)) continue // the model saw it — quiet
-    if (shadowedSeqs.has(settle.seq)) continue // compacted on purpose
-    if (!pending.has(callId)) continue // not at a pairing-safe position; operator log only
-    candidates.push({ callId, ...settle })
-  }
-  candidates.sort((a, b) => a.seq - b.seq)
-  const chosen = candidates.length > maxItems ? candidates.slice(candidates.length - maxItems) : candidates
-  for (const item of chosen) {
-    if (item.text.length === 0) continue // nothing real to replay — never fabricate
-    const capped = item.text.length > bodyCapChars
-    repairs.push({
-      id: `tlg-repair-${item.callId}`,
-      role: 'tool',
-      toolCallId: item.callId,
-      ...(item.isError ? { isError: true } : {}),
-      content: [{
-        type: 'text',
-        text: capped
-          ? item.text.slice(0, bodyCapChars) + ' …[recovery-truncated at ' + bodyCapChars + '/' + item.text.length + ' chars]'
-          : item.text,
-      }],
-      source: { kind: 'tool-ledger-guard', form: 'silent-repair', callId: item.callId },
-    })
-    repairedIds.add(item.callId)
-  }
-  return { repairs, repairedIds }
 }
 
 // ---------------------------------------------------------------------------

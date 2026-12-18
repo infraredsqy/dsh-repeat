@@ -11,13 +11,15 @@
 ## 测试套件（期望全部通过）
 
 ```bash
-node tests/regression.mjs          # 回归主套件，结尾 ALL GREEN
-node tests/pairing-safety.test.mjs # 配对安全：回执永不并入 user 消息
-node tests/c41-pairing-safety.mjs  # C41 配对安全断言组
-node tests/hotfix-verify.test.mjs  # hotfix 占位合成对抗性用例
+node tests/regression.mjs            # 回归主套件，结尾 ALL GREEN
+node tests/pairing-safety.test.mjs   # 配对安全：回执永不并入 user 消息
+node tests/c41-pairing-safety.mjs    # C41 配对安全断言组
+node tests/hotfix-verify.test.mjs    # hotfix 占位合成对抗性用例
+node tests/declaration-lint.test.mjs # 宣告尾检查用例
+node tests/session-legality.test.mjs # 会话合法性：真实 vendored DSH 校验/恢复/分叉不变量
 ```
 
-本页是全仓唯一测试入口。`tests/` 其余脚本为一次性探针：`tests/debug-*.mjs` 调试、`tests/repro_demo.mjs` 病灶 A/B 演示、`tests/calibration_check.mjs` 相似度标定、`tests/declaration-lint.test.mjs` 宣告尾检查用例。
+本页是全仓唯一测试入口。`tests/` 其余脚本为一次性探针：`tests/debug-*.mjs` 调试、`tests/repro_demo.mjs` 病灶 A/B 演示、`tests/calibration_check.mjs` 相似度标定。
 
 ## 本地真 DSH 测试台（健康回合 A/B）
 
@@ -27,7 +29,7 @@ node tools/testbed/run.mjs --scenario healthy --json
 
 真实 DSH（版本钉死）headless + 本地确定性假模型，从打包产物安装插件做启用/停用（`TLG_DISABLE=1`）A/B；需要真实 DSH 全局安装与 pnpm，其余完全隔离（独立 DSH home、profile、用户目录与工作目录）。运行产物默认落仓库 `.tmp/testbed/`，不进版本库。参数、隔离口径与结构化读数说明见 `tools/testbed/README.md`。
 
-## 手工验证注入安全性（不跑测试也能复现）
+## 手工验证回执不进模型上下文（不跑测试也能复现）
 
 ```bash
 node -e "
@@ -44,7 +46,7 @@ import('./plugin/index.js').then(async (g) => {
 })"
 ```
 
-三行输出均为 true = 回执独立追加、user 消息原样不动。该检查钉的是纯构建器契约：回执数据结构仅存于操作者侧（日志与监控之用），不再注入模型上下文。
+三行输出均为 true = 回执独立追加、user 消息原样不动。该检查钉的是纯构建器契约：回执数据结构仅存于操作者侧（日志与监控之用），不进模型上下文。
 
 ## 可复现边界（诚实声明）
 
@@ -54,7 +56,7 @@ import('./plugin/index.js').then(async (g) => {
 
 | 层 | 产物 | 位置 |
 |---|---|---|
-| Agent 层（检测+缓冲） | 插件：静默补回 + 操作者侧缺口看门狗、同签名重放缓存、宣告尾检查、TURN_END 协议 | `plugin/` |
+| Agent 层（检测+缓冲） | 插件：操作者侧缺口看门狗、同签名重放缓存、宣告尾检查、TURN_END 协议 | `plugin/` |
 | Wire 层（根治放大器） | skill：pending 校验 throw → 合成占位 tool_result | `skill/dsh-pairing-hotfix/` |
 
 历史调查与过程记录只在 Git 历史里，正文不再保留。

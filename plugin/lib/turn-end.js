@@ -1,3 +1,5 @@
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+
 export const V3_SECTION_NAME = 'tool-ledger-guard:turn-end-protocol'
 // Between DELIVERABLE_FILE_REFERENCES (9000) and STRUCTURED_OUTPUT (9900) in
 // dsh-system-prompt SECTION_ORDERS; harness tail metadata (>=10000) untouched.
@@ -16,10 +18,20 @@ export const V3_SECTION_TEXT = [
  * while v3 is in shadow). Clean view: neutral advancement only — no check
  * result, no attempt counter, no "you stopped without the marker" report;
  * compliance stays an operator-side measurement.
+ *
+ * Session legality (v3.2.0): agent.steer() feeds the inbox and the loop
+ * persists every claimed message verbatim as a `user/message` event, so the
+ * nudge MUST be a real identified UserMessage — the raw string this used to
+ * return would land on disk as a role-illegal user/message payload that fails
+ * the seed/load validation (same P0 class as the removed silent-repair
+ * writer). Official createUserMessage shape, same as the declaration notice.
  */
 export function buildTurnEndNudgeMessage(n, max) {
   void n; void max
-  return 'If your work is genuinely complete, re-send your closing statement and end it with exactly <<<TURN_END>>> on its own final line. If you still intend to act, proceed now with the tool call (short message + immediate call).'
+  return createUserMessage({
+    content: [{ type: 'text', text: 'If your work is genuinely complete, re-send your closing statement and end it with exactly <<<TURN_END>>> on its own final line. If you still intend to act, proceed now with the tool call (short message + immediate call).' }],
+    source: { kind: 'tool-ledger-guard', form: 'turn-end-nudge', summary: 'clean stop continuation' },
+  })
 }
 
 /** Remove every marker occurrence from a complete text (block-end rewrite). */

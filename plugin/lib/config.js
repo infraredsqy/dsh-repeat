@@ -191,10 +191,11 @@ export const Config = z.object({
    * 'annotate' (default) diffs the persisted session event stream against the
    * FULL model-visible view at every pre-step (session deriveMessages ∪ the
    * pre-step delta) and handles each settlement the model is about to miss
-   * entirely outside the model: real recorded results are silently replayed
-   * into the outgoing view; everything else (receipts, missing-item lists,
-   * aging) is reported only to the operator log. 'off' disables the check
-   * entirely (no detection, no repair, no logging).
+   * entirely outside the model: gap logs, dedup and aging are operator-side
+   * telemetry only. No in-context repair exists (v3.2.0 P0 fix — the former
+   * delta-channel replay landed tool-role content on disk as role-illegal
+   * user messages; see lib/settlement.js). 'off' disables the check
+   * entirely (no detection, no logging).
    */
   receiptCheck: z.string().default('annotate'),
   /** Lookback window (ms) for the receipt check; 0 covers the whole session (default). */

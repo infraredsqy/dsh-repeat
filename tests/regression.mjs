@@ -1468,7 +1468,13 @@ function findWatchdogNarratives(decision) {
   return hits
 }
 
-/** Collect the clean-view silent-repair messages in a decision's delta. */
+/**
+ * Tripwire — collect any tool-role silent-repair message in a decision's
+ * delta. The v3.2.0 P0 fix removed the repair writer (the loop persists delta
+ * messages verbatim as user/message events, so a tool-role message there breaks
+ * restart/resume/fork validation); every surviving assertion using this helper
+ * is a negative one: the count must stay 0 forever.
+ */
 function findSilentRepairs(decision) {
   const found = []
   for (const m of decision?.messages ?? []) {
@@ -1823,31 +1829,30 @@ section('C31: clean-view watchdog end-to-end on the mini pre-step (Feature A)')
   sess.append('assistant/message', { turn: 0, step: 0, message: fakeAssistantMessage('aX', [fakeToolUseBlock('call_X', 'read', { file_path: 'a.txt' })]) })
   sess.append('tool/call', { turn: 0, step: 0, callId: 'call_X', name: 'read', arguments: JSON.stringify({ file_path: 'a.txt' }) })
   // The gap: the result really settled, but it never reached the surface the
-  // model's prefix derives from. Clean view: the REAL result is silently
-  // replayed into the outgoing view before the request leaves; the model
-  // never sees a receipt or any watchdog narrative.
+  // model's prefix derives from. v3.2.0 P0 fix: the watchdog NEVER writes
+  // into the pre-step delta (the loop persists delta messages verbatim as
+  // user/message events, so a tool-role repair there breaks restart/resume/
+  // fork validation) — the gap stays operator-side: one log, aging, alert.
   sess.append('tool/result', { turn: 0, step: 0, message: fakeToolResult('call_X', 'A-content') }, { surface: false })
   const decision = await runPreStep(ctx, { agent: sessAgent, messages: [] },
     { kind: 'enter', messages: sess.deriveMessages() })
-  const repairs = findSilentRepairs(decision)
-  check('a settled result missing from the view is silently repaired with the real body',
-    repairs.length === 1 && repairs[0].toolCallId === 'call_X'
-      && repairs[0].content[0].text === 'A-content')
+  check('a settled result missing from the view is never written into the delta (no tool-role message)',
+    decision.messages.every(m => m?.role !== 'tool')
+      && !decision.messages.some(m => JSON.stringify(m?.content ?? []).includes('A-content')))
   check('no watchdog narrative enters the model context',
     findWatchdogNarratives(decision).length === 0 && findReceiptBlocks(decision).length === 0)
-  check('the repair rides as a pairing-safe tail append; user messages untouched',
-    repairs[0]?.role === 'tool'
-      && decision.messages[decision.messages.length - 1] === repairs[0]
-      && decision.messages[0] === sess.deriveMessages()[0])
-  // The step admits the repair into the session the way step() admits the
-  // delta; the next pre-step then sees the result visible in the full view —
-  // the gap stays closed with zero repeat repairs (view-dedup, no ledger).
-  sess.append('tool/result', { turn: 0, step: 1, message: repairs[0] })
+  check('the gap is logged operator-side exactly once',
+    ctx.logs.filter(l => l.includes('settlement gap detected') && l.includes('call call_X')).length === 1)
+  check('the watchdog left the session untouched (no repair event appended)',
+    sess.events.length === 4)
+  // The next pre-step sees the same gap: no injection, no re-log (dedup),
+  // the model context stays clean — the gap lives only in operator telemetry.
   const delta2 = sess.deriveMessages()
   const decision2 = await runPreStep(ctx, { agent: sessAgent, messages: [] },
     { kind: 'enter', messages: delta2 })
-  check('once visible, the repaired gap is never re-repaired or re-named',
-    freshMessages(decision2, delta2).every(m => m?.source?.form !== 'silent-repair')
+  check('the same gap is never re-logged or injected on the next step (operator-side dedup)',
+    freshMessages(decision2, delta2).every(m => m?.role !== 'tool')
+      && ctx.logs.filter(l => l.includes('settlement gap detected') && l.includes('call call_X')).length === 1
       && findWatchdogNarratives(decision2).length === 0)
   // Empty recorded body: there is nothing real to replay — never fabricate.
   // The gap goes to the operator log only.
@@ -1856,22 +1861,19 @@ section('C31: clean-view watchdog end-to-end on the mini pre-step (Feature A)')
   sess.append('tool/result', { turn: 0, step: 2, message: fakeToolResult('call_Y', '') }, { surface: false })
   const decisionY = await runPreStep(ctx, { agent: sessAgent, messages: [] },
     { kind: 'enter', messages: sess.deriveMessages() })
-  check('an empty recorded body is never fabricated into a repair (operator log only)',
-    findSilentRepairs(decisionY).every(m => m.toolCallId !== 'call_Y')
+  check('an empty recorded body is never fabricated into the model view (operator log only)',
+    decisionY.messages.every(m => m?.role !== 'tool')
       && findWatchdogNarratives(decisionY).length === 0
       && ctx.logs.some(l => l.includes('settlement gap detected') && l.includes('call call_Y')))
-  // Silent-retry exhaustion is operator-side: the same unrepairable gap
-  // persists across steps; at the aging limit ONE operator alert logs, and
-  // the model context never sees the reason, a counter, or a recovery ask
-  // (docs/CLEAN-VIEW-WATCHDOG.md §2 — 拦截"故障叙事进模型上下文"这一静默错).
-  const agingDecisions = []
+  // Aging is operator-side: each unhealed gap logs its alert exactly once at
+  // the ESCALATION_AGING_LIMIT step, and the model never sees the reason, a
+  // counter, or a recovery ask (docs/CLEAN-VIEW-WATCHDOG.md §2).
   for (let i = 0; i < 2; i++) {
-    agingDecisions.push(await runPreStep(ctx, { agent: sessAgent, messages: [] },
-      { kind: 'enter', messages: sess.deriveMessages() }))
+    await runPreStep(ctx, { agent: sessAgent, messages: [] },
+      { kind: 'enter', messages: sess.deriveMessages() })
   }
-  check('silent-retry exhaustion alerts the operator exactly once; model context stays clean',
-    agingDecisions.every(d => findWatchdogNarratives(d).length === 0
-      && findSilentRepairs(d).every(m => m.toolCallId !== 'call_Y'))
+  check('silent-retry exhaustion alerts the operator exactly once per gap; model context stays clean',
+    ctx.logs.filter(l => l.includes('operator alert') && l.includes('call:call_X')).length === 1
     && ctx.logs.filter(l => l.includes('operator alert') && l.includes('call:call_Y')).length === 1)
   rmSync(tmp, { recursive: true, force: true })
 }
@@ -1890,8 +1892,8 @@ section('C31: clean-view watchdog end-to-end on the mini pre-step (Feature A)')
   check('complete prefix → quiet round: no repair, no receipt, no narrative',
     findSilentRepairs(decision).length === 0 && findWatchdogNarratives(decision).length === 0)
   // Card-genericity: an ANSWERED card whose answer never reached the prefix is
-  // silently repaired with the real answer payload — tool/result pairing
-  // alone drives it; the mechanism knows no tool names.
+  // a gap like any other — operator-side only; the answer payload must never
+  // be pushed into the model view through the pre-step delta.
   sess.append('assistant/message', { turn: 0, step: 1, message: fakeAssistantMessage('aC', [fakeToolUseBlock('call_CARD', 'my_custom_card', { q: 'direction?' })]) })
   sess.append('tool/call', { turn: 0, step: 1, callId: 'call_CARD', name: 'my_custom_card', arguments: '{"q":"direction?"}' })
   sess.append('tool/result', {
@@ -1899,10 +1901,11 @@ section('C31: clean-view watchdog end-to-end on the mini pre-step (Feature A)')
     message: fakeToolResult('call_CARD', JSON.stringify({ answers: [{ id: 'q', selected: ['north'] }] })),
   }, { surface: false })
   const decision3 = await runPreStep(ctx, { agent: sessAgent, messages: [] }, { kind: 'enter', messages: [] })
-  const cardRepair = findSilentRepairs(decision3).find(m => m.toolCallId === 'call_CARD')
-  check('a settled unknown-tool card answer missing from the view is silently repaired (genericity)',
-    cardRepair !== undefined && cardRepair.content[0].text.includes('north'))
-  check('the card repair carries no receipt narrative',
+  check('a settled unknown-tool card answer missing from the view is logged operator-side, never injected (genericity)',
+    decision3.messages.every(m => m?.role !== 'tool')
+      && !decision3.messages.some(m => JSON.stringify(m?.content ?? []).includes('north'))
+      && ctx.logs.some(l => l.includes('settlement gap detected') && l.includes('call call_CARD')))
+  check('the card gap stays free of receipt narrative in the model context',
     findWatchdogNarratives(decision3).length === 0)
   // Persisted steer message missing from the prefix.
   sess.append('user/message', fakeUserMessage('u_steer', 'stop, run tests first'), { surface: false })
@@ -2221,12 +2224,13 @@ section('C36: clean view — a dead receipt seam logs once to the operator, neve
   rmSync(tmp, { recursive: true, force: true })
 }
 
-section('C37: card answers silently repaired with the real payload — the user\'s choice is never lost')
+section('C37: card answer gaps are operator-side only — the user\'s choice never leaks through the delta')
 {
   // The bst-code 2026-12-07 incident: a card WAS answered (the user chose
-  // 「不存在」) but the model stayed blind exactly where it hurt. Clean view:
-  // the REAL answer payload is silently replayed into the outgoing view —
-  // the model sees "the answer was always there", never a receipt.
+  // 「不存在」) but the model stayed blind exactly where it hurt. v3.2.0 P0
+  // fix: the watchdog must NOT push the answer payload into the model view —
+  // the pre-step delta is persisted verbatim as user/message events, so any
+  // tool-role write there poisons the session. The gap stays operator-side.
   const tmp = mkdtempSync(join(tmpdir(), 'tlg-c37-'))
   const ctx = stubCtx(tmp)
   guard.apply(ctx, {})
@@ -2238,17 +2242,16 @@ section('C37: card answers silently repaired with the real payload — the user\
   sess.append('tool/result', { turn: 0, step: 0, message: fakeToolResult('call_CARD2', '{"answers":[{"id":"neurad_state","selected":["不存在"]}]}') }, { surface: false })
   const decision = await runPreStep(ctx, { agent: sessAgent, messages: [] },
     { kind: 'enter', messages: sess.deriveMessages() })
-  const cardRepair = findSilentRepairs(decision).find(m => m.toolCallId === 'call_CARD2')
-  check('lost card answer is silently repaired (the gap closes before the model sees it)',
-    cardRepair !== undefined)
-  check('the repair carries the USER\'S ACTUAL CHOICE verbatim (the answers payload)',
-    cardRepair?.content[0]?.text.includes('不存在'))
-  check('the repair carries no receipt narrative',
+  check('lost card answer is never injected into the delta (no tool-role message, payload absent)',
+    decision.messages.every(m => m?.role !== 'tool')
+      && !decision.messages.some(m => JSON.stringify(m?.content ?? []).includes('不存在')))
+  check('the card gap is logged operator-side (the choice survives for the operator)',
+    ctx.logs.some(l => l.includes('settlement gap detected') && l.includes('call call_CARD2')))
+  check('the model view carries no receipt narrative',
     findWatchdogNarratives(decision).length === 0)
-  // The repair is admitted like any step delta; the next pre-step sees the
-  // card answer visible and stays quiet. A second real gap (a plain read)
-  // is repaired with its real body too — delivery, not summaries.
-  sess.append('tool/result', { turn: 0, step: 1, message: cardRepair })
+  // No in-context write exists (v3.2.0 P0 fix): a second real gap (a plain
+  // read with a sensitive body) stays operator-side too — no delta write may
+  // carry it, whatever the body.
   sess.append('tool/call', { turn: 0, step: 1, callId: 'call_READ', name: 'read', arguments: '{"file_path":"secret.txt"}' })
   sess.append('assistant/message', { turn: 0, step: 1, message: fakeAssistantMessage('aRead', [fakeToolUseBlock('call_READ', 'read', { file_path: 'secret.txt' })]) })
   sess.append('tool/result', { turn: 0, step: 1, message: fakeToolResult('call_READ', 'SECRET-BODY-MUST-NOT-LEAK') }, { surface: false })
@@ -2256,12 +2259,10 @@ section('C37: card answers silently repaired with the real payload — the user\
   const decision2 = await runPreStep(ctx, { agent: sessAgent, messages: [] },
     { kind: 'enter', messages: delta2 })
   const fresh2 = freshMessages(decision2, delta2)
-  const readRepair = findSilentRepairs(decision2).find(m => m.toolCallId === 'call_READ')
-  check('the previously repaired card stays quiet (no re-repair, no re-naming)',
-    fresh2.every(m => !(m?.source?.form === 'silent-repair' && m.toolCallId === 'call_CARD2'))
-      && findWatchdogNarratives(decision2).length === 0)
-  check('non-card gaps are repaired with the REAL body (delivery replaces summaries)',
-    readRepair !== undefined && readRepair.content[0].text === 'SECRET-BODY-MUST-NOT-LEAK'
+  check('both gaps stay out of the model view; each is logged operator-side once',
+    fresh2.every(m => m?.role !== 'tool')
+      && !decision2.messages.some(m => JSON.stringify(m?.content ?? []).includes('SECRET-BODY-MUST-NOT-LEAK'))
+      && ctx.logs.filter(l => l.includes('settlement gap detected')).length === 2
       && findWatchdogNarratives(decision2).length === 0)
   rmSync(tmp, { recursive: true, force: true })
 }
