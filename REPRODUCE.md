@@ -1,45 +1,25 @@
 # 复现手册（REPRODUCE）
 
-本仓库是 DSH 稳定性插件 `@local/tool-ledger-guard` 的事故案卷 + 代码现场快照。
-目标是：**clone 下来就能独立复跑全部验证**，不依赖作者机器上的任何私有状态。
+`@local/tool-ledger-guard` 的验证现场：clone 即可离线复跑全部测试，不依赖任何私有状态。
 
-## 0. 环境要求
+## 环境
 
-- Node.js ≥ 18（仅在跑测试时需要；本仓开发机用的是 v24.18.0）
-- 依赖已全部 vendor 进 `node_modules/`（@deepseek-ai/dsh-llm、dsh-session、schemastery、cordis 等 rc.3 真实包 + evidence_fork 数据），clone 即用，无需 npm install
-- Windows / Linux / macOS 均可（测试是纯 node 脚本，无平台相关调用）
+- Node.js ≥ 18；依赖已 vendor 进 `node_modules/`，无需 `npm install`
+- Windows / Linux / macOS 均可（纯 node 脚本）
+- 测试以相对路径导入 `../plugin/index.js`，必须在仓库根目录执行
 
-## 1. 复跑四套验证套件（期望全部通过）
+## 测试套件（期望全部通过）
 
 ```bash
-node tests/regression.mjs          # 期望结尾: passed: 235  failed: 0  + ALL GREEN
-node tests/pairing-safety.test.mjs # 期望结尾: 9 checks: 9 pass, 0 fail   (exit 0)
-node tests/c41-pairing-safety.mjs  # 期望结尾: C41 pairing-safety: 9 assertions passed (exit 0)
-node tests/hotfix-verify.test.mjs  # 期望结尾: 24 checks: 24 pass, 0 fail  (exit 0)
+node tests/regression.mjs          # 回归主套件，结尾 ALL GREEN
+node tests/pairing-safety.test.mjs # 配对安全：回执永不并入 user 消息
+node tests/c41-pairing-safety.mjs  # C41 配对安全断言组
+node tests/hotfix-verify.test.mjs  # hotfix 占位合成对抗性用例
 ```
 
-注意：`tests/` 里的脚本以相对路径 `../plugin/index.js` 导入被测插件，因此必须在仓库根目录下执行（或保持 tests/ 与 plugin/ 的相对位置不变）。
+本页是全仓唯一测试入口。`tests/` 其余脚本为一次性探针：`tests/debug-*.mjs` 调试、`tests/repro_demo.mjs` 病灶 A/B 演示、`tests/calibration_check.mjs` 相似度标定、`tests/declaration-lint.test.mjs` 宣告尾检查用例。
 
-## 2. 版本与完整性
-
-本仓库由 git 管理，版本、变更与内容完整性以提交历史和 git 对象为准。旧的
-`MANIFEST.md` 快照清单已移除，需要时仍可在历史提交里查到；发布产物（如插件 tgz）
-如需校验，单独计算该产物的哈希即可。
-
-## 3. v2.1.13 行为的单元级复现点
-
-工单 A（回执永不并入 user 消息）与工单 B（固定头部每会话首现）的可观察行为，
-在测试里有精确断言，逐条对应：
-
-| 行为 | 测试 | 断言要点 |
-|---|---|---|
-| 悬空 tool_use 尾 + 无 tool 宿主 → 回执本轮跳过 | c41 T1、T5；pairing-safety Shape 1 | annex 返回**同一数组引用**（零注入） |
-| 历史 user-only（配对安全）→ 独立尾追加，user 消息原样 | c41 T4；pairing-safety Shape 5 | 长度 +1，首元素引用不变，追加元素 === receipt.message |
-| 存在安全宿主（tool 消息）→ 附着 tool 尾，不越过悬空 assistant | c41 T3 | 宿主 content +1 块，`out[4] === undefined` |
-| 固定头部首现 | c41 T9 | 首次 `headerFull === true` 且含 TO RECOVER；`headerShown: true` 后变一行指引 |
-| 全 covered 塌缩不算首现 | （builder 内 `headerFull: !headerShown && !allCovered`） | 回归套件 v2.1.6 节覆盖文案兼容 |
-
-自己动手验证注入安全性（不跑测试也能手工复现）：
+## 手工验证注入安全性（不跑测试也能复现）
 
 ```bash
 node -e "
@@ -50,57 +30,23 @@ import('./plugin/index.js').then(async (g) => {
   ]);
   const msgs = [{ role: 'user', id: 'u1', content: [{ type: 'text', text: 'typed by human' }] }];
   const out = g.annexReceiptToMessages(msgs, receipt);
-  console.log('len +1 =', out.length === msgs.length + 1);       // true：独立追加
+  console.log('len +1 =', out.length === msgs.length + 1);        // true：独立追加
   console.log('user untouched =', out[0] === msgs[0]);            // true：原消息引用不动
   console.log('receipt is own message =', out[1] === receipt.message);
 })"
 ```
 
-## 4. 「延迟一轮」现象（案卷主线）的复现边界
+三行输出均为 true = 回执独立追加、user 消息原样不动。
 
-**诚实声明**：案卷主线记录的「工具结果延迟一轮可见」**不是**在任何机器上都能稳定重现的确定性 bug——
-按 2026-12-16 只读调查（案卷 #281 C 轨）的结论，它是本机特定组合下的**守卫误报表观**：
+## 可复现边界（诚实声明）
 
-- DSH 0.3.0-rc.2 的 `agent/pre-step` seam 中，`decision.messages` 只含本轮 inbox 认领项，
-  不含完整历史（rc.5 时代则是完整出站数组）；
-- 守卫 v2.1.0 以 `decision.messages` 为 diff 基准 → 在 rc.2 上每轮把「其实已经送达」的结算判为缺失
-  → 回执高频出现，wedge 升级后携带 4KB 截断体 → 模型的结果主通道变成回执附件，
-  表观即「当轮只见回执、下轮正文到」；
-- 行为学证据：rc.2 的配对校验器每请求必跑却从未 throw → wire 实际健康，结果从未真丢。
+「工具结果延迟一轮可见」这一历史现场记录，按 12-16 只读调查的定论属于守卫误报的表观：守卫早期版本以「本步新准入批次」为 diff 基准，历史上已送达的结果被误判缺失，回执高频出现，表观即「当轮只见回执、下轮正文到」；wire 配对校验器每请求必跑却从未 throw，结果从未真丢。可复现的部分是守卫机制与测试（上面几节，确定性）；「病态现场」本身需要旧版组合（rc.2 网关 + v2.1.12 及更早插件）才能观察。调查原文只在 Git 历史里；当前设计口径见 `docs/CLEAN-VIEW-WATCHDOG.md`。
 
-因此：**可复现的是「守卫机制与测试」（第 1–3 节，确定性）；不可复现的是「病态现场」本身**（需要
-本机 DSH rc.2 + 该插件 v2.1.12 及更早版本的组合）。若要在自己的 DSH 上观察类似现象，装 v2.1.12
-插件 + rc.2 网关即可看到高频回执；装 v2.1.13 后回执退化为按需（missing 才出）且永不并入 user 消息。
+## 两大工程产物
 
-## 5. 案卷阅读顺序建议
+| 层 | 产物 | 位置 |
+|---|---|---|
+| Agent 层（检测+缓冲） | 插件：结算回执、同签名重放缓存、宣告尾检查、TURN_END 协议 | `plugin/` |
+| Wire 层（根治放大器） | skill：pending 校验 throw → 合成占位 tool_result | `skill/dsh-pairing-hotfix/` |
 
-1. `docs/PHENOMENON.md` — 最初现象（2026-12-07 之前）
-2. `case/WEDGE-CASE-20261207.md` — 主案卷 #1–#281（每批次 PRE/POST 指纹断言链，可逐条对照 git log）
-3. `docs/GATEWAY-REPRO-RESOLVED.md` — 12-07 事故的网关复现与结论
-4. `docs/WSD-WIRE-ANALYSIS.md` — wire 层配对算法解剖（FM1/FM2 失败模式）
-5. 回到第 4 节 — 为什么「延迟一轮」最终定案为误报表观
-
-## 6. 本仓库不含的内容（及原因）
-
-- `wsd-probe.log`（57MB 探针原始日志）— 过大；关键摘录已进案卷
-- `*.bak-*` 版本备份、`*.tgz` 归档、`v21x-apply.mjs` 补丁脚本 — 施工噪音，git 历史本身即是版本链
-- DSH 上游源码 — 版权/体积原因不入仓；上游行为以案卷中的 文件:行号 引用为准
-
-
-## 7. 解决方案层（本仓的两大工程产物）
-
-事故的完整应对是两层防御，本仓各含其一代码：
-
-| 层 | 产物 | 位置 | 作用 |
-|---|---|---|---|
-| Agent 层（检测+缓冲） | `@local/tool-ledger-guard` 插件 | `plugin/` | 同签名重放缓存、结算回执（settlement receipt）、配对安全注入（v2.1.13：永不并入 user 消息）、复读封顶、老化退场 |
-| Wire 层（根治放大器） | `dsh-pairing-hotfix` skill | `skill/dsh-pairing-hotfix/` | 把 dsh-llm-deepseek 的 pending 校验器从 `throw LlmError` 改为合成占位 tool_result——根治「工具结果丢失→失明→自锁」放大器 |
-
-skill 要点（`skill/dsh-pairing-hotfix/SKILL.md` + `scripts/apply-hotfix.mjs`）：
-- **幂等**：内容锚点 + 自由变量断言 + 区域哈希 epoch 戳（反 ABA），重复执行安全
-- **自动备份可回滚**：补丁前落 `.bak-*`，回滚即还原
-- **适用场景**：DSH 经 npx 重装/升级后热补丁被冲掉（2026-12-16 实测发生过一次，见案卷 #281 C 轨）
-- 复跑方式：`node skill/dsh-pairing-hotfix/scripts/apply-hotfix.mjs`（需要本机装有 DSH 的 dsh-llm-deepseek；详读 SKILL.md 后再用）
-
-插件层的单元级行为复现见第 3 节；wire 层补丁的效果验证见 `docs/HOTFIX-REVIEW-VERDICT.md`
-与 `tests/hotfix-verify.test.mjs`（24 项对抗性用例：占位合成、结果齐全零占位、尾部悬空、连续缺失、重复 id fail-loud、混合历史、守卫附注共存）。
+历史调查与过程记录只在 Git 历史里，正文不再保留。

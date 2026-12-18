@@ -1,34 +1,25 @@
 # dsh-repeat
 
-DSH 稳定性插件 `@local/tool-ledger-guard` 及其事故案卷、复现测试的维护仓库。
+DSH 稳定性插件 `@local/tool-ledger-guard` 及其配套热补丁、回归测试的维护仓库：让不可靠上游链路对模型不可见，让重复调用与丢失结果可检测、可恢复。
 
-## 内容
+> 文档规矩（A/B 白名单、过程稿处置、路牌维护）见 `docs/DOC-CONVENTIONS.md`，改动任何 `.md` 前先读它。
+
+## 从哪看起
+
+- `docs/CLEAN-VIEW-WATCHDOG.md` — 当前设计方向与下一步实施输入
+- `plugin/README.md` — 插件能力、回执协议与开关（产品入口）
+- `skill/dsh-pairing-hotfix/SKILL.md` — wire 层配对校验器热补丁（产品入口）
+- `REPRODUCE.md` — 唯一测试入口：环境要求、测试命令、可复现边界
+
+## 目录
 
 | 路径 | 说明 |
 |---|---|
-| `plugin/` | 插件本体与安装描述 |
-| `tests/` | 四套可离线运行的回归与对抗性测试 |
-| `docs/` | 设计、调查与交付文档。当前方向见 `docs/CLEAN-VIEW-WATCHDOG.md` |
-| `case/` | 主案卷与 2026-12-16 的证据包（`case/evidence-2026-12-16/`） |
-| `evidence_fork/` | 事故期的原始会话与校验数据 |
-| `skill/dsh-pairing-hotfix/` | wire 层配对校验补丁 |
-| `REPRODUCE.md` | 环境要求、测试命令、阅读顺序与复现边界 |
+| `plugin/` | 插件本体（bundle 零依赖、零构建） |
+| `tests/` | 离线回归与对抗性测试 |
+| `docs/` | 设计方向、部署手册、文档规矩 |
+| `skill/` | DSH 安装树热补丁 skill |
 
-## 测试
+## 测试 / 运行
 
-在仓库根目录运行：
-
-```bash
-node tests/regression.mjs
-node tests/pairing-safety.test.mjs
-node tests/c41-pairing-safety.mjs
-node tests/hotfix-verify.test.mjs
-```
-
-完整说明与预期输出见 `REPRODUCE.md`。
-
-## 事故材料
-
-- 主案卷：`case/WEDGE-CASE-20261207.md`
-- 12-16 原始证据：`case/evidence-2026-12-16/README.md`
-- 当前设计方向：`docs/CLEAN-VIEW-WATCHDOG.md`
+在仓库根目录运行；命令与预期输出见 `REPRODUCE.md`（唯一测试入口）。
