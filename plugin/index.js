@@ -29,8 +29,11 @@
  *   v2.0.0 raises both guards from per-tool patches to mechanism level:
  *   A    universal settlement receipt (通用结算回执): at every `agent/pre-step`
  *        the plugin folds the persisted session event stream and diffs it
- *        against the model-visible prefix (`session.deriveMessages()`, the
- *        same source buildRequest uses). Any settlement that really happened
+ *        against the model-visible prefix (v3.1.0: the UNION of
+ *        `session.deriveMessages()` — the same source buildRequest uses —
+ *        and the pre-step decision.messages delta, whose items reach the
+ *        session only at step time; see the basis-selection comment).
+ *        Any settlement that really happened
  *        (a settled `tool/call` whose `tool/result` is absent from the
  *        prefix — card answers included, the mechanism knows no tool names —
  *        or a persisted user steer message absent from the prefix) is named
@@ -1246,9 +1249,12 @@ export function buildSettlementReceipt(prefix, events, options = {}) {
   // only; later receipts carry the items plus a one-line pointer. headerFull
   // on the return lets the caller mark the flag only when a receipt that
   // carried the full header actually reached the wire.
-  const headerLines = headerShown
-    ? ['[tool-ledger-guard] settlement receipt (回执): the full recovery guide came with an earlier receipt this session — reconcile the items below; to recover a missing body re-send THAT call unchanged (same-signature replay returns it inline).']
-    : [
+  // v3.1.0 (#307): a receipt whose items are ALL user messages gets its own
+  // guide — a user message is never model-resendable, so the re-send/NOEMIT
+  // coaching is noise there (the #306 false positives were exactly such
+  // msg-only receipts in zero-tool-call chats).
+  const msgOnly = items.length > 0 && items.every((item) => item.kind === 'message')
+  const callGuideFull = [
     '[tool-ledger-guard] settlement receipt (回执): the following settled item(s) really happened,',
     'but their results are missing from the history you can see — reconcile with them first.',
     'Guard note: receipts are active — prefer fewer calls per turn; bodies may arrive one turn late.',
@@ -1275,7 +1281,22 @@ export function buildSettlementReceipt(prefix, events, options = {}) {
     'To re-verify LATEST on-disk/world state instead, use a materially different',
     'call. Judge success by outcome markers, never by "no result = failed".',
     'This receipt does not remove or block anything — your history simply lacks these items.',
-    ]
+  ]
+  const headerLines = msgOnly
+    ? (headerShown
+      ? ['[tool-ledger-guard] settlement receipt (回执): user message(s) below settled into the session but are missing from the history you can see — the model cannot re-send user messages; if one mattered, ask the user to restate it.']
+      : [
+      '[tool-ledger-guard] settlement receipt (回执): the following user message(s) really happened,',
+      'but they are missing from the history you can see — reconcile with them first.',
+      // v3.1.0 (#307): msg-only receipts never coach a re-send — a user
+      // message cannot be re-issued by the model; the only honest recovery
+      // is a user restatement.
+      'A user message cannot be re-sent by the model — if one mattered, ask the user to restate it.',
+      'This receipt does not remove or block anything — your history simply lacks these items.',
+      ])
+    : (headerShown
+      ? ['[tool-ledger-guard] settlement receipt (回执): the full recovery guide came with an earlier receipt this session — reconcile the items below; to recover a missing body re-send THAT call unchanged (same-signature replay returns it inline).']
+      : callGuideFull)
   const text = [...headerLines, ...lines].join('\n')
   // v2.1.5 — coveredByHotfix: an all-covered receipt (plain tool-result gaps,
   // none escalating) collapses to a two-line preamble; full preamble otherwise.
@@ -2458,7 +2479,9 @@ export function apply(ctx, config) {
   //     intent, not a lost loop, and must execute fresh.
   // (2) Feature A — the universal settlement receipt. The default decision is
   //     awaited first, then the committed event stream is diffed against
-  //     decision.messages — the ACTUAL message array about to be sent.
+  //     the union basis selected below — since the inbox-claim architecture
+  //     decision.messages is only the claimed DELTA, not the outgoing array
+  //     (v3.1.0 #307; details at the basis-selection diff site).
   //     v2.1.0 CHANGE OF BASIS: v2.0.0 diffed `session.deriveMessages()`,
   //     assuming it equals what the model receives. The 2026-12-07 incident
   //     (GATEWAY-REPRO.md) proved the loss can happen BETWEEN deriveMessages
@@ -2515,12 +2538,34 @@ export function apply(ctx, config) {
       }
       return decision
     }
-    // Basis selection: prefer the outgoing decision.messages; fall back to
-    // deriveMessages() only when the decision carries no usable array.
+    // Basis selection (v3.1.0 #307 — DELTA-BASIS FIX, false-receipt root
+    // cause): decision.messages is NOT the outgoing history in the current
+    // dsh-agent-loop. The default 'enter' decision carries only the claimed
+    // inbox delta plus the runtime context (preStep:
+    // `messages: context === void 0 ? claimed : [...claimed, context]`; an
+    // empty decision.messages literally ends the turn), step() then admits
+    // that delta into the session, and buildRequest derives the actual
+    // outgoing array from the SESSION (`session.deriveMessages()`).
+    // v2.1.0's "honest basis" premise (the decision IS the full array)
+    // silently died with that architecture: diffing the whole settled event
+    // stream against the delta alone made every historical settlement look
+    // lost — user messages fired exactly one false receipt each (the msg
+    // loop's receipted-once skip self-silenced them: #306
+    // session-7cd75983, pure chat, zero tool calls, five "missing user
+    // message" items; live repro 2026-12-18: every synthetic goal_round/
+    // system-reminder message fired once), and settled calls re-fired into
+    // every receipt forever (the call loop never skips receipted items;
+    // repeat-cap only bounds their bodies). The honest observable basis is
+    // the UNION: deriveMessages() vouches for everything already admitted
+    // to the session (id-carrying internal Message shape), decision.messages
+    // vouches for the pending delta that reaches the session only at step
+    // time (the v2.1.0 lesson, kept for exactly those fresh items).
     publishSessionToRecoverySlot(session)
-    const prefix = Array.isArray(decision.messages)
-      ? decision.messages
-      : (typeof session.deriveMessages === 'function' ? session.deriveMessages() : undefined)
+    const derived = typeof session.deriveMessages === 'function' ? session.deriveMessages() : undefined
+    const outgoingDelta = Array.isArray(decision.messages) ? decision.messages : undefined
+    const prefix = outgoingDelta !== undefined
+      ? (Array.isArray(derived) ? [...derived, ...outgoingDelta] : outgoingDelta)
+      : derived
     if (!Array.isArray(prefix)) return decision
     try {
       const receipt = buildSettlementReceipt(prefix, session.snapshotEvents(), {

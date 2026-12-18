@@ -523,3 +523,33 @@
 - 三论据证据锚: ①v3 后 NOEMIT 未消失=案卷 L456 按日率(12/18=83% 恰为部署日)+L460 活体6次+L468 施工断裂×3+L495 标记不免疫但形态严格更优+本 push 会话标本(宣告定向提取后该轮窗口零结算且其后各回执无条目，换签名补发 call_faf918ae settled 09:32:29Z；另本会话 09:33-09:34Z 两连：幂等追加宣告与案卷尾读宣告各自连续两回执零结算，write 参照 call_4655a6e9 一轮即达——非快照滞后量级) ②护栏此刻仍在接活=本会话回执链 10+ 条全带 call id+时间戳(4 user msg 正文迟到 msg 01d40264/c70bc515/6563045c/626023d0；3 调用正文迟到 call_9ef61aa8/call_52a5fe7b/call_82e94bbc settled 09:23:12-09:23:20Z；sync 首跑 Permission denied 与 ReadOnly 修复→commit 15d5b7e 均由迟到正文揭示)，v3 协议段每轮在场([tlg-declaration-notice]) ③shadow 未对账=磁盘实测 tool-ledger-guard-stream.log 不存在(09:29Z，rc.3 shadow 只走 daemon stdout #304 已记)，N≥20 协议零回合
 - 诚实注记: 回执快照与调用结算存在竞态，「宣告后窗口零结算」内含删失；真值裁决需 store 级 stream 真值表(#296 口径 EMIT⟺tool-call-chunks)，客户端内不可分——证据文档只报可观察量
 - 处置: docs/RETIRE-VETO-EVIDENCE-20261218.md 入仓(源 6v\dsh_repeat\ 同名 md5 a25ca1c3c404424e37f703b2fc53c33a 46L，call_4655a6e9 settled 09:33:56Z)+本条目
+
+## #306 [统筹 2026-12-18] NOEMIT 风暴实录 + 论据四（guard=模型态势感知）+ 纯闲聊会话误报回执分析（session-7cd75983）
+- 风暴实录: 09:36-09:39Z lead 会话 20+ 轮零结算（宣告后无 tool_use，回执快照连续空窗）；期间按回执协议请用户压缩，压缩未行风暴自愈；破口形态=短文本+立即调用（#296 行为侧 A/B 复刻）。风暴中 TLG 回执/重放护栏实战有效：同签名重放纪律拦住 sync-commit.sh 盲重跑（防双提交），回执文案给出恢复路径与升级条件。
+- 论据四（用户发明）: 删 guard 则模型在风暴中零态势——最轻盲转、最重静默分叉（模型以为调用已发生、向用户谎报成功）；guard 回执=模型的本体感觉。三论据证据附录 docs/RETIRE-VETO-EVIDENCE-20261218.md 已随 dc12caf 入仓，本风暴为其活体续篇。
+- session-7cd75983 误报分析（用户发现于纯闲聊对话，store 取证 6v\session-7cd75983.jsonl 237KB/36 行）: 2 turn，2 assistant 全纯文本（stream 零 tool-call-chunks，tool/call=0）；turn 2 注入 settlement receipt 声称 turn 1 的 5 条 user 消息（870e1895/bcabc989/82383bfd/f4fc70a8/885babf6，即闲聊正文+system reminders）missing from history——五条全部实证在库（L13-L18），且 assistant reasoning 显式对账（I actually do see those messages... The receipt claims they are missing）后驳回误报、照常闲聊（canary 过：零调用零重放零实损）。declaration-notice 每轮注入+turn-end-protocol 段在场（order 9500）——纯闲聊会话全套 apparatus 照转。
+- 机制判读: msg 类条目的「模型已见」基线在零结算会话失灵——护栏只知自己的投递账本，不见模型实际可见历史（PR#1 preStep 增量基准论「尺子坏了」第二活体标本；#299 判词复验：尺子误报活体成立、无害化靠纪律）。误报成本=上下文毒化+未警告模型实损风险。
+- v2.4 候选票+2: ①msg 类回执降级 informational（去 TO RECOVER 催促话术）②零 tool-call 会话静默 msg 回执（或发前对账 outgoing request payload，在场即标 seen 不发）。
+
+## #307 [2026-12-18T10:28Z] msg 误报根因钉死 + v3.1.0 union basis 修复（活体复现 13+ 例）
+
+**触发**：goal「查明为什么会有误报，解决bug，提交并push」。#306 遗留诚实边界（msg 回执 builder 精确代码行未钉死）在本会话直接活体复现：checkpoint 压缩后 13+ 条合成 user 消息（goal_round × N、system-reminder、skills catalog、checkpoint 本体）各触发恰好一次「missing user message」回执条目，与 session-7cd75983 五连误报同构。
+
+**根因（证据链，全部实读）**：
+1. `dsh-agent-loop/lib/index.js` preStep L719-731：pre-step 默认 `enter` 决策的 `decision.messages` = `this.inbox.claim(target, turn)`（**inbox 增量**）+ runtime context。铁证 L768-769：`decision.messages.length === 0` 直接结束 turn——全量历史不可能为空，故它只能是增量。
+2. 同文件 step() L871-877：decision.messages 的内容在 step 时点才 `session.append("user/message", ...)` 入库；L879/L1089：`buildRequest` 内 `session.deriveMessages()` 才是真实 outgoing 数组的来源。
+3. 结论：插件 v2.1.0「换基」前提——decision.messages 是「即将发出的全量数组」——在 inbox-claim 架构下已死。diff 对象实际是增量 → 全部历史结算项「看起来丢了」。
+
+**两种误报形态（本会话+金标本全部吻合）**：
+- call 项：call 循环（L1139-1167）永不跳过已回执项（receiptedCallIds 只用于 wedge escalation 升级），windowMs=0 时永远在窗内 → **每张回执永久重列全部历史已结算调用**（repeat-cap 只封正文，第 3 次起 repeat-capped）。本会话回执从 2 条目滚到 8+ 条目即此机制。
+- msg 项：msg 循环（L1168-1174）`receiptedMessageIds.has(id) → skip` 无条件静默 → **每条 user 消息恰好误报一次**。纯闲聊零 tool call 会话（#306）的回执内容全部是误报 msg 条目 → 用户看到「tool use 警告」体感。v2.4 候选票②（零 tool-call 会话静默）作废：basis 修复后，msg 条目若再报即真缺口，不该静默。
+
+**修复（v3.1.0，本仓 plugin/index.js + package.json）**：
+1. basis 选择改为 **union（deriveMessages() ∪ decision.messages）**：deriveMessages 担保已入库历史（内部 Message 形状带 `id: MessageId`，dsh-llm message.d.ts L150/L168-169 实证），decision.messages 担保 step 时才入库的 pending 增量（v2.1.0 对新发内容的观察保留）。真丢失检测能力不变：union 里都不在才报。
+2. msg-only 回执专属指引：全 msg 条目回执不再催 resend（user 消息模型不可重发），改为「ask the user to restate it」。
+3. 文件头 Feature A 描述、Seam 5 注释同步修正（移除「ACTUAL message array about to be sent」过时声明）。
+4. package.json 3.0.0 → 3.1.0，description 追加根因段。
+
+**验证**：`node --check` SYNTAX_OK；ConvertFrom-Json OK version=3.1.0；四修丁各自 fingerprint 落盘（最终 index.js 161087 bytes / 3105 lines）。诚实边界：本会话自身仍运行 v3.0.0（插件已加载），修复对新 session/DSH 重启生效；生效判据 = 新会话回执回到「零注入零噪声」合同（历史结算项不再重列、合成 user 消息零误报），可在 shadow 日志核对。
+
+**运维实录（本节）**：长分析文本+尾部挂调用连续两次 NOEMIT（调用未结算即消失）；短文本+立即调用稳定出膛——#296 破口形态第 3/4 次验证。apply_patch 六丁合一因 package.json hunk 不匹配整体被拒（原子回滚零副作用），拆小步逐个 edit 全部落盘。
