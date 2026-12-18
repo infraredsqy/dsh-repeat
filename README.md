@@ -17,6 +17,7 @@ DSH 稳定性插件 `@local/tool-ledger-guard` 及其配套热补丁、回归测
 |---|---|
 | `plugin/` | 插件本体（bundle 零依赖、零构建） |
 | `tests/` | 离线回归与对抗性测试 |
+| `tools/` | 仓库工具（本地真 DSH 测试台等） |
 | `docs/` | 设计方向、部署手册、文档规矩 |
 | `skill/` | DSH 安装树热补丁 skill |
 

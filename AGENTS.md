@@ -7,4 +7,5 @@
 - `plugin/` — 插件本体 @local/tool-ledger-guard（能力与开关见其 README）
 - `tests/` — 离线回归与对抗性测试（运行方式见 REPRODUCE.md）
 - `docs/` — 设计方向、部署手册、文档规矩
+- `tools/` — 仓库工具（本地真 DSH 测试台等，用法见目录内 README）
 - `skill/` — DSH 安装树热补丁 skill

@@ -5,6 +5,7 @@
 ## 安装 / 卸载
 
 - 安装：DSH 会话内 `plugin_manager` → `install_bundle`，target = 本仓 `plugin/` 的绝对路径；或 DSH UI：Plugins → Add plugin 选该目录
+- 打包安装：`plugin/` 的 `npm pack` 产物经 CLI `dsh plugin --profile <name> add <tgz>` 安装（本地真 DSH 测试台即此路径）；挂载靠包内 `cordis.patch.yml`（`package.json` 的 `dsh.bundle.patch` 声明、`files` 清单随包分发），缺它则安装后不挂载
 - 停用：`set_plugin target=include:tool-ledger-guard enabled=false`（不必卸载）；卸载：`remove_bundle`
 - 全部配置键与默认值见 `plugin/index.js` 的 `apply()` 末尾汇总日志
 

@@ -19,6 +19,14 @@ node tests/hotfix-verify.test.mjs  # hotfix 占位合成对抗性用例
 
 本页是全仓唯一测试入口。`tests/` 其余脚本为一次性探针：`tests/debug-*.mjs` 调试、`tests/repro_demo.mjs` 病灶 A/B 演示、`tests/calibration_check.mjs` 相似度标定、`tests/declaration-lint.test.mjs` 宣告尾检查用例。
 
+## 本地真 DSH 测试台（健康回合 A/B）
+
+```bash
+node tools/testbed/run.mjs --scenario healthy --json
+```
+
+真实 DSH（版本钉死）headless + 本地确定性假模型，从打包产物安装插件做启用/停用（`TLG_DISABLE=1`）A/B；需要真实 DSH 全局安装与 pnpm，其余完全隔离（独立 DSH home、profile、用户目录与工作目录）。运行产物默认落仓库 `.tmp/testbed/`，不进版本库。参数、隔离口径与结构化读数说明见 `tools/testbed/README.md`。
+
 ## 手工验证注入安全性（不跑测试也能复现）
 
 ```bash
