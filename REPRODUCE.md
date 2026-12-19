@@ -4,7 +4,7 @@
 
 ## 环境
 
-- Node.js ≥ 18；依赖已 vendor 进 `node_modules/`，无需 `npm install`
+- Node.js ≥ 18（离线套件）；`tools/testbed/` 的 `.zstd` 会话采集需 Node.js ≥ 22.15（内置 `zlib.zstdDecompressSync`）。依赖已 vendor 进 `node_modules/`，无需 `npm install`
 - Windows / Linux / macOS 均可（纯 node 脚本）
 - 测试以相对路径导入 `../plugin/index.js`，在仓库根目录执行
 
