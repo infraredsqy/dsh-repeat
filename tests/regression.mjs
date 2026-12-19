@@ -48,6 +48,7 @@ await import('./regression/receipt-fold.mjs')
 await import('./regression/read-window-replay.mjs')
 await import('./regression/clean-view-watchdog.mjs')
 await import('./regression/integration-v210.mjs')
+await import('./regression/audit-fixes.mjs')
 
 // Mid-suite checkpoint: anything failed so far exits 1 before the hotfix
 // probes run (the v2.1.6 block flips the probe pin, so it stays last).

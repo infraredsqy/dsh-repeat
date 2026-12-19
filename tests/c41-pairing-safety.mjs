@@ -35,36 +35,56 @@ const ok = (label) => { n += 1; console.log(`  ok ${n} - ${label}`) }
 // --- the validator, verbatim semantics ---------------------------------------
 function validatePairing(messages) {
   let pending = new Set()
+  let afterAssistant = false
   for (const message of messages) {
     if (message.role === 'assistant') {
+      if (pending.size > 0) {
+        throw new Error('DeepSeek Messages tool calls need immediate results (dangling tool_use before next assistant)')
+      }
       const calls = (message.content ?? []).filter((b) => b.type === 'tool_use')
       pending = new Set(calls.map((b) => b.id))
       if (pending.size !== calls.length) {
         throw new Error('DeepSeek Messages tool calls need immediate results (dup ids)')
       }
-      // real code also throws HERE if pending.size > 0 is checked at the NEXT
-      // assistant boundary without intervening results; we model that by
-      // checking at the next assistant and at the end (below).
+      afterAssistant = true
+      continue
     }
-    if (Array.isArray(message.content)) {
-      const results = message.content.filter((b) => b.type === 'tool_result')
-      for (const result of results) {
-        if (!pending.delete(result.tool_use_id)) {
-          throw new Error('DeepSeek Messages tool calls need immediate results (orphan result)')
+    if (message.role === 'tool') {
+      if (Array.isArray(message.content)) {
+        const results = message.content.filter((b) => b.type === 'tool_result')
+        for (const result of results) {
+          if (!pending.delete(result.tool_use_id)) {
+            throw new Error('DeepSeek Messages tool calls need immediate results (orphan result)')
+          }
         }
       }
-    }
-    // Session-level shape: a tool-role message carries its result id in
-    // toolCallId (the wire maps it to a tool_result block; the real validator
-    // consumes ids from both placements — see the header note above).
-    if (message.role === 'tool' && typeof message.toolCallId === 'string') {
-      pending.delete(message.toolCallId)
-    }
-    if (message.role === 'assistant' && pending.size > 0) {
-      // the real code throws when the NEXT message arrives with pending
-      // non-empty relative to THIS assistant — modeled via look-ahead below;
-      // here we only flag dangling at end-of-loop
+      if (typeof message.toolCallId === 'string') {
+        if (!pending.delete(message.toolCallId)) {
+          throw new Error(`DeepSeek Messages tool calls need immediate results (orphan toolCallId ${message.toolCallId})`)
+        }
+      }
       continue
+    }
+    if (message.role === 'user') {
+      const results = Array.isArray(message.content)
+        ? message.content.filter((b) => b.type === 'tool_result')
+        : []
+      if (results.length > 0) {
+        for (const result of results) {
+          if (!pending.delete(result.tool_use_id)) {
+            throw new Error('DeepSeek Messages tool calls need immediate results (orphan result)')
+          }
+        }
+        if (pending.size > 0) {
+          throw new Error('DeepSeek Messages tool calls need immediate results (partial tool_result in user message)')
+        }
+        afterAssistant = false
+        continue
+      }
+      if (afterAssistant && pending.size > 0) {
+        throw new Error('DeepSeek Messages tool calls need immediate results (intervening user message before results)')
+      }
+      afterAssistant = false
     }
   }
   if (pending.size > 0) {

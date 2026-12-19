@@ -159,7 +159,7 @@ section('Tier C: replay, freshness, fingerprint, cards, destructive guard, re-an
   tools.get('ask_user_question').execute = async () => hold2.promise
   const thirdRun = pipe.run({ callId: 'h3', name: 'ask_user_question', arguments: { q: 'color?' }, agent })
   await new Promise(resolve => setImmediate(() => setImmediate(resolve)))
-  check('post-answer identical ask is allowed to execute again', pipe.bodyCount('ask_user_question') >= 1)
+  check('post-answer identical ask is allowed to execute again', pipe.bodyCount('ask_user_question') === 2)
   hold2.resolve({ choice: 'red' })
   const third = await thirdRun
   check('third call result delivered', third.isError === false && JSON.stringify(third.content).includes('red'))

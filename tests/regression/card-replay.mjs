@@ -469,7 +469,7 @@ check('mapSelectedLabel maps a unique isolated best (the 12·1 night post pair)'
     ])
     return mapped !== undefined && mapped.exact === false
       && mapped.label === '先在真实会话冒烟验收（推荐）'
-      && mapped.sim >= guard.LABEL_MAP_AMBIGUITY_MARGIN && mapped.sim < 1
+      && mapped.sim >= 0.2 && mapped.sim < 1
   })())
 
 check('mapSelectedLabel refuses matches below the similarity floor',

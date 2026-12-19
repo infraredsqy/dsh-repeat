@@ -26,6 +26,9 @@ function deepseekPairingValidate(messages) {
   let pending = new Set()
   for (let i = 0; i < messages.length; i += 1) {
     const message = messages[i]
+    if (message.role === 'tool') {
+      return { ok: false, reason: `${WIRE} (orphan tool message ${message.toolCallId ?? message.id ?? i})` }
+    }
     if (message.role !== 'assistant') continue
     const calls = (Array.isArray(message.content) ? message.content : [])
       .filter((block) => block.type === 'tool_use')

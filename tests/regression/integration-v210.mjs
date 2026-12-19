@@ -93,7 +93,7 @@ section('C33: v2.1.0 create guard — near-identical creation is annotated, neve
   check('create guard: the stamp advises verify-first (no blind re-creation)',
     text.includes('get_goal / team_task_list') || text.includes('reconcile with the earlier'))
   // A materially different creation is NOT stamped.
-  const r3 = await pipe.run({ callId: 'cg3', name: 'create_goal', arguments: { objective: '买牛奶鸡蛋面包并预约周末牙医体检' } })
+  const r3 = await pipe.run({ callId: 'cg3', name: 'create_goal', arguments: { objective: '买牛奶鸡蛋面包并预约周末牙医体检' }, agent })
   const text3 = (r3.content ?? []).map(block => block.type === 'text' ? block.text : '').join('\n')
   check('create guard: a materially different objective carries no stamp',
     !text3.includes('create-near-duplicate'))
@@ -143,9 +143,27 @@ section('C34: v2.1.0 window replay downgrade — no freshness anchor means no bl
   const text3 = (r3.content ?? []).map(block => block.type === 'text' ? block.text : '').join('\n')
   check('window replay: unchanged file and valid anchor still replay with the banner',
     text3.includes('[tool-ledger-guard] replayed') && text3.includes('version-2-longer'))
-  // No-anchor downgrade: craft a ledger entry whose targetPath is undefined by
-  // using a read whose args carry NO file_path (e.g. a grep-less probe tool is
-  // out of the read set; instead use a read with an unrecognized arg shape).
+  // No-anchor downgrade: an A-B-A read whose arguments carry NO recognized
+  // targetPath field has targetPath === undefined, so the window path must
+  // run fresh and stamp `freshness unanchored` instead of serving stale cache.
+  const noAnchorTools = makeTools(tmp)
+  noAnchorTools.set('read', {
+    name: 'read',
+    output: { render: (_args, value) => [{ type: 'text', text: String(value) }] },
+    async execute(a) { return `no-anchor:${a.custom_ref}` },
+  })
+  const noAnchorCtx = stubCtx(tmp)
+  guard.apply(noAnchorCtx, {})
+  const pipeNoAnchor = new MiniPipeline(noAnchorCtx, noAnchorTools)
+  await pipeNoAnchor.run({ callId: 'na1', name: 'read', arguments: { custom_ref: 'doc-1' }, agent })
+  await pipeNoAnchor.run({ callId: 'na2', name: 'read', arguments: { custom_ref: 'doc-2' }, agent })
+  const rNoAnchor = await pipeNoAnchor.run({ callId: 'na3', name: 'read', arguments: { custom_ref: 'doc-1' }, agent })
+  const textNoAnchor = (rNoAnchor.content ?? []).map(block => block.type === 'text' ? block.text : '').join('\n')
+  check('window replay: targetPath === undefined downgrades to fresh read with freshness unanchored stamp',
+    pipeNoAnchor.bodyCount('read') === 3
+      && !textNoAnchor.includes('[tool-ledger-guard] replayed')
+      && textNoAnchor.includes('freshness unanchored'))
+  // Vanished anchor target also executes fresh.
   const pipe2 = new MiniPipeline(ctx, makeTools(tmp))
   const oddArgs = { path: 'a.txt' } // 'path' IS in fingerprintTargetArgs — resolves fine.
   await pipe2.run({ callId: 'w4', name: 'read', arguments: oddArgs, agent })
