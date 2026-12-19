@@ -28,7 +28,7 @@
 
 ## 下一步
 
-1. ~~固化协议~~（已落地为 `plugin/lib/fallback-continue.js` 的判定/文案/预算/错误终端 + `tests/fallback-continue.test.mjs` 不变量）。
+1. ~~固化协议~~（已落地为 `plugin/lib/fallback-continue.js` 的判定/文案/预算/错误终端；`tests/fallback-continue.test.mjs` 只钉判定、预算、结果标记与策略管线，端到端见隔离测试台）。
 2. ~~实现续走~~（离线完成）。
 3. ~~真实 DSH 场景~~（隔离测试台已验收：续走全链路、3 次耗尽、重启/恢复/分叉）。
 4. 「合法挂回」留档形状保持留档；缺口触发集实测不可达，除非真实部署出现可达缺口，否则不动。

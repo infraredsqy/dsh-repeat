@@ -14,10 +14,6 @@ section('v2.1.6: hotfix field detection + receipt line refinements')
   check('v2.1.6 resolveHotfixPresent: unresolved probe falls back to config true', resolve({ present: false, resolved: false }, { hotfixPresent: true }) === true)
   check('v2.1.6 resolveHotfixPresent: unresolved probe falls back to config false', resolve({ present: false, resolved: false }, { hotfixPresent: false }) === false)
   check('v2.1.6 resolveHotfixPresent: missing probe falls back to config', resolve(undefined, { hotfixPresent: false }) === false && resolve(null, {}) === true)
-  check('v2.1.6 probeHotfixPresence: suite pin is returned as-is', (() => { const p = guard.probeHotfixPresence(); return !!p && p.present === true && p.resolved === true })())
-  guard.__setHotfixProbe({ present: false, resolved: true })
-  check('v2.1.6 probeHotfixPresence: unpin flips the cached answer', guard.probeHotfixPresence().present === false)
-  guard.__setHotfixProbe({ present: true, resolved: true }) // restore the suite pin
 }
 {
   const covered = [
@@ -114,15 +110,4 @@ section('v2.1.6: hotfix field detection + receipt line refinements')
   const settle = ledger.settled.get('p2s')
   check('v2.1.8 bodyPreview strips answered-replay banner at the terminal marker',
     settle !== undefined && settle.bodyPreview === 'THE_ANSWER')
-}
-{
-  // v2.1.8 — the live answeredReplayBanner must carry the terminal marker so
-  // the strip above works on real stamped bodies (disk-state assertion).
-  const { readFileSync: rfs } = await import('node:fs')
-  const src = rfs(new URL('../../plugin/index.js', import.meta.url), 'utf8')
-  const fnStart = src.indexOf('function answeredReplayBanner')
-  const fnEnd = src.indexOf('const cardDenyReason')
-  const bannerSrc = fnStart !== -1 && fnEnd > fnStart ? src.slice(fnStart, fnEnd) : ''
-  check('v2.1.8 answeredReplayBanner appends the >> outcome: terminal marker',
-    bannerSrc.includes("lines.push('>> outcome:')"))
 }

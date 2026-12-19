@@ -1,6 +1,6 @@
 // P2-A card-answer replay: pure helper checks, integration C12-C20,
 // v1.3.0 fuzzy option-label mapping (C22-C23).
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { guard, check, section, stubCtx, MiniPipeline, agent, makeTools, PromiseWithResolvers } from './harness.mjs'
@@ -119,6 +119,32 @@ function makeBlockingAsk(pipeRef, holdRef) {
   }
 }
 
+/** Drain pending microtasks + one macrotask turn so a held body is observably pending. */
+function drainPending() {
+  return new Promise(resolve => setImmediate(() => setImmediate(resolve)))
+}
+
+const REPLAY_TIMEOUT = Symbol('card-replay-timeout')
+
+/**
+ * Await a replay run, failing fast with a sentinel if it does not settle
+ * promptly. The timeout is always cleared, so a replay success adds no wait
+ * and cannot keep the process alive.
+ */
+async function settleWithin(promise, ms = 2000) {
+  let timer
+  try {
+    return await Promise.race([
+      promise,
+      new Promise(resolve => {
+        timer = setTimeout(() => resolve(REPLAY_TIMEOUT), ms)
+      }),
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 // C12 — P2-A: answered card + variant re-ask ⇒ answer replayed, body not re-run.
 {
   section('C12: P2-A answered-replay of a variant re-ask (the incident loop)')
@@ -140,21 +166,20 @@ function makeBlockingAsk(pipeRef, holdRef) {
     && !JSON.stringify(resultA.content).includes('tool-ledger-guard'))
 
   const runB = pipe.run({ callId: 'q2', name: 'ask_user_question', arguments: CARD_V2, agent })
-  const resultB = await Promise.race([
-    runB,
-    new Promise(resolve => setTimeout(() => resolve('TIMEOUT'), 2000)),
-  ])
-  check('variant re-ask resolves without re-prompting the user', resultB !== 'TIMEOUT')
+  const resultB = await settleWithin(runB)
+  check('variant re-ask resolves without re-prompting the user', resultB !== REPLAY_TIMEOUT)
   check('variant re-ask does NOT execute the body', state.bodyRuns === 1)
   check('replayed answer is the user\'s original choice',
-    resultB.isError === false && JSON.stringify(resultB.value).includes('两线并行（推荐）'))
+    resultB !== REPLAY_TIMEOUT && resultB.isError === false
+      && JSON.stringify(resultB.value).includes('两线并行（推荐）'))
   check('answered-replay banner leads the result',
-    resultB.content[0]?.type === 'text'
+    resultB !== REPLAY_TIMEOUT && resultB.content[0]?.type === 'text'
       && resultB.content[0].text.startsWith('[tool-ledger-guard] answered-replay: NOT re-asked.'))
   check('banner names first_answered_at and original_call_id',
-    resultB.content[0].text.includes('first_answered_at:')
+    resultB !== REPLAY_TIMEOUT && resultB.content[0].text.includes('first_answered_at:')
       && resultB.content[0].text.includes('original_call_id: q1'))
   rmSync(tmp, { recursive: true, force: true })
+  if (resultB === REPLAY_TIMEOUT) throw new Error('C12: variant re-ask did not settle within 2000ms')
 }
 
 // C13 — P2-A window expiry: an old answered card does not hijack a fresh ask.
@@ -172,19 +197,27 @@ function makeBlockingAsk(pipeRef, holdRef) {
   await new Promise(resolve => setImmediate(() => setImmediate(resolve)))
   holdA.resolve({ answers: [{ id: 'direction', selected: ['两线并行（推荐）'] }, { id: 'test_tier', selected: ['minimal（推荐）'] }] })
   await runA
-  await new Promise(resolve => setTimeout(resolve, 1300))
+  // Expire the answer window deterministically: the guard compares the
+  // entry's settle time against Date.now(), so jump the test clock past the
+  // configured 1200ms window instead of waiting on a real timer.
+  const originalDateNow = Date.now
   // Swap in a FRESH blocking hold: after expiry the re-ask must execute the
   // body again and wait on the user like any new card.
   const holdB = new PromiseWithResolvers()
   tools.set('ask_user_question', { name: 'ask_user_question',
     output: { render: (_args, value) => [{ type: 'text', text: `answer: ${JSON.stringify(value)}` }] },
     async execute() { state.bodyRuns += 1; return holdB.promise } })
-  const runB = pipe.run({ callId: 'r2', name: 'ask_user_question', arguments: CARD_V2, agent })
-  const resultB = await Promise.race([
-    runB,
-    new Promise(resolve => setTimeout(() => resolve('TIMEOUT'), 2000)),
-  ])
-  check('expired answered card does not block the fresh ask', resultB === 'TIMEOUT' && state.bodyRuns === 2)
+  let runB
+  let settledB = false
+  try {
+    Date.now = () => originalDateNow() + 1300
+    runB = pipe.run({ callId: 'r2', name: 'ask_user_question', arguments: CARD_V2, agent })
+    runB.then(() => { settledB = true }, () => { settledB = true })
+    await drainPending()
+    check('expired answered card does not block the fresh ask', !settledB && state.bodyRuns === 2)
+  } finally {
+    Date.now = originalDateNow
+  }
   holdB.resolve({ answers: [{ id: 'direction', selected: ['两线并行（推荐）'] }, { id: 'test_tier', selected: ['minimal（推荐）'] }] })
   await runB
   rmSync(tmp, { recursive: true, force: true })
@@ -210,11 +243,10 @@ function makeBlockingAsk(pipeRef, holdRef) {
     output: { render: (_args, value) => [{ type: 'text', text: `answer: ${JSON.stringify(value)}` }] },
     async execute() { state.bodyRuns += 1; return holdB.promise } })
   const runB = pipe.run({ callId: 's2', name: 'ask_user_question', arguments: PLAN_CARD_A, agent })
-  const resultB = await Promise.race([
-    runB,
-    new Promise(resolve => setTimeout(() => resolve('TIMEOUT'), 2000)),
-  ])
-  check('different-intent card executes fresh (blocks on the user)', resultB === 'TIMEOUT' && state.bodyRuns === 2)
+  let settledB = false
+  runB.then(() => { settledB = true }, () => { settledB = true })
+  await drainPending()
+  check('different-intent card executes fresh (blocks on the user)', !settledB && state.bodyRuns === 2)
   holdB.resolve({ answers: [{ id: 'plan', selected: ['确认，落图并起跑（推荐）'] }, { id: 'cycle', selected: ['两条线（推荐）'] }] })
   await runB
   rmSync(tmp, { recursive: true, force: true })
@@ -252,11 +284,10 @@ function makeBlockingAsk(pipeRef, holdRef) {
     output: { render: (_args, value) => [{ type: 'text', text: `answer: ${JSON.stringify(value)}` }] },
     async execute() { state.bodyRuns += 1; return holdB.promise } })
   const runB = pipe.run({ callId: 't2', name: 'ask_user_question', arguments: cardChangedOptions, agent })
-  const resultB = await Promise.race([
-    runB,
-    new Promise(resolve => setTimeout(() => resolve('TIMEOUT'), 2000)),
-  ])
-  check('chosen-label-absent card executes fresh (replay would be wrong)', resultB === 'TIMEOUT' && state.bodyRuns === 2)
+  let settledB = false
+  runB.then(() => { settledB = true }, () => { settledB = true })
+  await drainPending()
+  check('chosen-label-absent card executes fresh (replay would be wrong)', !settledB && state.bodyRuns === 2)
   holdB.resolve({ answers: [{ id: 'direction', selected: ['先扫阈值再开 84 组'] }, { id: 'test_tier', selected: ['minimal（推荐）'] }] })
   await runB
   rmSync(tmp, { recursive: true, force: true })
@@ -284,12 +315,11 @@ function makeBlockingAsk(pipeRef, holdRef) {
     output: { render: (_args, value) => [{ type: 'text', text: `answer: ${JSON.stringify(value)}` }] },
     async execute() { state.bodyRuns += 1; return holdB.promise } })
   const runB = pipe.run({ callId: 'u3', name: 'ask_user_question', arguments: CARD_V2, agent })
-  const resultB = await Promise.race([
-    runB,
-    new Promise(resolve => setTimeout(() => resolve('TIMEOUT'), 2000)),
-  ])
+  let settledB = false
+  runB.then(() => { settledB = true }, () => { settledB = true })
+  await drainPending()
   check('re-ask after intervening work executes fresh (deliberate, not a lost-answer loop)',
-    resultB === 'TIMEOUT' && state.bodyRuns === 2)
+    !settledB && state.bodyRuns === 2)
   holdB.resolve({ answers: [{ id: 'direction', selected: ['两线并行（推荐）'] }, { id: 'test_tier', selected: ['minimal（推荐）'] }] })
   await runB
   rmSync(tmp, { recursive: true, force: true })
@@ -345,11 +375,10 @@ function makeBlockingAsk(pipeRef, holdRef) {
     output: { render: (_args, value) => [{ type: 'text', text: `answer: ${JSON.stringify(value)}` }] },
     async execute() { state.bodyRuns += 1; return holdB.promise } })
   const runB = pipe.run({ callId: 'w2', name: 'ask_user_question', arguments: CARD_V2, agent })
-  const resultB = await Promise.race([
-    runB,
-    new Promise(resolve => setTimeout(() => resolve('TIMEOUT'), 2000)),
-  ])
-  check('off mode re-prompts the user (old behavior)', resultB === 'TIMEOUT' && state.bodyRuns === 2)
+  let settledB = false
+  runB.then(() => { settledB = true }, () => { settledB = true })
+  await drainPending()
+  check('off mode re-prompts the user (old behavior)', !settledB && state.bodyRuns === 2)
   holdB.resolve({ answers: [{ id: 'direction', selected: ['两线并行（推荐）'] }, { id: 'test_tier', selected: ['minimal（推荐）'] }] })
   await runB
   rmSync(tmp, { recursive: true, force: true })
@@ -385,6 +414,8 @@ function makeBlockingAsk(pipeRef, holdRef) {
   check('hint names the prior write call and reads back advice',
     e.content.some(block => block.type === 'text'
       && block.text.includes('prior_call_id: x1') && block.text.includes('read it back')))
+  check('hint carries the CURRENT on-disk fingerprint',
+    e.content.some(block => block.type === 'text' && block.text.includes('[fingerprint]')))
   // A failed edit on a file the agent NEVER wrote gets no hint.
   const e2 = await pipe.run({ callId: 'x3', name: 'edit', arguments: { file_path: 'never-written.txt', old_string: 'ghost' }, agent })
   check('failed edit on unwritten file has no stale-write hint',
@@ -408,73 +439,6 @@ function makeBlockingAsk(pipeRef, holdRef) {
   await pipe.run({ callId: 'y1', name: 'write', arguments: { file_path: 'h.txt', content: 'v1\n' }, agent })
   const e = await pipe.run({ callId: 'y2', name: 'edit', arguments: { file_path: 'h.txt', old_string: 'ghost' }, agent })
   check('off mode: failed edit has no stale-write hint',
-    e.isError === true && !JSON.stringify(e.content).includes('stale-write-suspected'))
-  rmSync(tmp, { recursive: true, force: true })
-}
-
-
-// C19 — P2-A' stale-write hint: edit fails after a lost write ⇒ the failure
-// carries the stale-write annotation naming the prior write.
-{
-  section('C19: stale-write hint on edit failure after a recent write')
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-c19-'))
-  const ctx = stubCtx(tmp)
-  guard.apply(ctx, {})
-  const tools = makeTools(tmp)
-  tools.set('edit', {
-    name: 'edit',
-    output: { render: (args) => [{ type: 'text', text: `edited ${args.file_path}` }] },
-    async execute(args) {
-      const current = readFileSync(join(tmp, args.file_path), 'utf8')
-      if (!current.includes(args.old_string)) {
-        throw new Error(`old_string was not found in ${args.file_path}`)
-      }
-      return { ok: true }
-    },
-  })
-  const pipe = new MiniPipeline(ctx, tools)
-  // 1. A write that SUCCEEDS but whose result the model "never saw"…
-  const w = await pipe.run({ callId: 'x1', name: 'write', arguments: {
-    file_path: 'g.txt', content: 'the real on-disk content\n' }, agent })
-  check('write settles and is recorded', w.isError === false)
-  // 2. An edit against the model's STALE mental model fails.
-  const e = await pipe.run({ callId: 'x2', name: 'edit', arguments: {
-    file_path: 'g.txt', old_string: 'what the model remembers', new_string: 'x' }, agent })
-  check('edit against stale memory fails as before', e.isError === true)
-  check('failed edit carries the stale-write hint',
-    e.content.some(block => block.type === 'text' && block.text.startsWith('[tool-ledger-guard] stale-write-suspected')))
-  check('hint names the prior write call',
-    e.content.some(block => block.type === 'text' && block.text.includes('prior_call_id: x1')))
-  check('hint carries the CURRENT on-disk fingerprint',
-    e.content.some(block => block.type === 'text' && block.text.includes('[fingerprint]')))
-  // 3. A failed edit on a file with NO prior write gets no hint.
-  const e2 = await pipe.run({ callId: 'x3', name: 'edit', arguments: {
-    file_path: 'untouched.txt', old_string: 'anything', new_string: 'y' }, agent })
-  check('failed edit without prior write stays unannotated',
-    e2.isError === true
-      && !JSON.stringify(e2.content).includes('stale-write-suspected'))
-  rmSync(tmp, { recursive: true, force: true })
-}
-
-// C20 — stale-write hint off: the same failure stays unannotated.
-{
-  section('C20: stale-write hint off mode is inert')
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-c20-'))
-  const ctx = stubCtx(tmp)
-  guard.apply(ctx, { staleWriteHint: 'off' })
-  const tools = makeTools(tmp)
-  tools.set('edit', {
-    name: 'edit',
-    output: { render: (args) => [{ type: 'text', text: `edited ${args.file_path}` }] },
-    async execute(args) {
-      throw new Error(`old_string was not found in ${args.file_path}`)
-    },
-  })
-  const pipe = new MiniPipeline(ctx, tools)
-  await pipe.run({ callId: 'y1', name: 'write', arguments: { file_path: 'h.txt', content: 'c\n' }, agent })
-  const e = await pipe.run({ callId: 'y2', name: 'edit', arguments: {
-    file_path: 'h.txt', old_string: 'gone', new_string: 'x' }, agent })
-  check('off mode keeps the failure unannotated',
     e.isError === true && !JSON.stringify(e.content).includes('stale-write-suspected'))
   rmSync(tmp, { recursive: true, force: true })
 }
@@ -584,12 +548,11 @@ check('mapAnsweredCard refuses mismatched question counts and unknown answer ids
     output: { render: (_args, value) => [{ type: 'text', text: `answer: ${JSON.stringify(value)}` }] },
     async execute() { state.bodyRuns += 1; return holdB.promise } })
   const runB = pipe.run({ callId: 'pa2', name: 'ask_user_question', arguments: ambiguousNewCard, agent })
-  const resultB = await Promise.race([
-    runB,
-    new Promise(resolve => setTimeout(() => resolve('TIMEOUT'), 2000)),
-  ])
+  let settledB = false
+  runB.then(() => { settledB = true }, () => { settledB = true })
+  await drainPending()
   check('ambiguous mapping issues the card fresh (no replay, user decides)',
-    resultB === 'TIMEOUT' && state.bodyRuns === 2)
+    !settledB && state.bodyRuns === 2)
   holdB.resolve({ answers: [{ id: 'loop_mode', selected: ['两条线并行推进'] }] })
   await runB
   const holdC = new PromiseWithResolvers()
@@ -600,11 +563,10 @@ check('mapAnsweredCard refuses mismatched question counts and unknown answer ids
     question: '一个之前从未问过的新问题：是否把文档目录重建？',
     options: [{ label: '重建（推荐）' }, { label: '不重建' }] }] }
   const runC = pipe.run({ callId: 'pa3', name: 'ask_user_question', arguments: freshCard, agent })
-  const resultC = await Promise.race([
-    runC,
-    new Promise(resolve => setTimeout(() => resolve('TIMEOUT'), 2000)),
-  ])
-  check('a genuinely new question still executes fresh', resultC === 'TIMEOUT' && state.bodyRuns === 3)
+  let settledC = false
+  runC.then(() => { settledC = true }, () => { settledC = true })
+  await drainPending()
+  check('a genuinely new question still executes fresh', !settledC && state.bodyRuns === 3)
   holdC.resolve({ answers: [{ id: 'brand_new', selected: ['不重建'] }] })
   await runC
   rmSync(tmp, { recursive: true, force: true })
@@ -628,13 +590,11 @@ check('mapAnsweredCard refuses mismatched question counts and unknown answer ids
     holdA.resolve({ answers: [{ id: 'direction', selected: ['两线并行（推荐）'] }, { id: 'test_tier', selected: ['minimal（推荐）'] }] })
     await runA
     const runB = pipe.run({ callId: 'ob2', name: 'ask_user_question', arguments: CARD_V2, agent })
-    const resultB = await Promise.race([
-      runB,
-      new Promise(resolve => setTimeout(() => resolve('TIMEOUT'), 2000)),
-    ])
+    const resultB = await settleWithin(runB)
     check("'off' still replays the exact-label variant (v1.2.0 replay intact)",
-      resultB !== 'TIMEOUT' && state.bodyRuns === 1
+      resultB !== REPLAY_TIMEOUT && state.bodyRuns === 1
         && JSON.stringify(resultB.value).includes('两线并行（推荐）'))
     rmSync(tmp, { recursive: true, force: true })
+    if (resultB === REPLAY_TIMEOUT) throw new Error("C23: variant re-ask did not settle within 2000ms")
   }
 }

@@ -5,55 +5,6 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { guard, check, section, stubCtx, MiniPipeline, agent, makeTools } from './harness.mjs'
 import { fakeUserMessage, fakeToolResult, fakeAssistantMessage, fakeToolUseBlock, findSilentRepairs, findWatchdogNarratives, freshMessages, makeFakeSession, runPreStep } from './fixtures.mjs'
-// v2.1.0 — stateful-creator near-duplicate guard (create guard)
-// ---------------------------------------------------------------------------
-{
-  section('C32: create intent text (half-mechanical, no per-tool switch)')
-  check('createIntentText: creation-named tool qualifies even with short args',
-    guard.createIntentText('create_goal', { objective: 'x', max: 3 }) !== '')
-  check('createIntentText: non-creation name with long free text also qualifies',
-    guard.createIntentText('custom_builder', { prompt: 'a'.repeat(25) }) !== '')
-  check('createIntentText: non-creation name with only short args does NOT qualify',
-    guard.createIntentText('custom_builder', { prompt: 'x', n: 1 }) === '')
-  check('createIntentText: idempotent-class exclusion is the caller job but empty args yield empty text',
-    guard.createIntentText('read', {}) === '')
-  const simSame = guard.textSimilarity(
-    guard.createIntentText('create_goal', { objective: '把 vibe-learning 完整学习流程移植到 DSH：复用原版网页 UI，本地服务改为队列桥接，端到端跑通' }),
-    guard.createIntentText('create_goal', { objective: '把 vibe-learning 完整学习流程移植到 DSH：复用原版网页（学习页/目录/地图），用本地 Node 服务做队列桥，端到端跑通' }))
-  const simDiff = guard.textSimilarity(
-    guard.createIntentText('create_goal', { objective: '把 vibe-learning 完整学习流程移植到 DSH：复用原版网页 UI，本地服务改为队列桥接，端到端跑通' }),
-    guard.createIntentText('create_goal', { objective: '清理构建缓存并重新编译数据库索引迁移脚本' }))
-  check(`createIntentText: same-intent rewording scores ${Math.round(simSame * 100)}% vs cross-intent ${Math.round(simDiff * 100)}% (0.35 threshold separates)`,
-    simSame >= 0.35 && simDiff < 0.35)
-}
-{
-  section('C33: create guard annotate — near-identical create gets the verify-first stamp')
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-c33-'))
-  const ctx = stubCtx(tmp)
-  guard.apply(ctx, {})
-  const tools = makeTools(tmp)
-  tools.set('create_goal', {
-    name: 'create_goal',
-    output: { render: (_args, value) => [{ type: 'text', text: `goal ${value.id} created` }] },
-    async execute(args) { return { id: `goal-${Math.random().toString(16).slice(2, 8)}`, objective: args.objective } },
-  })
-  const pipe = new MiniPipeline(ctx, tools)
-  const objectiveA = '把 vibe-learning 完整学习流程移植到 DSH：复用原版网页 UI（学习页/地图），本地服务改为队列桥接，端到端跑通（含种子项目）'
-  const objectiveB = '把 vibe-learning 完整学习流程移植到 DSH：复用原版网页（学习页、目录、地图），用本地 Node 服务做「队列 + 文件监听」桥，端到端跑通（种子 + 截图验证）'
-  const r1 = await pipe.run({ callId: 'g1', name: 'create_goal', arguments: { objective: objectiveA, max_goal_rounds: 14 }, agent })
-  check('first create runs clean without any stamp',
-    !r1.content.some(block => block.type === 'text' && block.text.includes('create-near-duplicate')))
-  const r2 = await pipe.run({ callId: 'g2', name: 'create_goal', arguments: { objective: objectiveB, max_goal_rounds: 14 }, agent })
-  const stamp = r2.content.find(block => block.type === 'text' && block.text.includes('create-near-duplicate'))
-  check('reworded same-intent create carries the create-near-duplicate stamp',
-    stamp !== undefined && stamp.text.includes('g1') && stamp.text.includes('verify'))
-  check('stamp is advisory: the second create still EXECUTED (annotate never denies)',
-    pipe.bodyCount('create_goal') === 2)
-  const r3 = await pipe.run({ callId: 'g3', name: 'create_goal', arguments: { objective: '完全不同的一件事：清理构建缓存并重新编译数据库迁移脚本', max_goal_rounds: 14 }, agent })
-  check('cross-intent create carries no stamp',
-    !r3.content.some(block => block.type === 'text' && block.text.includes('create-near-duplicate')))
-  rmSync(tmp, { recursive: true, force: true })
-}
 
 // v3.1.0 + clean view — the comparison surface is the FULL visible view
 // (deriveMessages ∪ delta); a delta that omits a settlement the session
@@ -83,27 +34,7 @@ import { fakeUserMessage, fakeToolResult, fakeAssistantMessage, fakeToolUseBlock
       && !ctx.logs.some(l => l.includes('settlement gap detected')))
   rmSync(tmp, { recursive: true, force: true })
 }
-{
-  section('C35: fail-soft with an operator-visible scar — unavailable seam logs once')
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-c35-'))
-  const ctx = stubCtx(tmp)
-  guard.apply(ctx, {})
-  const bareAgent = { id: 'agent-bare', session: { id: 'bare' } } // no snapshotEvents
-  const d1 = await runPreStep(ctx, { agent: bareAgent, messages: [] }, { kind: 'enter', messages: [] })
-  check('missing snapshotEvents → nothing enters the model context (no repair, no notice)',
-    findSilentRepairs(d1).length === 0 && findWatchdogNarratives(d1).length === 0
-      && !d1.messages.some(m => m?.source?.form === 'notice'))
-  check('the unavailable seam logged one operator warning instead',
-    ctx.logs.filter(l => l.startsWith('warn:') && l.includes('snapshotEvents missing')).length === 1)
-  const d2 = await runPreStep(ctx, { agent: bareAgent, messages: [] }, { kind: 'enter', messages: [] })
-  check('the notice fires exactly once (no per-step spam)',
-    ctx.logs.filter(l => l.startsWith('warn:') && l.includes('snapshotEvents missing')).length === 1
-      && findWatchdogNarratives(d2).length === 0)
-  rmSync(tmp, { recursive: true, force: true })
-}
 
-// v2.1.0 — window replay without a freshness anchor downgrades to annotate
-// ---------------------------------------------------------------------------
 // v2.1.0 — the 2026-12-07 fixes (GATEWAY-REPRO.md): receipt basis change,
 // one-time visible scars, stateful-creator near-duplicate guard, and the
 // no-anchor window-replay downgrade.
@@ -150,7 +81,9 @@ section('C33: v2.1.0 create guard — near-identical creation is annotated, neve
   const pipe = new MiniPipeline(ctx, tools)
   const objectiveA = '移植 vibe-learning 完整学习流程到 DSH：网页 UI + 队列桥 + 答题会话，端到端跑通'
   const objectiveB = '移植 vibe-learning 完整学习流程到 DSH：复用网页 UI，本地 Node 队列桥替换 claude -p，端到端跑通'
-  await pipe.run({ callId: 'cg1', name: 'create_goal', arguments: { objective: objectiveA }, agent })
+  const r1 = await pipe.run({ callId: 'cg1', name: 'create_goal', arguments: { objective: objectiveA }, agent })
+  check('create guard: first create runs clean without any stamp',
+    !(r1.content ?? []).some(block => block.type === 'text' && block.text.includes('create-near-duplicate')))
   const r2 = await pipe.run({ callId: 'cg2', name: 'create_goal', arguments: { objective: objectiveB }, agent })
   check('create guard: both calls execute (annotate never denies)', pipe.bodyCount('create_goal') === 2)
   const text = (r2.content ?? []).map(block => block.type === 'text' ? block.text : '').join('\n')

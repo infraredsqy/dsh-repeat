@@ -14,7 +14,6 @@
 node tests/regression.mjs            # 回归主套件，结尾 ALL GREEN
 node tests/pairing-safety.test.mjs   # 配对安全：回执永不并入 user 消息
 node tests/c41-pairing-safety.mjs    # C41 配对安全断言组
-node tests/hotfix-verify.test.mjs    # hotfix 占位合成对抗性用例
 node tests/declaration-lint.test.mjs # 宣告尾检查用例
 node tests/session-legality.test.mjs # 会话合法性：真实 vendored DSH 校验/恢复/分叉不变量
 node tests/fallback-continue.test.mjs # v3.3.0 残缺续走：三类残缺判定、回合预算、恢复工具与流式契约

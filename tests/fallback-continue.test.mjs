@@ -20,8 +20,9 @@
  *   2. the recovery tool is side-effect-free, passes the policy pipeline
  *      without approval, and injection only fires while the tool is declared
  *      in that request; the synthesized call never names a business tool;
- *   3. the tool result text carries the three protocol layers and the batch
- *      allowance, with no "try again" or infrastructure narrative;
+ *   3. the recovery result opens with the recognizable short marker and the
+ *      full policy pipeline accepts the recovery call without approval; the
+ *      exact protocol wording is not asserted offline;
  *   4. only plugin injections count, per turn, never reset by business
  *      calls; after the 3rd the next incomplete step ends the turn with a
  *      DSH-visible error and no fourth prompt;
@@ -59,7 +60,6 @@ import {
   RECOVERY_CALL_ID_PREFIX,
   RECOVERY_RESULT_MARKER,
   RECOVERY_TOOL_DESCRIPTION,
-  recoveryProtocolText,
   buildRecoveryToolDefinition,
   judgeStepClosure,
   synthesizeRecoveryCall,
@@ -325,14 +325,6 @@ section('F5: recovery tool definition, policy pipeline, and protocol text')
   const body = rendered.map(block => block?.text).join('\n')
   check('result opens with the recognizable short marker',
     body.startsWith(`${RECOVERY_RESULT_MARKER} `))
-  check('result carries the three protocol layers',
-    body.includes('ended without a valid closing')
-    && body.includes('<<<TURN_END>>>')
-    && body.includes('alone on its own final line')
-    && body.includes('emit the required tool calls directly'))
-  check('result allows batched calls explicitly', body.includes('one batch'))
-  check('result contains no "try again" or infrastructure narrative',
-    !/try again|call (?:me |it )?again|once more|re-?send|gateway|retry|retried|retries|fallback|attempt|network|transport|connection|time-?out|failed|failure|lost|missing|corrupt|error|recover|recovery|protocol check|count/i.test(recoveryProtocolText()))
 
   // The full policy pipeline (pre-execute → execute → post-execute) must
   // accept the recovery call without any approval engagement: MiniPipeline

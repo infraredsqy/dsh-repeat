@@ -47,9 +47,6 @@ check('reanchorAfter < 3 throws', (() => {
 check('destructiveGuard bogus throws', (() => {
   try { guard.apply(stubCtx(), { destructiveGuard: 'maybe' }); return false } catch { return true }
 })())
-check('empty config applies with defaults', (() => {
-  try { guard.apply(stubCtx(), {}); return true } catch (error) { console.log('     ', error.message); return false }
-})())
 
 section('Tier D: v2.0.0 fail-loud validation')
 

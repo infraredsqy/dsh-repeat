@@ -36,10 +36,17 @@ section('C25: Feature B — window expiry forces a fresh execution')
   const pipe = new MiniPipeline(ctx, makeTools(tmp))
   await pipe.run({ callId: 'x1', name: 'read', arguments: { file_path: 'a.txt' }, agent })
   await pipe.run({ callId: 'x2', name: 'read', arguments: { file_path: 'b.txt' }, agent })
-  await new Promise(resolve => setTimeout(resolve, 1250))
-  const r3 = await pipe.run({ callId: 'x3', name: 'read', arguments: { file_path: 'a.txt' }, agent })
-  check('expired window executes the read fresh', pipe.bodyCount('read') === 3)
-  check('expired-window result carries no banner', !JSON.stringify(r3.content).includes('replayed: NOT re-executed'))
+  // Expire the window deterministically: the guard compares the settlement
+  // against Date.now(), so jump the test clock past the 1000ms window.
+  const originalDateNow = Date.now
+  try {
+    Date.now = () => originalDateNow() + 1500
+    const r3 = await pipe.run({ callId: 'x3', name: 'read', arguments: { file_path: 'a.txt' }, agent })
+    check('expired window executes the read fresh', pipe.bodyCount('read') === 3)
+    check('expired-window result carries no banner', !JSON.stringify(r3.content).includes('replayed: NOT re-executed'))
+  } finally {
+    Date.now = originalDateNow
+  }
   rmSync(tmp, { recursive: true, force: true })
 }
 
