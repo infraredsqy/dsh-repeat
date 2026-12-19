@@ -112,6 +112,10 @@ function emitVolatileUpdate(ctx, paths) {
 let hookCell
 let hookCursor
 function hookReset() { hookCell = {}; hookCursor = 0 }
+// Re-render semantics: rewind the cursor but KEEP the state cells, so a fresh
+// render reads the state written by earlier interactions (S7 uses this to
+// observe the reset toast's local state).
+function hookKeep() { hookCursor = 0 }
 function minimalReact() {
   return {
     // React puts children on props; the walk keeps the kids array too.
@@ -475,6 +479,7 @@ section('S7: client module registers the settings.section and writes via configF
 
   let loaded
   const writes = []
+  const mutates = []
   let slotSpec
   let slotComponent
   let snapValue = {
@@ -486,7 +491,8 @@ section('S7: client module registers the settings.section and writes via configF
   }
   const formStub = {
     set: async (field, value) => { writes.push([field, value]); return true },
-    unset: async () => true,
+    unset: async (field) => { writes.push(['unset', field]); return true },
+    mutate: async (ops) => { mutates.push(ops); return true },
     getSnapshot: () => ({ status: 'ready', value: snapValue, revision: 4, writable: true }),
     subscribe: () => () => undefined,
   }
@@ -502,6 +508,9 @@ section('S7: client module registers the settings.section and writes via configF
     },
     effect(fn) { fn() },
   }
+  // Deterministic fake timers for the reset toast (m2): the hide callback is
+  // recorded for the assertions below, never run by wall-clock.
+  const timers = []
   const sandbox = {
     window: { __ModuleLoader__: { load(record) { loaded = record } } },
     require: (spec) => {
@@ -509,6 +518,8 @@ section('S7: client module registers the settings.section and writes via configF
       throw new Error(`unexpected require ${spec}`)
     },
     console: { warn: () => {} },
+    setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length },
+    clearTimeout: (id) => { const cell = timers[id - 1]; if (cell) cell.cleared = true },
   }
   vm.runInNewContext(code, sandbox, { filename: 'plugin/lib/client.js' })
   check('registered under the package name with an apply export',
@@ -517,43 +528,52 @@ section('S7: client module registers the settings.section and writes via configF
   check('client apply registers the section spec (id/order/label/inject) against the slots service',
     typeof client?.apply === 'function')
   client.apply({ inject(names, wire) { for (const name of names) wire(owner) } })
-  check('settings.section spec names the plugin namespace with a display label',
+  check('settings.section spec names the plugin namespace with a Chinese display label',
     slotSpec?.name === 'settings.section' && slotSpec?.id === 'tool-ledger-guard'
-    && slotSpec?.order === 70 && slotSpec?.label?.() === 'Tool Ledger Guard'
+    && slotSpec?.order === 70 && slotSpec?.label?.() === '工具护栏'
     && typeof slotSpec?.inject === 'function')
   check('the registered component is a function carrying the form holder via inject props',
     typeof slotComponent === 'function' && typeof slotSpec.inject().formRef === 'object')
+
+  // Helper: map each rendered control by its aria-label/label prop.
+  const controlMapOf = (root) => {
+    const controls = collect(root, el => el?.props && typeof el.props.onWrite === 'function' && typeof el.props.label === 'string')
+    return new Map(controls.map(el => [el.props.label, el]))
+  }
 
   // Render the section once with the minimal react: the rows must mirror the
   // snapshot (dependency + values), and a user action must reach form.set.
   hookReset()
   const tree = slotComponent({ ...slotSpec.inject(), close: () => {} })
-  const cards = collect(tree, el => el?.type === 'section')
-  const titles = cards.map(card => card.kids[0]?.props?.children)
+  const sections = collect(tree, el => el?.type === 'section')
+  const titles = sections.map(sec => sec.kids[0]?.kids[0]?.props?.children)
   check('the 5 spec groups render in order (TURN_END / 残缺续走 / 同签名重放 / 看门狗遥测 / 宣告尾检查)',
     JSON.stringify(titles) === JSON.stringify(['TURN_END 协议', '残缺续走', '同签名重放', '看门狗遥测', '宣告尾检查']))
-  const rows = collect(tree, el => el?.props?.className === 'tlg-row')
-  const controlByLabel = new Map(rows.map(row => [row.kids[0]?.props?.children, row.kids[1]]))
+  const controlByLabel = controlMapOf(tree)
   check('TURN_END off renders the continue switch + cap DISABLED with the dependency hint',
     controlByLabel.get('启用残缺续走')?.props?.disabled === true
-    && controlByLabel.get('每回合注入上限（整数 ≥ 1）')?.props?.disabled === true
-    && collect(tree, el => typeof el?.props?.children === 'string' && el.props.children.startsWith('依赖 TURN_END 协议')).length === 1)
+    && controlByLabel.get('每回合注入上限')?.props?.disabled === true
+    // Per-face exact counts (m1 fix): the dependency phrase appears exactly
+    // once as the group TAG and exactly once as the group DESC — a global
+    // count would be shape-fragile, and >= 1 lets duplicates through.
+    && collect(tree, el => el?.props?.className === 'tlg-tag' && el.props.children === '依赖 TURN_END 协议').length === 1
+    && collect(tree, el => el?.props?.className === 'tlg-section-desc' && typeof el.props.children === 'string' && el.props.children.startsWith('依赖 TURN_END 协议')).length === 1)
   const modeSelect = controlByLabel.get('协议模式')
   check('the mode select mirrors the snapshot value and offers exactly the three modes',
     modeSelect?.props?.value === 'off' && JSON.stringify(modeSelect?.props?.options) === JSON.stringify(['off', 'shadow', 'active']))
-  const excludeBox = controlByLabel.get('排除名单（每行一个工具名）')
+  const excludeBox = controlByLabel.get('排除名单')
   check('the exclusion textarea renders one tool name per line',
     excludeBox?.props?.value === 'wait_agent\njob_output')
-  const chainSelect = controlByLabel.get('链式重放（all / mutating / off）')
-  const readSelect = controlByLabel.get('读类窗口回放（off / annotate / replay）')
-  const foldSelect = controlByLabel.get('副作用折叠（off / fold）')
+  const chainSelect = controlByLabel.get('链式重放')
+  const readSelect = controlByLabel.get('读类窗口回放')
+  const foldSelect = controlByLabel.get('副作用折叠')
   check('the same-signature family renders as page controls: chain + read-window + fold selects, honest option sets, values mirrored',
     chainSelect?.props?.value === 'all' && JSON.stringify(chainSelect?.props?.options) === JSON.stringify(['all', 'mutating', 'off'])
-    && readSelect?.props?.value === 'replay' && JSON.stringify(readSelect?.props?.options) === JSON.stringify(['off', 'annotate', 'replay'])
-    && foldSelect?.props?.value === 'fold' && JSON.stringify(foldSelect?.props?.options) === JSON.stringify(['off', 'fold']))
+    && readSelect?.props?.value === 'replay' && JSON.stringify(readSelect?.props?.options) === JSON.stringify(['replay', 'annotate', 'off'])
+    && foldSelect?.props?.value === 'fold' && JSON.stringify(foldSelect?.props?.options) === JSON.stringify(['fold', 'off']))
   check('the replay group states the truth: trigger count chains-only, exclusion family-wide, all-off = real execution',
     (() => {
-      const hints = collect(tree, el => el?.props?.className === 'tlg-hint').map(el => el.props?.children)
+      const hints = collect(tree, el => el?.props?.className === 'tlg-section-desc').map(el => el.props?.children)
       return hints.some(t => typeof t === 'string' && t.includes('触发次数只约束链式重放'))
         && hints.some(t => typeof t === 'string' && t.includes('排除名单同时约束链式重放、读类窗口回放与副作用折叠'))
         && hints.some(t => typeof t === 'string' && t.includes('全部真实执行'))
@@ -566,8 +586,9 @@ section('S7: client module registers the settings.section and writes via configF
   // blur 一次，form.set 必须保持零调用。
   hookReset()
   excludeBox.type(excludeBox.props).props.onBlur()
-  const numberEl = controlByLabel.get('链式触发次数（连续同签名，整数 ≥ 2）')
-  numberEl.type(numberEl.props).props.onBlur()
+  const numberEl = controlByLabel.get('链式触发次数')
+  const numberInput = collect(numberEl.type(numberEl.props), el => el?.type === 'input')[0]
+  numberInput.props.onBlur()
   check('unchanged blur/submit writes nothing (text list and number both stay silent)',
     writes.length === 0)
 
@@ -580,6 +601,33 @@ section('S7: client module registers the settings.section and writes via configF
     JSON.stringify(writes) === JSON.stringify([
       ['v3Mode', 'active'], ['declarationLint', false], ['replayExclude', ['wait_agent', 'job_output', 'terminal_read']],
     ]))
+
+  // Reset button calls form.mutate with unset ops for overridden fields only.
+  const resetBtn = collect(tree, el => el?.props?.className === 'tlg-reset-btn')[0]
+  check('reset button is enabled when snapshot differs from defaults', resetBtn?.props?.disabled === false)
+  resetBtn.props.onClick()
+  await tick()
+  check('reset button unsets only overridden fields via atomic mutate',
+    mutates.length === 1
+    && JSON.stringify(mutates[0]) === JSON.stringify([
+      { op: 'unset', path: ['v3Mode'] },
+      { op: 'unset', path: ['replayExclude'] },
+    ]))
+  // m2 (design-mock parity): reset SUCCESS surfaces the mock's 「已恢复默认配置」
+  // toast via the page's own .tlg-toast mechanism, armed to auto-hide at 1200ms
+  // and WITHOUT the refusal error paragraph on the success path. Re-renders
+  // use hookKeep() so the toast's local state written by the click survives.
+  hookKeep()
+  const treeToast = slotComponent({ ...slotSpec.inject(), close: () => {} })
+  check('reset success shows exactly one 「已恢复默认配置」 toast (role=status) with the 1200ms auto-hide armed',
+    collect(treeToast, el => el?.props?.className === 'tlg-toast' && el.props.children === '已恢复默认配置' && el.props.role === 'status').length === 1
+    && timers.length === 1 && timers[0].ms === 1200 && timers[0].cleared !== true)
+  timers[0].fn()
+  hookKeep()
+  const treeToastGone = slotComponent({ ...slotSpec.inject(), close: () => {} })
+  check('the toast auto-hides once its timer fires (re-render: no toast, no refusal error)',
+    collect(treeToastGone, el => el?.props?.className === 'tlg-toast').length === 0
+    && collect(treeToastGone, el => el?.props?.className === 'tlg-error').length === 0)
   const model = client.deriveGroups({ envLockDisable: true })
   check('TLG_DISABLE fact: one banner, every control disabled',
     model.allDisabled === true && typeof model.banner === 'string' && model.banner.includes('TLG_DISABLE=1')
@@ -587,20 +635,23 @@ section('S7: client module registers the settings.section and writes via configF
   const envV3 = client.deriveGroups({ v3Mode: 'shadow', envLockV3: true })
   check('TLG_V3 fact: the mode select is disabled with the env-decides hint',
     envV3.groups[0].controls[0].disabled === true
-    && envV3.groups[0].controls[0].hint.includes('环境变量决定'))
+    && envV3.groups[0].controls[0].desc.includes('环境变量决定'))
   const envOff = client.deriveGroups({ v3Mode: 'shadow', envLockV3: true, envV3Mode: 'off' })
   check('TLG_V3=off env fact: every dependency derives from the EFFECTIVE mode',
     envOff.groups[0].controls[0].value === 'off'
-    && envOff.groups[0].controls[0].hint.includes('当前生效 off')
+    && envOff.groups[0].controls[0].desc.includes('当前生效 off')
     && envOff.groups[1].controls.every(control => control.disabled === true)
-    && envOff.groups[1].hint?.includes('依赖 TURN_END 协议') === true)
+    && envOff.groups[1].desc?.includes('依赖 TURN_END 协议') === true)
   const protoShadow = client.deriveGroups({ v3Mode: 'shadow', autoNudge: true })
   const protoOff = client.deriveGroups({ v3Mode: 'off', autoNudge: true })
   check('autoNudge mirrors its premise: inert (disabled + honest hint) while TURN_END is non-off, live when off',
     protoShadow.groups[4].controls[1].disabled === true
-    && typeof protoShadow.groups[4].controls[1].hint === 'string'
-    && protoOff.groups[4].controls[1].disabled === false
-    && protoOff.groups[4].controls[1].hint === null)
+    && protoShadow.groups[4].controls[1].desc.includes('暂不生效')
+    && protoOff.groups[4].controls[1].disabled === false)
+  check('sub-control dependencies: fallback off disables cap, replay off disables trigger, lint off disables autoNudge',
+    client.deriveGroups({ v3Mode: 'shadow', fallbackContinue: false }).groups[1].controls[1].disabled === true
+    && client.deriveGroups({ replayMode: 'off' }).groups[2].controls[1].disabled === true
+    && client.deriveGroups({ v3Mode: 'off', declarationLint: false }).groups[4].controls[1].disabled === true)
   check('tool-list parsing: one name per line, blanks dropped',
     JSON.stringify(client.parseToolList(' a\n\nb \nc\n')) === JSON.stringify(['a', 'b', 'c'])
     && client.isIntAtLeast(2, 2) && !client.isIntAtLeast(1.5, 1) && !client.isIntAtLeast(0, 1))
@@ -609,6 +660,10 @@ section('S7: client module registers the settings.section and writes via configF
     && client.textListEquals(['a', 'b'], ['b', 'a']) === false
     && client.textListEquals(['a'], ['a', 'b']) === false
     && client.textListEquals(['a'], undefined) === false)
+  check('isDefaultValue detects both value diffs and explicit user-layer overrides',
+    client.isDefaultValue(client.DEFAULT_CFG) === true
+    && client.isDefaultValue(client.DEFAULT_CFG, { v3Mode: 'shadow' }) === false
+    && client.isDefaultValue({ ...client.DEFAULT_CFG, replayAfter: 3 }) === false)
 
   // Render-level display truth (m1/m3): an env-locked off must drive the page
   // from the effective mode; a non-off protocol must show the nudge as inert.
@@ -621,15 +676,15 @@ section('S7: client module registers the settings.section and writes via configF
   }
   hookReset()
   const treeEnv = slotComponent({ ...slotSpec.inject(), close: () => {} })
-  const ctlEnv = new Map(collect(treeEnv, el => el?.props?.className === 'tlg-row')
-    .map(row => [row.kids[0]?.props?.children, row.kids[1]]))
-  const hintsEnv = collect(treeEnv, el => el?.props?.className === 'tlg-hint').map(el => el.props?.children)
+  const ctlEnv = controlMapOf(treeEnv)
+  const descsEnv = collect(treeEnv, el => el?.props?.className === 'tlg-desc' || el?.props?.className === 'tlg-section-desc')
+    .map(el => el.props?.children)
   check('env-locked TLG_V3=off renders the truth: select shows effective off, continue group unavailable + dep hint',
     ctlEnv.get('协议模式')?.props?.value === 'off' && ctlEnv.get('协议模式')?.props?.disabled === true
     && ctlEnv.get('启用残缺续走')?.props?.disabled === true
-    && ctlEnv.get('每回合注入上限（整数 ≥ 1）')?.props?.disabled === true
-    && hintsEnv.some(t => typeof t === 'string' && t.includes('依赖 TURN_END 协议'))
-    && hintsEnv.some(t => typeof t === 'string' && t.includes('当前生效 off')))
+    && ctlEnv.get('每回合注入上限')?.props?.disabled === true
+    && descsEnv.some(t => typeof t === 'string' && t.includes('依赖 TURN_END 协议'))
+    && descsEnv.some(t => typeof t === 'string' && t.includes('当前生效 off')))
   snapValue = {
     v3Mode: 'shadow', fallbackContinue: true, fallbackMaxPerTurn: 3,
     replayMode: 'all', replayAfter: 2, replayExclude: [],
@@ -639,12 +694,12 @@ section('S7: client module registers the settings.section and writes via configF
   }
   hookReset()
   const treeShadow = slotComponent({ ...slotSpec.inject(), close: () => {} })
-  const ctlShadow = new Map(collect(treeShadow, el => el?.props?.className === 'tlg-row')
-    .map(row => [row.kids[0]?.props?.children, row.kids[1]]))
-  const hintsShadow = collect(treeShadow, el => el?.props?.className === 'tlg-hint').map(el => el.props?.children)
+  const ctlShadow = controlMapOf(treeShadow)
+  const descsShadow = collect(treeShadow, el => el?.props?.className === 'tlg-desc')
+    .map(el => el.props?.children)
   check('non-off protocol renders the nudge switch inert (disabled + honest hint), continue stays available',
-    ctlShadow.get('自动提醒（检出后限频续写 steer）')?.props?.disabled === true
-    && hintsShadow.some(t => typeof t === 'string' && t.includes('暂不生效'))
+    ctlShadow.get('自动提醒')?.props?.disabled === true
+    && descsShadow.some(t => typeof t === 'string' && t.includes('暂不生效'))
     && ctlShadow.get('启用残缺续走')?.props?.disabled === false
     && ctlShadow.get('协议模式')?.props?.disabled === false)
 }
