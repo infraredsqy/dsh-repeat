@@ -33,7 +33,7 @@
  *   regression/read-window-replay.mjs — v2.0.0 Feature B window replay C24-C30
  *   regression/clean-view-watchdog.mjs — v2.0.0 Feature A integration C31
  *   regression/integration-v210.mjs — v2.1.0/v3.1.0 era integration C32-C37
- *   regression/hotfix-v216.mjs      — v2.1.6 hotfix probe + receipt lines
+ *   regression/hotfix-v216.mjs      — v2.1.6+ receipt lines, aging exit, banner strip
  */
 
 // Part order matches the historical single-file execution order; each await
@@ -50,8 +50,8 @@ await import('./regression/clean-view-watchdog.mjs')
 await import('./regression/integration-v210.mjs')
 await import('./regression/audit-fixes.mjs')
 
-// Mid-suite checkpoint: anything failed so far exits 1 before the hotfix
-// probes run (the v2.1.6 block flips the probe pin, so it stays last).
+// Mid-suite checkpoint: anything failed so far exits 1 before the final
+// receipt-refinement block runs.
 const { midPointExit } = await import('./regression/harness.mjs')
 midPointExit()
 

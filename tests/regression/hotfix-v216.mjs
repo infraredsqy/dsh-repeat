@@ -1,38 +1,7 @@
-// v2.1.6 — hotfix field detection probe + receipt line refinements.
+// v2.1.6 — receipt line refinements, aging exit, and banner stripping.
 import { guard, check, section } from './harness.mjs'
 import { fakeUserMessage, fakeToolResult } from './fixtures.mjs'
-// ---------------------------------------------------------------------------
-// v2.1.6 — hotfix field detection probe + receipt line refinements
-// ② covered non-error lines carry `| ok`; ③ msg items say content is not
-// carried; ④ escalation items name "missing again — do NOT resend".
-// ---------------------------------------------------------------------------
-section('v2.1.6: hotfix field detection + receipt line refinements')
-{
-  const resolve = guard.resolveHotfixPresent
-  check('v2.1.6 resolveHotfixPresent: resolved probe wins (present)', resolve({ present: true, resolved: true }, {}) === true)
-  check('v2.1.6 resolveHotfixPresent: resolved probe wins (absent)', resolve({ present: false, resolved: true }, {}) === false)
-  check('v2.1.6 resolveHotfixPresent: unresolved probe falls back to config true', resolve({ present: false, resolved: false }, { hotfixPresent: true }) === true)
-  check('v2.1.6 resolveHotfixPresent: unresolved probe falls back to config false', resolve({ present: false, resolved: false }, { hotfixPresent: false }) === false)
-  check('v2.1.6 resolveHotfixPresent: missing probe falls back to config', resolve(undefined, { hotfixPresent: false }) === false && resolve(null, {}) === true)
-}
-{
-  const covered = [
-    { type: 'tool/call', seq: 1, time: 1000, data: { turn: 0, step: 0, callId: 'cV', name: 'read', arguments: '{"file_path":"a"}' } },
-    { type: 'tool/result', seq: 2, time: 1100, data: { turn: 0, step: 0, message: fakeToolResult('cV', 'file body') } },
-  ]
-  const built = guard.buildSettlementReceipt([fakeUserMessage('u1', 'hi')], covered, { hotfixPresent: true })
-  const line = built.text.split('\n').find((l) => l.includes('- call cV'))
-  check('v2.1.6 covered non-error line carries the ok marker',
-    line !== undefined && line.includes(' | ok | coveredByHotfix') && !line.includes('counts:'))
-  const errorEvents = [
-    { type: 'tool/call', seq: 1, time: 1000, data: { turn: 0, step: 0, callId: 'cE', name: 'read', arguments: '{"file_path":"a"}' } },
-    { type: 'tool/result', seq: 2, time: 1100, data: { turn: 0, step: 0, message: fakeToolResult('cE', 'boom', true) } },
-  ]
-  const builtErr = guard.buildSettlementReceipt([fakeUserMessage('u1', 'hi')], errorEvents, { hotfixPresent: true })
-  const errLine = builtErr.text.split('\n').find((l) => l.includes('- call cE'))
-  check('v2.1.6 covered error line keeps outcome:error without ok',
-    errLine !== undefined && errLine.includes(' | outcome: error') && !errLine.includes(' | ok |'))
-}
+section('v2.1.6+: receipt line refinements, aging exit, and banner stripping')
 {
   const events = [
     { type: 'user/message', seq: 1, time: 1000, data: fakeUserMessage('uLost', 'steer: prefer the blue barrel') },
@@ -62,7 +31,7 @@ section('v2.1.6: hotfix field detection + receipt line refinements')
     { type: 'tool/result', seq: 2, time: 1100, data: { turn: 0, step: 0, message: fakeToolResult('cX', 'payload text') } },
     { type: 'user/message', seq: 3, time: 1200, data: fakeUserMessage('rPrior', 'settlement receipt [tlg-receipt:call:cX] earlier notice') },
   ]
-  const built = guard.buildSettlementReceipt([fakeUserMessage('u1', 'hi')], events, { hotfixPresent: true })
+  const built = guard.buildSettlementReceipt([fakeUserMessage('u1', 'hi')], events, {})
   const line = built.text.split('\n').find((l) => l.includes('- call cX'))
   // v2.1.12 three-state escalation suffix: the FIRST re-fire delivers the
   // bounded body inline ("body delivered this receipt"); repeat renders are
@@ -89,12 +58,12 @@ section('v2.1.6: hotfix field detection + receipt line refinements')
   }
   const below = guard.buildSettlementReceipt(
     [fakeUserMessage('u1', 'hi'), priorEscalation(1, 'ag1'), priorEscalation(2, 'ag1')],
-    mkEvents('ag1', 2), { hotfixPresent: true })
+    mkEvents('ag1', 2), {})
   check('v2.1.8 aging exit: item still rendered below the limit (2 prior escalated renders)',
     below !== undefined && below.text.includes('[tlg-receipt:call:ag1]'))
   const at = guard.buildSettlementReceipt(
     [fakeUserMessage('u1', 'hi'), priorEscalation(1, 'ag2'), priorEscalation(2, 'ag2'), priorEscalation(3, 'ag2')],
-    mkEvents('ag2', 3), { hotfixPresent: true })
+    mkEvents('ag2', 3), {})
   check('v2.1.8 aging exit: item aged out at >=3 prior escalated renders',
     at === undefined || (!at.text.includes('[tlg-receipt:call:ag2]') && !at.text.includes('original_call_id: ag2')))
 }

@@ -248,24 +248,6 @@ export const Config = z.object({
    * answers and truncated previews intact while capping worst-case bloat.
    */
   receiptBodyChars: z.number().default(4096),
-/**
-* v2.1.5 — coveredByHotfix degradation (12-08 consumer review, 5/5 AGREE): when
-* the dsh-pairing-hotfix placeholder covers lost tool results, such receipts
-* collapse to a two-line preamble + one-line items (id + name + args + marker
-* kept; counts dropped). User-message items are NEVER degraded — the hotfix
-* has no placeholder shape for them.
-*/
-  /**
-   * v2.1.6 — FALLBACK ONLY, for when field detection cannot resolve the lib.
-   * On first receipt build the guard probes the actual dsh-llm-deepseek
-   * bytes for the dsh-pairing-hotfix marker and caches the answer for the
-   * session (12-08 review Finding 1: config-trust drift window after an npx
-   * refresh repaints the lib). v2.1.5 degradation semantics unchanged:
-   * covered tool-result items collapse to one line (answer/body/subHint
-   * kept; counts dropped). User-message items are NEVER degraded — the
-   * hotfix has no placeholder shape for them.
-   */
-  hotfixPresent: z.boolean().default(true),
   /**
    * v2.1.0 — stateful-creator near-duplicate guard (the G2/G3 lesson: a lost
    * step regenerates the same intent with NEW call ids and REWORDED payloads,

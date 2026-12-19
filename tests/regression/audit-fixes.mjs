@@ -283,8 +283,6 @@ section('Audit: streams, v3 isolation, component C empty delta, volatile guards'
     decBool.messages.some(guard.isDeclarationNoticeMessage)
       && ctxVol.logs.some((line) => line.includes('declarationLint "false" invalid')))
   await ctxVol.emit('dispose')
-  check('dispose removes globalThis.__dshWireResultRecovery when epoch matches',
-    globalThis.__dshWireResultRecovery === undefined)
 }
 
 section('Audit: settlement, card-similarity, and declaration-lint edge cases')
@@ -302,10 +300,6 @@ section('Audit: settlement, card-similarity, and declaration-lint edge cases')
       && !folded.settled.get('q1').bodyPreview?.includes('-20'))
   check('stripReplayBanner strips side-effect fold banner before bodyPreview',
     folded.settled.get('q2').bodyPreview === 'real-body')
-
-  const covered = guard.buildSettlementReceipt([], ev.slice(0, 2), { hotfixPresent: true })
-  check('buildSettlementReceipt returns coveredText in text when allCovered',
-    covered.headerFull === false && covered.text.startsWith('[tool-ledger-guard] receipt:'))
 
   const pending = guard.tailPendingToolCallIds([
     { role: 'assistant', content: [{ type: 'tool-call', id: 'internal-1', name: 'read', arguments: '{}' }] },

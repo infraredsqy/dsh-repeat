@@ -12,9 +12,6 @@ import '../suite-home.mjs'
 
 const HERE = fileURLToPath(new URL('.', import.meta.url))
 export const guard = await import(new URL('../../plugin/index.js', import.meta.url).href)
-// v2.1.6 — pin hotfix field detection so legacy covered-line expectations stay
-// machine-independent; probe-specific tests unpin via __setHotfixProbe.
-guard.__setHotfixProbe({ present: true, resolved: true })
 const { annexReceiptToMessages } = guard
 
 let passed = 0

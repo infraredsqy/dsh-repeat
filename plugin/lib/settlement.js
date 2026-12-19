@@ -165,64 +165,6 @@ function countPriorEscalationRenders(prefix, callId) {
   }
   return count
 }
-// v2.1.9 — wire-loss result recovery: bounded full-body lookup by callId
-// for the dsh-llm-deepseek pairing-failure hook (P2). Derived from the
-// event stream at lookup time — zero new persistent state (same derivation
-// philosophy as the v2.1.8 aging counter). Bounded: single body capped at
-// BODY_FULL_LIMIT chars with a truncation marker; never enters receipts
-// (recovery-path only). Newest matching result wins (idempotent resends).
-const BODY_FULL_LIMIT = 32768
-function flattenResultContent(content) {
-  if (!Array.isArray(content)) return ''
-  let text = ''
-  for (const part of content) {
-    if (part !== null && typeof part === 'object' && typeof part.text === 'string') {
-      text += (text === '' ? '' : '\n') + part.text
-    }
-  }
-  return text
-}
-export function publishSessionToRecoverySlot(session) {
-  const slot = globalThis.__dshWireResultRecovery
-  if (slot === undefined || typeof slot !== 'object') return
-  // Hold a WeakRef when available so a finished session is never pinned by the
-  // process-global recovery slot. Callers that hold a session should prefer
-  // `slot.lookup(session, callId)` to avoid cross-session races.
-  if (typeof WeakRef === 'function' && session !== null && typeof session === 'object') {
-    slot._sessionRef = new WeakRef(session)
-  } else {
-    slot._sessionFallback = session
-  }
-}
-export function lookupRecoveredResult(session, callId) {
-  const miss = { found: false }
-  if (typeof callId !== 'string' || callId === '') return miss
-  let events
-  try {
-    events = typeof session?.snapshotEvents === 'function' ? session.snapshotEvents() : undefined
-  } catch {
-    return miss
-  }
-  if (!Array.isArray(events)) return miss
-  for (let i = events.length - 1; i >= 0; i -= 1) {
-    const event = events[i]
-    if (event === null || typeof event !== 'object' || event.type !== 'tool/result') continue
-    const message = event.data?.message
-    const id = message?.toolCallId ?? message?.tool_call_id
-    if (id !== callId) continue
-    const body = flattenResultContent(message.content)
-    if (body.length === 0) return miss
-    const capped = body.length > BODY_FULL_LIMIT
-    return {
-      found: true,
-      kind: 'result',
-      isError: message.isError === true,
-      bodyFull: capped ? body.slice(0, BODY_FULL_LIMIT) + ' …[recovery-truncated at ' + BODY_FULL_LIMIT + '/' + body.length + ' chars]' : body,
-      capped,
-    }
-  }
-  return miss
-}
 export function foldSessionLedger(events, options = {}) {
   // v2.1.2 — receiptBodyChars bounds card-answer bodies carried in receipts
   // (default 4096; the fold stays a pure function — knob passed by the caller).
@@ -397,7 +339,6 @@ export function buildSettlementReceipt(prefix, events, options = {}) {
   const maxItems = Number.isInteger(options.maxItems) ? options.maxItems : 8
   const argsPreviewChars = Number.isInteger(options.argsPreviewChars) ? options.argsPreviewChars : 300
   const receiptBodyChars = Number.isInteger(options.receiptBodyChars) ? options.receiptBodyChars : 4096
-  const hotfixPresent = options.hotfixPresent === true
   // v2.1.13 (#280-B): first-receipt-only full header (see headerLines below).
   const headerShown = options.headerShown === true
   const now = Number.isFinite(options.now) ? Number(options.now) : Date.now()
@@ -449,7 +390,7 @@ export function buildSettlementReceipt(prefix, events, options = {}) {
         subagentName = typeof parsed?.name === 'string' ? parsed.name : undefined
       } catch { subagentName = undefined }
     }
-    missing.push({ kind: 'call', seq: settle.seq, callId, name: call.name, arguments: call.arguments, isError: settle.isError, time: settle.time, answerText: settle.answerText, resultCounts: settle.resultCounts, subagentName, wedgeEscalation, bodyPreview: wedgeEscalation ? settle.bodyPreview : undefined, coveredByHotfix: hotfixPresent })
+    missing.push({ kind: 'call', seq: settle.seq, callId, name: call.name, arguments: call.arguments, isError: settle.isError, time: settle.time, answerText: settle.answerText, resultCounts: settle.resultCounts, subagentName, wedgeEscalation, bodyPreview: wedgeEscalation ? settle.bodyPreview : undefined })
   }
   for (const [id, entry] of ledger.userMessages) {
     if (prefixMessageIds.has(id)) continue // the model saw it
@@ -496,10 +437,6 @@ export function buildSettlementReceipt(prefix, events, options = {}) {
       // v2.1.2 (P4): subagent launches get a recovery/stop hint (the launch
       // result carrying the handle was itself eaten — the name is all we have).
       const subHint = item.name === 'subagent' ? subagentHintSuffix(item.subagentName) : ''
-      // v2.1.6 — restore closure judgment on covered lines (12-08 field test
-      // complaint #2): countsSuffix is dropped for covered items, so a
-      // non-error covered call gets an explicit ok marker.
-      const coveredTag = item.coveredByHotfix ? (item.isError ? ' | coveredByHotfix' : ' | ok | coveredByHotfix') : ''
       // v2.1.6 — escalation items name the already-reported-and-still-missing
       // fact on the line itself (12-08 field test complaint #4: the replay
       // banner is invisible when the replay outcome gets eaten too; the
@@ -511,7 +448,7 @@ export function buildSettlementReceipt(prefix, events, options = {}) {
             ? ' | body previously delivered in an earlier receipt — repeat-capped; replay this call unchanged if you still need the result'
             : ' | body never delivered — an earlier receipt for this call did not deliver either; do NOT resend unchanged, ask the user or verify with a materially different call'))
         : ''
-      lines.push(`- call ${item.callId} | ${item.name} | args ${previewArguments(canonical, argsPreviewChars)} | settled ${receiptTimeIso(item.time)}${item.isError ? ' | outcome: error' : ''}${item.coveredByHotfix ? '' : countsSuffix}${answerSuffix}${bodySuffix}${subHint}${coveredTag}${replayEatenSuffix} [tlg-receipt:call:${item.callId}]`)
+      lines.push(`- call ${item.callId} | ${item.name} | args ${previewArguments(canonical, argsPreviewChars)} | settled ${receiptTimeIso(item.time)}${item.isError ? ' | outcome: error' : ''}${countsSuffix}${answerSuffix}${bodySuffix}${subHint}${replayEatenSuffix} [tlg-receipt:call:${item.callId}]`)
     } else {
       // v2.1.6 — msg items are id/time-only in the ledger (the fold keeps no
       // text): say so instead of letting the model guess (12-08 field test
@@ -581,14 +518,8 @@ export function buildSettlementReceipt(prefix, events, options = {}) {
       ? ['[tool-ledger-guard] settlement receipt (回执): the full recovery guide came with an earlier receipt this session — reconcile the items below; to recover a missing body re-send THAT call unchanged (same-signature replay returns it inline).']
       : callGuideFull)
   const text = [...headerLines, ...lines].join('\n')
-  // v2.1.5 — coveredByHotfix: an all-covered receipt (plain tool-result gaps,
-  // none escalating) collapses to a two-line preamble; full preamble otherwise.
-  const allCovered = items.length > 0 && items.every((item) => item.coveredByHotfix && !item.wedgeEscalation)
-  const coveredText = allCovered
-  	? '[tool-ledger-guard] receipt: ' + items.length + ' settled tool result(s) missing — dsh-pairing-hotfix placeholders cover them on the wire.\nTo recover: re-send THIS call unchanged — same-signature replay returns the cached result inline (not re-executed); to re-verify latest state use a materially different call. Judge by outcome markers.\n' + lines.join('\n')
-  	: text
   const message = createUserMessage({
-    content: [{ type: 'text', text: coveredText }],
+    content: [{ type: 'text', text }],
     source: { kind: 'tool-ledger-guard', form: 'notice', summary },
   })
   // v2.1.2 (WEDGE-CASE-20261207): the receipt message is NO LONGER appended
@@ -605,7 +536,7 @@ export function buildSettlementReceipt(prefix, events, options = {}) {
   // Instead we return the bare text + summary; the caller annexes it onto the
   // last tool-role message, or appends it standalone at the tail when the
   // pairing check proves that safe (v2.1.13 — no user-message merging).
-  return { message, items, allItems: missing, ...(skippedEscalated > 0 ? { skippedEscalated } : {}), text: coveredText, summary, headerFull: !headerShown && !allCovered }
+  return { message, items, allItems: missing, ...(skippedEscalated > 0 ? { skippedEscalated } : {}), text, summary, headerFull: !headerShown }
 }
 
 // ---------------------------------------------------------------------------

@@ -86,14 +86,13 @@
  * NO patched harness source; the plugin survives DSH upgrades unchanged.
  *
  * Layout: index.js is the entry + assembly — the plugin identity, the
- * wire-recovery bridge, the replay banners, and apply(ctx) (every seam
- * registration) live here. The pure subsystems live in ./lib/* and are
- * re-exported below, so the public export surface and every importer path
- * stay unchanged: hotfix-probe (field detection), config (schema),
+ * replay banners, and apply(ctx) (every seam registration) live here. The pure
+ * subsystems live in ./lib/* and are re-exported below, so the public export
+ * surface and every importer path stay unchanged: config (schema),
  * signature (call signature + fingerprints), card-similarity (intent and
- * label matching), settlement (fold / receipt / operator aging / annex /
- * wire recovery), guard-state (state factory + guard predicates),
- * turn-end (v3 TURN_END protocol), declaration-lint (Feature G stack).
+ * label matching), settlement (fold / receipt / operator aging / annex),
+ * guard-state (state factory + guard predicates), turn-end (v3 TURN_END
+ * protocol), declaration-lint (Feature G stack).
  *
  * v3.5.0 adds the settings page: the operator-facing switches are volatile
  * Config fields (plugin/lib/client.js renders them, DSH's settings service
@@ -142,12 +141,9 @@ import {
   freshnessNote,
   ESCALATION_AGING_LIMIT,
   receiptTimeIso,
-  publishSessionToRecoverySlot,
-  lookupRecoveredResult,
   buildSettlementReceipt,
 } from './lib/settlement.js'
 import { createGuardState, SHELL_TOOLS, matchAny, modeAllowsReplay } from './lib/guard-state.js'
-import { probeHotfixPresence, resolveHotfixPresent } from './lib/hotfix-probe.js'
 import {
   V3_SECTION_NAME,
   V3_SECTION_ORDER,
@@ -178,30 +174,6 @@ export const inject = ['tools']
 // ---------------------------------------------------------------------------
 // Plugin apply — the entire harness glue (five ctx.on registrations)
 // ---------------------------------------------------------------------------
-
-// v2.1.9 — wire-result recovery bridge: the dsh-llm-deepseek pairing hook
-// calls this single slot on wire loss. Epoch increments per module load so
-// a stale post-reload reference fails the epoch check instead of invoking
-// a dead closure (anti-ABA). Pure passthrough: callers supply the session
-// they already hold at the pairing-failure point; miss → placeholder path.
-const __recoveryEpoch = ((globalThis.__dshWireResultRecovery?.epoch ?? 0) | 0) + 1
-globalThis.__dshWireResultRecovery = {
-  epoch: __recoveryEpoch,
-  _sessionRef: undefined,
-  _sessionFallback: undefined,
-  get session() { return this._sessionRef?.deref?.() ?? this._sessionFallback },
-  set session(value) {
-    if (typeof WeakRef === 'function' && value !== null && typeof value === 'object') {
-      this._sessionRef = new WeakRef(value)
-      this._sessionFallback = undefined
-    } else {
-      this._sessionRef = undefined
-      this._sessionFallback = value
-    }
-  },
-  fn(callId) { return lookupRecoveredResult(this.session, callId) },
-  lookup(session, callId) { return lookupRecoveredResult(session, callId) },
-}
 
 /** The replay banner prepended to a cached result's content. */
 function replayBanner(entry, nowIso) {
@@ -343,9 +315,6 @@ export function apply(ctx, config) {
   const receiptWindowMs = Number(cfg.receiptWindowMs ?? 0)
   const receiptMaxItems = Number(cfg.receiptMaxItems ?? 8)
   const receiptBodyChars = Number.isInteger(cfg.receiptBodyChars) ? cfg.receiptBodyChars : 4096
-  // v2.1.6 — field detection first, config fallback (probeHotfixPresence is
-  // session-cached; resolveHotfixPresent is the testable pure core).
-  const hotfixPresent = resolveHotfixPresent(probeHotfixPresence(), cfg)
   const createGuard = String(cfg.createGuard ?? 'annotate')
   const createGuardTools = StringArray(cfg.createGuardTools, [
     'create_goal', 'team_task_create', 'subagent', 'schedule_create',
@@ -645,9 +614,6 @@ export function apply(ctx, config) {
   let disposed = false
   ctx.on('dispose', () => {
     disposed = true
-    if (globalThis.__dshWireResultRecovery?.epoch === __recoveryEpoch) {
-      delete globalThis.__dshWireResultRecovery
-    }
   })
 
   // v3.4.0 — the recovery tool's registration lives below the TURN_END
@@ -1584,7 +1550,6 @@ export function apply(ctx, config) {
         maxItems: receiptMaxItems,
         argsPreviewChars: argumentsPreviewChars,
         receiptBodyChars,
-        hotfixPresent,
       })
       lastWatchError = null
       if (receipt?.skippedEscalated > 0 && (receipt.allItems?.length ?? 0) === 0) return
@@ -1662,7 +1627,6 @@ export function apply(ctx, config) {
       }
       return decision
     }
-    publishSessionToRecoverySlot(session)
     if (session.id !== undefined) rememberWatchStep(agent, session, turn, step)
     return decision
   })
@@ -2057,7 +2021,6 @@ function PatternArray(value, fallback) {
 // this module.
 // ---------------------------------------------------------------------------
 
-export { __setHotfixProbe, probeHotfixPresence, resolveHotfixPresent } from './lib/hotfix-probe.js'
 export { Config } from './lib/config.js'
 export {
   sortJsonValue, canonicalizeArguments, signatureKey, wildcardToRegExp,
@@ -2069,7 +2032,7 @@ export {
   mapSelectedLabel, mapAnsweredCard, parseAnsweredCard,
 } from './lib/card-similarity.js'
 export {
-  previewArguments, lookupRecoveredResult, foldSessionLedger,
+  previewArguments, foldSessionLedger,
   buildSettlementReceipt, tailPendingToolCallIds,
   annexReceiptToMessages,
 } from './lib/settlement.js'
