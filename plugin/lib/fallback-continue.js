@@ -255,6 +255,30 @@ export function synthesizeRecoveryCall({ blockIndex, callId, correctiveFinish = 
  *   state          — guard state holding the fallbackSessions shard table
  *                    (written by the pre-step seam via recordLoopStep).
  */
+/** Dedicated error class for budget exhaustion control flow. */
+class FallbackBudgetExhaustedError extends Error {
+  constructor(message) {
+    super(message)
+    this.name = 'FallbackBudgetExhaustedError'
+  }
+}
+
+/** Check whether the final non-empty text block ends with the turn-end marker. */
+function hasClosingTurnEndMarker(textByIndex) {
+  let lastText = ''
+  const entries = [...textByIndex.entries()]
+  entries.sort(([a], [b]) => {
+    const na = typeof a === 'number'
+    const nb = typeof b === 'number'
+    if (na && nb) return a - b
+    return 0
+  })
+  for (const [, text] of entries) {
+    if (typeof text === 'string' && text.trim().length > 0) lastText = text
+  }
+  return lastText.trimEnd().endsWith(V3_TURN_END_MARKER)
+}
+
 export async function* wrapStreamForFallback(inner, env) {
   const { state, log } = env
   // Pass-through recording. Text is accumulated per block index (delta-only
@@ -270,7 +294,9 @@ export async function* wrapStreamForFallback(inner, env) {
     if (typeof index === 'number' && index > maxIndex) maxIndex = index
     switch (chunk?.type) {
       case 'text-delta':
-        textByIndex.set(index, (textByIndex.get(index) ?? '') + chunk.text)
+        if (typeof chunk.text === 'string') {
+          textByIndex.set(index, (textByIndex.get(index) ?? '') + chunk.text)
+        }
         break
       case 'block-end':
         if (chunk.block?.type === 'tool-call') toolCallIndexes.add(index)
@@ -295,6 +321,7 @@ export async function* wrapStreamForFallback(inner, env) {
   }
   try {
     if (!env.isLoopRequest || env.sessionId === null) return
+    if (typeof env.isEngaged === 'function' && !env.isEngaged()) return // switched off mid-stream
     if (env.signal?.aborted === true) return // user cancel/abort: never injected
     const finishKind = finishChunk?.reason?.kind
     if (finishKind === 'error' || finishKind === 'aborted') return // DSH retry path
@@ -302,7 +329,7 @@ export async function* wrapStreamForFallback(inner, env) {
       finishKind,
       sawFinish,
       hasToolCall: toolCallIndexes.size > 0,
-      endMarker: [...textByIndex.values()].some(text => text.includes(V3_TURN_END_MARKER)),
+      endMarker: hasClosingTurnEndMarker(textByIndex),
     })
     if (verdict === undefined) return
     // The per-session shard recorded by the pre-step seam for THIS session:
@@ -330,7 +357,7 @@ export async function* wrapStreamForFallback(inner, env) {
       // model-facing failure narrative.
       shard.judgedSteps.add(shard.step)
       log('warn', `fallback budget exhausted (${used}/${env.maxPerTurn} injections this turn, turn=${shard.turn}) — ending the turn with an error for the operator; no further injection`)
-      throw new Error(`[tool-ledger-guard] turn ended by fallback budget: ${used} consecutive incomplete steps this turn received the continuation protocol and still closed without a valid ending; operator attention required (turn=${shard.turn}, last step=${shard.step})`)
+      throw new FallbackBudgetExhaustedError(`[tool-ledger-guard] turn ended by fallback budget: ${used} incomplete steps this turn received the continuation protocol and still closed without a valid ending; operator attention required (turn=${shard.turn}, last step=${shard.step})`)
     }
     shard.judgedSteps.add(shard.step)
     shard.injections = used + 1
@@ -347,7 +374,7 @@ export async function* wrapStreamForFallback(inner, env) {
   } catch (error) {
     // The budget-exhausted throw is the control flow; anything else fails
     // soft — the fallback must never corrupt a stream it watched.
-    if (error instanceof Error && error.message.startsWith('[tool-ledger-guard] turn ended by fallback budget:')) throw error
+    if (error instanceof FallbackBudgetExhaustedError) throw error
     log('warn', `fallback wrapper suppressed: ${error instanceof Error ? error.message : String(error)}`)
   }
 }

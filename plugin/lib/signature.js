@@ -38,17 +38,18 @@ export function extractTargetPath(args, names) {
   return undefined
 }
 
-/** Synchronous on-disk fingerprint; absence is itself a comparable fingerprint. */
+/** Synchronous on-disk fingerprint; absence is stable, non-files/unreadable return undefined. */
 export function fingerprintFileSync(path) {
   try {
     const st = statSync(path)
-    if (!st.isFile()) return JSON.stringify({ exists: false, kind: 'special' })
+    if (!st.isFile()) return undefined
     const md5 = st.size > 8 * 1024 * 1024
       ? 'too-large'
       : createHash('md5').update(readFileSync(path)).digest('hex')
     return JSON.stringify({ exists: true, size: st.size, mtimeMs: Math.round(st.mtimeMs), md5 })
-  } catch {
-    return JSON.stringify({ exists: false })
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return JSON.stringify({ exists: false })
+    return undefined
   }
 }
 
@@ -56,11 +57,13 @@ export function fingerprintFileSync(path) {
 export function fingerprintLine(path) {
   try {
     const st = statSync(path)
+    if (!st.isFile()) return undefined
     if (st.size > 8 * 1024 * 1024) {
       return `[fingerprint] ${path} | md5: too-large(>8MiB) | bytes: ${st.size}`
     }
-    const text = readFileSync(path).toString('utf8')
-    const md5 = createHash('md5').update(text).digest('hex')
+    const buf = readFileSync(path)
+    const md5 = createHash('md5').update(buf).digest('hex')
+    const text = buf.toString('utf8')
     const lines = text.length === 0 ? 0 : (text.match(/\n/g) ?? []).length + (text.endsWith('\n') ? 0 : 1)
     return `[fingerprint] ${path} | md5: ${md5} | bytes: ${st.size} | lines: ${lines}`
   } catch {

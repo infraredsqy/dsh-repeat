@@ -52,40 +52,71 @@ function stripMarkerAll(text) {
  */
 export async function* wrapStreamForMarker(inner, record) {
   const holds = new Map() // block index -> withheld tail (possible partial marker)
+  let markerAtTail = false
+  const noteEmit = (text) => {
+    if (/\S/.test(text)) markerAtTail = false
+  }
+  const flushHolds = function* () {
+    for (const [index, tail] of holds) {
+      if (tail) {
+        noteEmit(tail)
+        yield { type: 'text-delta', index, text: tail }
+      }
+    }
+    holds.clear()
+    record.hadMarker = markerAtTail
+  }
   for await (const chunk of inner) {
-    if (chunk.type === 'tool-call-delta') {
+    if (chunk.type === 'tool-call-delta'
+      || (chunk.type === 'block-start' && chunk.blockType === 'tool-call')
+      || (chunk.type === 'block-end' && chunk.block?.type === 'tool-call')) {
       record.hadToolCall = true
       yield chunk
     } else if (chunk.type === 'text-delta') {
-      let buffer = (holds.get(chunk.index) ?? '') + chunk.text
+      const delta = typeof chunk.text === 'string' ? chunk.text : ''
+      let buffer = (holds.get(chunk.index) ?? '') + delta
       holds.delete(chunk.index)
       let emit = ''
       for (;;) {
         const at = buffer.indexOf(V3_MARKER)
         if (at === -1) break
-        emit += buffer.slice(0, at)
+        const before = buffer.slice(0, at)
+        emit += before
         buffer = buffer.slice(at + V3_MARKER.length)
-        record.hadMarker = true
+        markerAtTail = true
       }
       if (buffer.length > V3_MARKER.length - 1) {
-        emit += buffer.slice(0, buffer.length - (V3_MARKER.length - 1))
+        const flushed = buffer.slice(0, buffer.length - (V3_MARKER.length - 1))
+        emit += flushed
+        noteEmit(flushed)
         buffer = buffer.slice(buffer.length - (V3_MARKER.length - 1))
+      } else if (emit && /\S/.test(emit)) {
+        // Text emitted before a marker does not invalidate the marker just
+        // stripped; only text AFTER the final marker invalidates it.
+        if (!markerAtTail) noteEmit(emit)
       }
       if (buffer) holds.set(chunk.index, buffer)
+      record.hadMarker = markerAtTail && (!buffer || !/\S/.test(buffer))
       if (emit) yield { ...chunk, text: emit }
     } else if (chunk.type === 'block-end' && chunk.block && chunk.block.type === 'text') {
       holds.delete(chunk.index)
       const full = typeof chunk.block.text === 'string' ? chunk.block.text : ''
       const clean = stripMarkerAll(full)
-      if (clean !== full) record.hadMarker = true
+      if (full.trim().length > 0) {
+        markerAtTail = full.trimEnd().endsWith(V3_MARKER)
+      }
+      record.hadMarker = markerAtTail
       yield { ...chunk, block: { ...chunk.block, text: clean } }
+    } else if (chunk.type === 'finish') {
+      // Flush withheld tails BEFORE the terminal finish chunk so downstream
+      // consumers never see text-delta after finish.
+      yield* flushHolds()
+      yield chunk
     } else {
       yield chunk
     }
   }
-  // Defensive flush: a malformed stream that never sent block-end still gets
-  // its withheld tail back (marker-stripped), after the loop, before return.
-  for (const [index, tail] of holds) {
-    if (tail) yield { type: 'text-delta', index, text: stripMarkerAll(tail) }
-  }
+  // Defensive flush: a malformed stream that never sent block-end or finish
+  // still gets its withheld tail back before return.
+  yield* flushHolds()
 }

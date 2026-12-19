@@ -116,7 +116,7 @@
 
 import { appendFileSync, mkdirSync } from 'node:fs'
 import { homedir as osHomedir } from 'node:os'
-import { join as pathJoin } from 'node:path'
+import { join as pathJoin, normalize as pathNormalize } from 'node:path'
 import { isAgentLoopRequest } from '@deepseek-ai/dsh-llm'
 
 import {
@@ -187,7 +187,18 @@ export const inject = ['tools']
 const __recoveryEpoch = ((globalThis.__dshWireResultRecovery?.epoch ?? 0) | 0) + 1
 globalThis.__dshWireResultRecovery = {
   epoch: __recoveryEpoch,
-  session: undefined,
+  _sessionRef: undefined,
+  _sessionFallback: undefined,
+  get session() { return this._sessionRef?.deref?.() ?? this._sessionFallback },
+  set session(value) {
+    if (typeof WeakRef === 'function' && value !== null && typeof value === 'object') {
+      this._sessionRef = new WeakRef(value)
+      this._sessionFallback = undefined
+    } else {
+      this._sessionRef = undefined
+      this._sessionFallback = value
+    }
+  },
   fn(callId) { return lookupRecoveredResult(this.session, callId) },
   lookup(session, callId) { return lookupRecoveredResult(session, callId) },
 }
@@ -337,7 +348,7 @@ export function apply(ctx, config) {
   const hotfixPresent = resolveHotfixPresent(probeHotfixPresence(), cfg)
   const createGuard = String(cfg.createGuard ?? 'annotate')
   const createGuardTools = StringArray(cfg.createGuardTools, [
-    'create_goal', 'team_task_create', 'subagent', 'schedule_create', 'workflow',
+    'create_goal', 'team_task_create', 'subagent', 'schedule_create',
   ])
   const createGuardSimilarity = Number(cfg.createGuardSimilarity ?? 0.35)
   const createGuardWindowMs = Number(cfg.createGuardWindowMs ?? 600000)
@@ -351,13 +362,18 @@ export function apply(ctx, config) {
   // non-off the declaration lint is forced observe-only: one steer channel.
   const v3Env = String(process.env.TLG_V3 ?? '').trim().toLowerCase()
   const v3EnvLocked = ['off', 'shadow', 'active'].includes(v3Env)
+  const rawCfgV3Mode = readLive(cfg.v3Mode, 'shadow')
   const v3Mode = v3EnvLocked
     ? v3Env
-    : (['off', 'shadow', 'active'].includes(String(readLive(cfg.v3Mode, 'shadow'))) ? String(readLive(cfg.v3Mode, 'shadow')) : 'shadow')
+    : (['off', 'shadow', 'active'].includes(String(rawCfgV3Mode)) ? String(rawCfgV3Mode) : 'shadow')
   if (v3Env && !['off', 'shadow', 'active'].includes(v3Env)) {
     console.warn(`[tool-ledger-guard] TLG_V3="${v3Env}" invalid — falling back to v3Mode=${v3Mode} (valid: off|shadow|active)`)
   }
-  const v3MaxSteers = Number.isInteger(cfg.v3MaxSteers) && cfg.v3MaxSteers >= 1 ? cfg.v3MaxSteers : 3
+  if (!v3EnvLocked && !['off', 'shadow', 'active'].includes(String(rawCfgV3Mode))) {
+    console.warn(`[tool-ledger-guard] v3Mode="${String(rawCfgV3Mode)}" invalid — falling back to v3Mode=${v3Mode} (valid: off|shadow|active)`)
+  }
+  const v3MaxSteersRaw = cfg.v3MaxSteers
+  const v3MaxSteers = Number.isInteger(v3MaxSteersRaw) && v3MaxSteersRaw >= 1 ? v3MaxSteersRaw : 3
   const lintAutoNudge = v3Mode === 'off' ? autoNudgeEnabled : false
 
   // v3.3.0 — incomplete-output fallback continuation switches (default on).
@@ -385,6 +401,15 @@ export function apply(ctx, config) {
   }
   if (!Number.isFinite(destructiveSimilarity) || destructiveSimilarity < 0.5 || destructiveSimilarity > 1) {
     throw new Error(`tool-ledger-guard: invalid destructiveSimilarity ${destructiveSimilarity} — must be within 0.5..1`)
+  }
+  if (!Number.isInteger(destructiveWindowMs) || destructiveWindowMs < 1) {
+    throw new Error(`tool-ledger-guard: invalid destructiveWindowMs ${destructiveWindowMs} — must be an integer >= 1`)
+  }
+  if (v3MaxSteersRaw !== undefined && (!Number.isInteger(v3MaxSteersRaw) || v3MaxSteersRaw < 1)) {
+    throw new Error(`tool-ledger-guard: invalid v3MaxSteers ${v3MaxSteersRaw} — must be an integer >= 1`)
+  }
+  if (cfg.receiptBodyChars !== undefined && (!Number.isInteger(cfg.receiptBodyChars) || cfg.receiptBodyChars < 1)) {
+    throw new Error(`tool-ledger-guard: invalid receiptBodyChars ${cfg.receiptBodyChars} — must be an integer >= 1`)
   }
   if (!Number.isInteger(argumentsPreviewChars) || argumentsPreviewChars < 1) {
     throw new Error(`tool-ledger-guard: invalid argumentsPreviewChars ${argumentsPreviewChars} — must be an integer >= 1`)
@@ -444,13 +469,14 @@ export function apply(ctx, config) {
     throw new Error(`tool-ledger-guard: invalid createGuardWindowMs ${createGuardWindowMs} — must be an integer >= 1000`)
   }
 
-  const replayIncludePatterns = WildcardArray(cfg.replayInclude, ['*'])
-  const replayExcludePatterns = WildcardArray(readLive(cfg.replayExclude, undefined), [
+  const defaultReplayExclude = [
     'wait_agent', 'job_output', 'job_list', 'job_kill',
     'terminal_read', 'terminal_send', 'terminal_signal',
     'user_terminal_read', 'ask_user_question',
     RECOVERY_TOOL_NAME, // v3.3.0: the recovery call's repeat is the protocol working, never a replay candidate
-  ])
+  ]
+  const replayIncludePatterns = WildcardArray(cfg.replayInclude, ['*'])
+  const replayExcludePatterns = WildcardArray(readLive(cfg.replayExclude, undefined), defaultReplayExclude)
   const fingerprintPatterns = WildcardArray(fingerprintTools, null)
   const cardPatterns = WildcardArray(cardTools, null)
   const mutatingPatterns = WildcardArray(['bash', 'pwsh', ...fingerprintTools], null)
@@ -510,9 +536,23 @@ export function apply(ctx, config) {
       return good
     }
   }
-  const boolReader = (ref, floor) => () => {
-    const raw = isVolatileRef(ref) ? ref.get() : ref
-    return raw === undefined || raw === null ? floor : raw !== false
+  const boolReader = (ref, floor, label) => {
+    let good = floor
+    let warned
+    return () => {
+      const raw = isVolatileRef(ref) ? ref.get() : ref
+      if (typeof raw === 'boolean') {
+        good = raw
+        warned = undefined
+        return raw
+      }
+      if (raw === undefined || raw === null) return good
+      if (warned !== String(raw)) {
+        warned = String(raw)
+        log('warn', `${label} "${String(raw)}" invalid — keeping ${good} (must be boolean)`)
+      }
+      return good
+    }
   }
   const intReader = (ref, floor, min, label) => {
     let warned
@@ -535,11 +575,11 @@ export function apply(ctx, config) {
   const liveV3Mode = v3EnvLocked
     ? () => v3Env
     : enumReader(cfg.v3Mode, v3Mode, ['off', 'shadow', 'active'], 'v3Mode')
-  const liveObserve = boolReader(cfg.observe, observeEnabled)
-  const liveDeclarationLint = boolReader(cfg.declarationLint, declarationLintEnabled)
-  const liveAutoNudge = boolReader(cfg.autoNudge, autoNudgeEnabled)
+  const liveObserve = boolReader(cfg.observe, observeEnabled, 'observe')
+  const liveDeclarationLint = boolReader(cfg.declarationLint, declarationLintEnabled, 'declarationLint')
+  const liveAutoNudge = boolReader(cfg.autoNudge, autoNudgeEnabled, 'autoNudge')
   const liveLintAutoNudge = () => (liveV3Mode() === 'off' ? liveAutoNudge() : false)
-  const liveFallbackContinue = boolReader(cfg.fallbackContinue, fallbackContinue)
+  const liveFallbackContinue = boolReader(cfg.fallbackContinue, fallbackContinue, 'fallbackContinue')
   const liveFallbackMaxPerTurn = intReader(cfg.fallbackMaxPerTurn, fallbackMaxPerTurn, 1, 'fallbackMaxPerTurn')
   const liveReplayAfter = intReader(cfg.replayAfter, replayAfter, 2, 'replayAfter')
   // v3.6.0 — the whole same-signature family reads live: the read-class
@@ -553,17 +593,35 @@ export function apply(ctx, config) {
   // (TURN_END off and/or the switch off ⇒ no recording, no injection).
   const liveFallbackEngaged = () => fallbackEnabled && liveV3Mode() !== 'off' && liveFallbackContinue()
   // replayExclude hot recompile: a plain string array re-compiles once per
-  // distinct value; anything else keeps the boot compile.
+  // distinct value; undefined restores the default list; anything else warns
+  // once and keeps the last compiled value.
   let excludeCompiled = replayExcludePatterns
   let excludeCacheKey = JSON.stringify(readLive(cfg.replayExclude, undefined) ?? null)
+  let excludeWarned
   const liveReplayExcludePatterns = () => {
     const raw = isVolatileRef(cfg.replayExclude) ? cfg.replayExclude.get() : cfg.replayExclude
+    if (raw === undefined || raw === null) {
+      const key = 'null'
+      if (key !== excludeCacheKey) {
+        excludeCacheKey = key
+        excludeCompiled = defaultReplayExclude.map(wildcardToRegExp)
+        excludeWarned = undefined
+      }
+      return excludeCompiled
+    }
     if (Array.isArray(raw) && raw.every(item => typeof item === 'string')) {
       const key = JSON.stringify(raw)
       if (key !== excludeCacheKey) {
         excludeCacheKey = key
         excludeCompiled = raw.map(wildcardToRegExp)
       }
+      excludeWarned = undefined
+      return excludeCompiled
+    }
+    const sig = String(raw)
+    if (excludeWarned !== sig) {
+      excludeWarned = sig
+      log('warn', `replayExclude "${sig}" invalid — keeping previous compiled list (must be an array of strings)`)
     }
     return excludeCompiled
   }
@@ -573,12 +631,22 @@ export function apply(ctx, config) {
   // registration follows the live switch state, so a settings edit moves the
   // tool in/out of the request declarations without a remount.
   ctx.on('loader/volatile-update', (paths) => {
-    log('info', `volatile config updated: ${Array.isArray(paths) ? paths.map(path => path.join('.')).join(', ') : String(paths)}`)
+    const rendered = Array.isArray(paths)
+      ? paths.map(path => Array.isArray(path) ? path.join('.') : String(path)).join(', ')
+      : String(paths)
+    log('info', `volatile config updated: ${rendered}`)
     const names = Array.isArray(paths)
       ? paths.map(path => Array.isArray(path) ? path[path.length - 1] : String(path))
       : [String(paths)]
     if (names.includes('v3Mode') || names.includes('fallbackContinue')) {
       ensureFallbackAssembly('volatile-update')
+    }
+  })
+  let disposed = false
+  ctx.on('dispose', () => {
+    disposed = true
+    if (globalThis.__dshWireResultRecovery?.epoch === __recoveryEpoch) {
+      delete globalThis.__dshWireResultRecovery
     }
   })
 
@@ -633,16 +701,27 @@ export function apply(ctx, config) {
   function resolveTargetPath(exec) {
     const raw = extractTargetPath(exec.arguments, fingerprintTargetArgs)
     if (raw === undefined) return undefined
-    if (raw.startsWith('/') || /^[A-Za-z]:[\\/]/.test(raw)) return raw
+    if (raw.startsWith('/') || /^[A-Za-z]:[\\/]/.test(raw) || raw.startsWith('\\\\')) {
+      return pathNormalize(raw)
+    }
     try {
       const agent = exec.agent
       const dir = ctx.workingDirectory !== undefined && agent?.session !== undefined
         ? ctx.workingDirectory.get(agent.session)
         : process.cwd()
-      return pathJoin(dir.replace(/[\\/]+$/, ''), raw)
+      return pathNormalize(pathJoin(dir.replace(/[\\/]+$/, ''), raw))
     } catch {
       return undefined
     }
+  }
+
+  function sameTargetPath(a, b) {
+    if (a === b) return true
+    if (typeof a !== 'string' || typeof b !== 'string') return false
+    if (process.platform === 'win32') {
+      return pathNormalize(a).replace(/\//g, '\\').toLowerCase() === pathNormalize(b).replace(/\//g, '\\').toLowerCase()
+    }
+    return pathNormalize(a) === pathNormalize(b)
   }
 
   /** Record one fresh outcome in the agent's ledger (LRU-bounded). */
@@ -666,10 +745,8 @@ export function apply(ctx, config) {
         : undefined,
       meta: finalResult.meta,
     }
-    if (isCardTool(exec.name)) {
-      state.order += 1
-      entry.settleOrder = state.order
-    }
+    state.order += 1
+    entry.settleOrder = state.order
     map.delete(key) // refresh LRU recency
     map.set(key, entry)
     while (map.size > ledgerSize) map.delete(map.keys().next().value)
@@ -932,17 +1009,24 @@ export function apply(ctx, config) {
     // same-completion re-delivery) is UNAFFECTED — no time-point risk there.
     const settledAtMs = entry !== undefined ? Date.parse(entry.firstAtIso) : Number.NaN
     const interjectedAtMs = state.interjections.get(exec.agent)
+    const interjectedOrder = state.interjectionOrder.get(exec.agent)
+    const afterInterjection = entry !== undefined && (
+      entry.settleOrder !== undefined && interjectedOrder !== undefined
+        ? entry.settleOrder > interjectedOrder
+        : (interjectedAtMs === undefined || settledAtMs > interjectedAtMs)
+    )
     // v3.6.0 — the window mode reads live (settings-page switch).
-    const readWindowEligible = liveReadReplayMode() !== 'off'
-      && matchAny(readReplayPatterns, exec.name)
+    const readWindowToolEligible = matchAny(readReplayPatterns, exec.name)
       && !SHELL_TOOLS.has(exec.name)
       && !isFingerprintTool(exec.name)
       && tracked(exec.name)
+    const readWindowEligible = liveReadReplayMode() !== 'off'
+      && readWindowToolEligible
       && entry !== undefined
       && !entry.isError
       && Number.isFinite(settledAtMs)
       && Date.now() - settledAtMs <= readReplayWindowMs
-      && (interjectedAtMs === undefined || settledAtMs > interjectedAtMs)
+      && afterInterjection
       && entry.targetPath !== undefined
       && freshnessOk(entry)
 
@@ -963,14 +1047,16 @@ export function apply(ctx, config) {
     // path honors the include/exclude filters like the chain and window
     // paths: an excluded tool is never intercepted by ANY same-signature
     // path (the settings page's 排除名单 controls the whole family).
-    const sideEffectFold = liveSideEffectPolicy() === 'fold'
+    const sideEffectToolEligible = liveSideEffectPolicy() === 'fold'
       && tracked(exec.name)
       && matchAny(sideEffectPatterns, exec.name)
+    const sideEffectFold = sideEffectToolEligible
       && entry !== undefined
       && !entry.isError
       && Number.isFinite(settledAtMs)
       && Date.now() - settledAtMs <= sideEffectFoldWindowMs
-      && (interjectedAtMs === undefined || settledAtMs > interjectedAtMs)
+      && afterInterjection
+      && freshnessOk(entry)
     const canReplay = chainReplay
       || (readWindowEligible && liveReadReplayMode() === 'replay')
       || sideEffectFold
@@ -982,11 +1068,9 @@ export function apply(ctx, config) {
     }
     if (liveReadReplayMode() === 'replay' && !chainReplay && !canReplay
       && entry !== undefined && !entry.isError
-      && matchAny(readReplayPatterns, exec.name)
-      && !SHELL_TOOLS.has(exec.name) && !isFingerprintTool(exec.name)
-      && tracked(exec.name) && Number.isFinite(settledAtMs)
+      && readWindowToolEligible && Number.isFinite(settledAtMs)
       && Date.now() - settledAtMs <= readReplayWindowMs
-      && (interjectedAtMs === undefined || settledAtMs > interjectedAtMs)
+      && afterInterjection
       && entry.targetPath === undefined) {
       // v2.1.0 downgrade branch: the window would have replayed, but there is
       // no freshness anchor to prove the cached content is still current.
@@ -1016,6 +1100,56 @@ export function apply(ctx, config) {
       // Success replay: hand back only the canonical value; the pipeline
       // re-validates and re-renders it through the tool's own output contract.
       return { isError: false, value: entry.value }
+    }
+
+    // Parallel in-flight dedup: if an identical side-effect (or read-window)
+    // call for the same agent is already running, wait for it and fold to its
+    // outcome when it succeeds so parallel batches execute the body once.
+    const inFlightEligible = sideEffectToolEligible
+      || (liveReadReplayMode() === 'replay' && readWindowToolEligible)
+    let agentInFlight
+    let deferred
+    if (inFlightEligible) {
+      agentInFlight = state.inFlight.get(exec.agent)
+      if (agentInFlight === undefined) {
+        agentInFlight = new Map()
+        state.inFlight.set(exec.agent, agentInFlight)
+      }
+      const existing = agentInFlight.get(key)
+      if (existing !== undefined) {
+        const settled = await existing.promise
+        if (settled?.ok && settled.result && settled.result.isError !== true) {
+          const info = {
+            firstAtIso: existing.firstAtIso,
+            firstCallId: existing.firstCallId,
+            targetPath: existing.targetPath,
+            isError: false,
+          }
+          state.sideEffectFoldInfo.set(exec, info)
+          if (sideEffectToolEligible) state.sideEffectFolded.add(exec)
+          state.replayed.add(exec)
+          state.chains.set(exec.agent, { key, count, replayStreak: replayStreak + 1 })
+          const via = sideEffectToolEligible ? 'side-effect-in-flight' : 'read-in-flight'
+          noteActivity({
+            agent: agentTag(exec.agent), tool: exec.name, callId: exec.callId,
+            replayed: true, count, via,
+          })
+          log('info', `replay ${exec.name} (${exec.callId}) count=${count} original=${existing.firstCallId} via=${via}`)
+          return Object.hasOwn(settled.result, 'value')
+            ? { isError: false, value: settled.result.value }
+            : { isError: false, content: settled.result.content }
+        }
+      }
+      let resolveDeferred
+      const promise = new Promise((resolve) => { resolveDeferred = resolve })
+      deferred = {
+        promise,
+        resolve: resolveDeferred,
+        firstCallId: exec.callId,
+        firstAtIso: nowIso,
+        targetPath: resolveTargetPath(exec),
+      }
+      agentInFlight.set(key, deferred)
     }
 
     // Fresh dispatch path.
@@ -1051,7 +1185,19 @@ export function apply(ctx, config) {
       state.dispatchTimes.set(exec.agent, times)
     }
 
-    const result = await next()
+    state.dispatched.add(exec)
+    let result
+    try {
+      result = await next()
+      if (deferred !== undefined) deferred.resolve({ ok: true, result })
+    } catch (error) {
+      if (deferred !== undefined) deferred.resolve({ ok: false })
+      throw error
+    } finally {
+      if (deferred !== undefined && agentInFlight?.get(key) === deferred) {
+        agentInFlight.delete(key)
+      }
+    }
     noteActivity({
       agent: agentTag(exec.agent), tool: exec.name, callId: exec.callId,
       replayed: false, count,
@@ -1060,10 +1206,13 @@ export function apply(ctx, config) {
     return result
   })
 
-  /** Freshness escape: a changed target file invalidates the cached outcome. */
+  /** Freshness escape: a changed or unverifiable target invalidates cache. */
   function freshnessOk(entry) {
     if (entry.targetPath === undefined) return true
-    return fingerprintFileSync(entry.targetPath) === entry.fingerprint
+    if (entry.fingerprint === undefined) return false
+    const current = fingerprintFileSync(entry.targetPath)
+    if (current === undefined) return false
+    return current === entry.fingerprint
   }
 
   // -- Seam 3 of 5: tools/post-execute -------------------------------------
@@ -1092,13 +1241,21 @@ export function apply(ctx, config) {
 
     if (state.sideEffectFolded.has(exec)) {
       // Feature F (v2.2.0): the duplicate side-effect call was folded to the
-      // first outcome. Stamp the fold banner; the P1b fingerprint suffix of
-      // the replay branch needs no re-check (entry.value already carries it).
+      // first outcome. Stamp the fold banner and re-attach a current P1b
+      // fingerprint for fingerprint-tracked tools.
       state.sideEffectFolded.delete(exec)
-      const foldEntry = ledgerFor(exec.agent).get(key)
+      const foldInfo = state.sideEffectFoldInfo.get(exec)
+      state.sideEffectFoldInfo.delete(exec)
+      const foldEntry = ledgerFor(exec.agent).get(key) ?? foldInfo
       const banner = sideEffectFoldBanner(foldEntry ?? { firstAtIso: 'unknown', firstCallId: 'unknown' }, nowIso)
+      const suffix = []
+      if (foldEntry !== undefined && !foldEntry.isError && foldEntry.targetPath !== undefined
+        && isFingerprintTool(exec.name)) {
+        const line = fingerprintLine(foldEntry.targetPath)
+        if (line !== undefined) suffix.push({ type: 'text', text: line })
+      }
       log('info', `side-effect fold result stamped (${exec.callId})`)
-      return stampDecision(decision, result, { prefix: [{ type: 'text', text: banner }] })
+      return stampDecision(decision, result, { prefix: [{ type: 'text', text: banner }], suffix })
     }
 
     if (state.replayed.has(exec)) {
@@ -1106,7 +1263,9 @@ export function apply(ctx, config) {
       // P1b invariant holds on replays too: a mutating tool's result always
       // ends with a CURRENT fingerprint (freshness just passed, so it equals
       // the original one — but the model must never take that on faith).
-      const entry = ledgerFor(exec.agent).get(key)
+      const foldInfo = state.sideEffectFoldInfo.get(exec)
+      state.sideEffectFoldInfo.delete(exec)
+      const entry = ledgerFor(exec.agent).get(key) ?? foldInfo
       const banner = replayBanner(entry ?? { firstAtIso: 'unknown', firstCallId: 'unknown' }, nowIso)
       const suffix = []
       if (entry !== undefined && !entry.isError && entry.targetPath !== undefined
@@ -1127,6 +1286,12 @@ export function apply(ctx, config) {
       return stampDecision(decision, result, { prefix: [{ type: 'text', text: banner }], suffix })
     }
 
+    // Calls denied in tools/pre-execute (by this plugin or another policy)
+    // never entered tools/execute and must never poison the ledger, replay
+    // cache, or monotonic settleOrder.
+    if (!state.dispatched.has(exec)) return decision
+    state.dispatched.delete(exec)
+
     // Fresh dispatch: the FINAL outcome after downstream policy folded is what
     // the model actually receives — record exactly that.
     const finalIsError = decision.kind === 'block' ? true : result.isError === true
@@ -1136,7 +1301,9 @@ export function apply(ctx, config) {
         error: { message: 'blocked by post-execute policy', ...(decision.info === undefined ? {} : { info: decision.info }) },
         content: decision.feedback,
       }
-      : result
+      : (Object.hasOwn(decision, 'value')
+        ? { ...result, value: decision.value, content: undefined }
+        : (decision.content !== undefined ? { ...result, content: decision.content } : result))
     const entry = recordOutcome(exec, key, finalResult, nowIso)
 
     const suffix = []
@@ -1234,7 +1401,7 @@ export function apply(ctx, config) {
         let prior
         for (const entry of map.values()) {
           if (!isFingerprintTool(entry.tool) || entry.isError) continue
-          if (entry.targetPath !== failedTarget) continue
+          if (entry.targetPath === undefined || !sameTargetPath(entry.targetPath, failedTarget)) continue
           if (entry.firstCallId === exec.callId) continue
           const at = Date.parse(entry.firstAtIso)
           if (!Number.isFinite(at) || now - at > staleWriteWindowMs) continue
@@ -1269,7 +1436,8 @@ export function apply(ctx, config) {
       const all = [...contexts, ...decision.additionalContexts ?? []]
       return all.length > 0 ? { ...decision, additionalContexts: all } : decision
     }
-    const base = decision.content !== undefined ? decision.content : result.content
+    const rawBase = decision.content !== undefined ? decision.content : result.content
+    const base = Array.isArray(rawBase) ? rawBase : (rawBase === undefined ? [] : [rawBase])
     const content = prefix.length + suffix.length > 0 ? [...prefix, ...base, ...suffix] : base
     const all = [...contexts, ...decision.additionalContexts ?? []]
     return {
@@ -1360,13 +1528,14 @@ export function apply(ctx, config) {
       logged = new Set()
       state.gapLogged.set(agent, logged)
     }
-    if (logged.size > 4096) logged.clear()
+    if (logged.size > 4096) {
+      while (logged.size > 4096) logged.delete(logged.values().next().value)
+    }
     let aging = state.gapAging.get(agent)
     if (aging === undefined) {
       aging = new Map()
       state.gapAging.set(agent, aging)
     }
-    if (aging.size > 512) aging.clear()
     const currentKeys = new Set()
     for (const item of items) {
       const key = item.kind === 'call' ? `call:${item.callId}` : `msg:${item.id}`
@@ -1388,6 +1557,7 @@ export function apply(ctx, config) {
         record.alerted = true
         log('warn', `operator alert: ${key} still absent from the model view after ${record.steps} consecutive step(s); escalate to the operator — no in-context repair is performed (the delta channel cannot carry tool-role content; it would be persisted as a role-illegal user message), no model-side recovery protocol exists`)
       }
+      aging.delete(key)
       aging.set(key, record)
     }
     for (const key of [...aging.keys()]) {
@@ -1396,6 +1566,7 @@ export function apply(ctx, config) {
     while (aging.size > 512) aging.delete(aging.keys().next().value)
   }
 
+  let lastWatchError = null
   function watchFinalRequest(options) {
     try {
       if (liveReceiptCheck() === 'off' || options?.signal?.aborted === true) return
@@ -1414,9 +1585,15 @@ export function apply(ctx, config) {
         receiptBodyChars,
         hotfixPresent,
       })
+      lastWatchError = null
+      if (receipt?.skippedEscalated > 0 && (receipt.allItems?.length ?? 0) === 0) return
       recordObservedGaps(pending.agent, receipt?.allItems ?? receipt?.items ?? [], pending.seq)
     } catch (error) {
-      log('warn', `settlement watch skipped (${error instanceof Error ? error.message : String(error)})`)
+      const msg = error instanceof Error ? error.message : String(error)
+      if (lastWatchError !== msg) {
+        lastWatchError = msg
+        log('warn', `settlement watch skipped (${msg})`)
+      }
     }
   }
 
@@ -1426,6 +1603,8 @@ export function apply(ctx, config) {
     // here lands on the following step's request; the boot/volatile-update
     // microtask retry above is what can still catch the next capture.
     ensureFallbackAssembly('pre-step')
+    let decision = await next()
+    if (decision.kind !== 'enter') return decision
     // v3.4.0 fallback continuation — pin the loop position of the step whose
     // request is about to stream, keyed like the llm/stream wrapper reads it
     // (String(session.id) === String(options.sessionId)). recordLoopStep
@@ -1440,9 +1619,9 @@ export function apply(ctx, config) {
       && messages.some(message => message?.source?.kind === 'user')) {
       state.chains.delete(agent)
       state.interjections.set(agent, Date.now())
+      state.order += 1
+      state.interjectionOrder.set(agent, state.order)
     }
-    let decision = await next()
-    if (decision.kind !== 'enter') return decision
     const session = agent?.session
     // Feature G (v2.2.1) — Component C: ONE persistent declaration-discipline
     // notice via the official pre-step injection shape. Dedup scans the FULL
@@ -1451,8 +1630,10 @@ export function apply(ctx, config) {
     // check re-injected the notice on every step (healthy A/B 2026-12-18:
     // two notices in one two-step session). One notice per session view;
     // the [tlg-declaration-notice] marker keeps it restart-safe (re-injected
-    // once if history management later removes it).
+    // once if history management later removes it). Skip empty deltas so an
+    // empty step closure is never forced open.
     if (liveDeclarationLint() && signal?.aborted !== true && Array.isArray(decision.messages)
+      && decision.messages.length > 0
       && !decision.messages.some(isDeclarationNoticeMessage)) {
       let noticeSeen = false
       if (session !== null && typeof session === 'object' && typeof session.deriveMessages === 'function') {
@@ -1524,7 +1705,7 @@ export function apply(ctx, config) {
           // last assistant message straight from the session.
           const session = agent?.session
           const messages = typeof session?.deriveMessages === 'function' ? session.deriveMessages() : undefined
-          const fallback = lintDeclarationTailFromMessages(agent, Array.isArray(messages) ? messages : undefined, state, { autoNudge: liveLintAutoNudge() })
+          const fallback = lintDeclarationTailFromMessages(agent, Array.isArray(messages) ? messages : undefined, state, { autoNudge: liveLintAutoNudge(), turn })
           if (fallback.verdict !== 'no-stream' && fallback.verdict !== 'not-declaration' && fallback.verdict !== 'has-tool-calls') {
             log('info', `declaration lint: session fallback engaged (observer record missing, turn=${turn})`)
           }
@@ -1599,6 +1780,10 @@ export function apply(ctx, config) {
       const sid = agent?.session?.id ? String(agent.session.id) : null
       const record = sid ? v3StreamRecords.get(sid) : undefined
       if (!record) return // no wrapped final stream observed; nothing to judge
+      if (record.hadMarker && record.hadToolCall) {
+        log('info', `v3: marker emitted alongside tool call (turn=${turn}) — ignoring stop compliance`)
+        return
+      }
       if (record.hadMarker) {
         log('info', `v3: marker-compliant stop (turn=${turn})`)
         return
@@ -1619,7 +1804,10 @@ export function apply(ctx, config) {
         log('warn', `v3: agent.steer unavailable (turn=${turn}) — observe-only`)
         return
       }
-      if (v3SteerCounts.size > 512) v3SteerCounts.clear()
+      while (v3SteerCounts.size >= 512 && !v3SteerCounts.has(key)) {
+        v3SteerCounts.delete(v3SteerCounts.keys().next().value)
+      }
+      v3SteerCounts.delete(key)
       v3SteerCounts.set(key, steered + 1)
       agent.steer(buildTurnEndNudgeMessage(steered + 1, v3MaxSteers))
       log('info', `v3: steered bounded continuation ${steered + 1}/${v3MaxSteers} (turn=${turn}; agent=${tag})`)
@@ -1637,9 +1825,15 @@ export function apply(ctx, config) {
       // is exactly what the adapter is about to receive. Reading only, no
       // request mutation; the final watcher never blocks the model call.
       watchFinalRequest(options)
-      const sid = options?.sessionId ? String(options.sessionId) : null
+      const sid = isAgentLoopRequest(options) && options?.sessionId ? String(options.sessionId) : null
       const record = { hadMarker: false, hadToolCall: false, at: Date.now() }
-      if (sid) v3StreamRecords.set(sid, record)
+      if (sid) {
+        while (v3StreamRecords.size >= 512 && !v3StreamRecords.has(sid)) {
+          v3StreamRecords.delete(v3StreamRecords.keys().next().value)
+        }
+        v3StreamRecords.delete(sid)
+        v3StreamRecords.set(sid, record)
+      }
       return wrapStreamForMarker(next(), record)
     })
     v3StripperReady = true
@@ -1754,10 +1948,11 @@ export function apply(ctx, config) {
    * permanently broken handle cannot spin the event loop.
    */
   function scheduleFallbackAssemblyRetry() {
-    if (fallbackRetryScheduled) return
+    if (fallbackRetryScheduled || disposed) return
     fallbackRetryScheduled = true
     queueMicrotask(() => {
       fallbackRetryScheduled = false
+      if (disposed) return
       ensureFallbackAssembly('retry')
     })
   }
@@ -1773,6 +1968,7 @@ export function apply(ctx, config) {
         state,
         log,
         isLoopRequest: isAgentLoopRequest(options),
+        isEngaged: liveFallbackEngaged,
         sessionId: options?.sessionId ? String(options.sessionId) : null,
         signal: options?.signal,
         declaredTools: Array.isArray(options?.tools) ? options.tools.map(tool => tool?.name) : [],
@@ -1796,7 +1992,8 @@ export function apply(ctx, config) {
     if (!fallbackStructuralOk()) {
       log('warn', `fallback continuation disabled: TURN_END protocol premises unmet (${reasons.join(', ')}) — recovery tool not registered, no synthetic injection (needs remount/restart)`)
     } else if (fallbackAssemblyError !== null) {
-      log('warn', `fallback continuation inactive: recovery tool not registered (${reasons.join(', ')}) — recovery tool unavailable; retrying on the next step`)
+      // ensureFallbackAssembly('boot') already logged the warn; emit the boot summary at info level.
+      log('info', `fallback continuation inactive: recovery tool not registered (${reasons.join(', ')}) — recovery tool unavailable; retrying on the next step`)
     } else if (v3EnvLocked) {
       const hint = v3Env === 'off'
         ? (liveFallbackContinue()
@@ -1821,9 +2018,9 @@ export function apply(ctx, config) {
 function readLive(value, fallback) {
   if (value !== null && typeof value === 'object' && typeof value.get === 'function') {
     const current = value.get()
-    return current === undefined ? fallback : current
+    return current === undefined || current === null ? fallback : current
   }
-  return value === undefined ? fallback : value
+  return value === undefined || value === null ? fallback : value
 }
 
 function StringArray(value, fallback) {

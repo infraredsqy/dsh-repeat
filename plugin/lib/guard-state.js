@@ -15,6 +15,14 @@ export function createGuardState() {
     replayed: new WeakSet(),
     /** Feature F — ToolExecution objects folded via the side-effect window. */
     sideEffectFolded: new WeakSet(),
+    /** Feature F — in-flight side-effect/read calls deduped across parallel batches: Agent -> Map(key -> { promise, resolve, reject, firstCallId, firstAtIso }). */
+    inFlight: new WeakMap(),
+    /** Feature F — exec -> { firstCallId, firstAtIso, targetPath, isError } for parallel in-flight folded duplicates. */
+    sideEffectFoldInfo: new WeakMap(),
+    /** Fresh executions that entered tools/execute (distinguishes real dispatches from pre-execute denials). */
+    dispatched: new WeakSet(),
+    /** Agent -> monotonic state.order of the latest user interjection seen at pre-step. */
+    interjectionOrder: new WeakMap(),
     /** exec -> prior destructive dispatch, for the post-execute annotation stamp. */
     annotateDestructive: new WeakMap(),
     /** Global recent-activity ring for diagnostics (not model-facing). */
