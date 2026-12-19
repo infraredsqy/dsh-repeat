@@ -11,16 +11,13 @@
 ## 测试套件（期望全部通过）
 
 ```bash
-node tests/regression.mjs            # 回归主套件，结尾 ALL GREEN
-node tests/pairing-safety.test.mjs   # 配对安全：回执永不并入 user 消息
-node tests/c41-pairing-safety.mjs    # C41 配对安全断言组
-node tests/declaration-lint.test.mjs # 宣告尾检查用例
+node tests/regression.mjs            # 回归主套件（含纯函数、原生配对、重放/卡片/看门狗、配置校验），结尾 ALL GREEN
 node tests/session-legality.test.mjs # 会话合法性：真实 vendored DSH 校验/恢复/分叉不变量
 node tests/fallback-continue.test.mjs # 残缺续走：三类残缺判定、回合预算、恢复工具与流式契约
-node tests/settings.test.mjs         # 设置页与开关：volatile 投影面、env 启动级优先、开关热更新、客户端模块注册
+node tests/settings.test.mjs         # 设置页与开关：volatile 投影面、TLG_DISABLE 优先、双向热更新、客户端模块注册
 ```
 
-`tests/` 其余文件：`regression/` 与 `suite-home.mjs` 是套件基建（由常规套件导入，不单独运行）；`debug-*.mjs`、`repro_demo.mjs`、`calibration_check.mjs` 为一次性探针。两者均不属常规回归入口。
+`tests/regression/` 与 `tests/suite-home.mjs` 是套件基建（由常规套件导入，不单独运行）。
 
 ## 本地真 DSH 测试台
 
@@ -33,10 +30,10 @@ node tools/testbed/run.mjs --scenario continue-budget-exhausted --json
 node tools/testbed/run.mjs --scenario duplicate-calls-not-counted --json
 ```
 
-真实 DSH（版本钉死）headless + 本地确定性假模型/假网关，从 `npm pack` 产物安装插件，独立 DSH home/profile/用户目录/工作目录，只连 127.0.0.1；需要真实 DSH 全局安装与 pnpm。运行产物默认落 `.tmp/testbed/`，不进版本库。上面只列常用命令，全部场景的权威列表（含断言口径）、输出结构与边界见 `tools/testbed/README.md`，本页不重复维护场景表。
+真实 DSH（版本钉死）headless + 本地确定性假模型/假网关，从 `npm pack` 产物安装插件，独立 DSH home/profile/用户目录/工作目录，只连 127.0.0.1；需要真实 DSH 全局安装与 pnpm。运行产物默认落 `.tmp/testbed/`，不进版本库。全部场景的权威列表、输出结构与边界见 `tools/testbed/README.md`。
 
 ## 可复现边界
 
-以上测试全部确定性、离线。线上网关丢块病态现场需要旧版组合（rc.2 网关 + v2.1.12 及更早插件）才能观察，只在 Git 历史里；当前设计口径见 `docs/CLEAN-VIEW-WATCHDOG.md`。
+以上测试全部确定性、离线。早期网关病态现场与误判复盘见 `docs/HISTORY-POSTMORTEM.md`（相关旧实现只在 Git 历史里）；当前设计口径见 `docs/CLEAN-VIEW-WATCHDOG.md`。
 
-核心产物为 Agent 层插件 `plugin/`（检测、缓冲、续走），不修改 DSH 安装树。
+核心产物为 Agent 层插件 `plugin/`（静默过滤、在网观测、`TURN_END` 与 `turn_continue`），不修改 DSH 安装树。
