@@ -1036,6 +1036,7 @@ export function apply(ctx, config) {
       && count >= liveReplayAfter()
       && modeAllowsReplay(liveReplayMode(), exec.name, mutatingPatterns)
       && entry !== undefined
+      && !entry.isError
       && freshnessOk(entry)
     // Feature F (v2.2.0) — side-effect window fold: a same-signature call on
     // a side-effect tool whose FIRST settlement is inside the fold window AND
