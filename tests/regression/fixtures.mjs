@@ -1,6 +1,8 @@
 // Shared message/session fixtures and clean-view tripwires used by the
 // watchdog and receipt suites.
 // Every helper below is exported for the suite parts.
+import { markAgentLoopRequest } from '@deepseek-ai/dsh-llm'
+
 /** Fake user-role message shaped like dsh-llm's persisted UserMessage. */
 export function fakeUserMessage(id, text) {
   return { id, role: 'user', content: [{ type: 'text', text }], source: { kind: 'user' } }
@@ -167,4 +169,19 @@ export async function runPreStep(ctx, payload, defaultDecision) {
     return listeners[index](payload, async () => call(index + 1))
   }
   return call(0)
+}
+
+/**
+ * v3.6.1 — drive the plugin's llm/stream entry exactly as the loop does once
+ * it has assembled the final request. The outer listener is the marker
+ * stripper (always mounted), which runs the final-request watchdog before
+ * wrapping the stream; only the invocation is needed to observe gaps.
+ */
+export function triggerFinalWatch(ctx, messages, sessionId = 'fake-session') {
+  const listeners = ctx.listeners?.get('llm/stream') ?? []
+  if (listeners.length === 0) return
+  const options = markAgentLoopRequest({
+    provider: 'test', model: 'test-model', messages, sessionId,
+  })
+  listeners[0](options, async function* () {})
 }

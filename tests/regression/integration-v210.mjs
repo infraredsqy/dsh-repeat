@@ -4,14 +4,14 @@ import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { guard, check, section, stubCtx, MiniPipeline, agent, makeTools } from './harness.mjs'
-import { fakeUserMessage, fakeToolResult, fakeAssistantMessage, fakeToolUseBlock, findSilentRepairs, findWatchdogNarratives, freshMessages, makeFakeSession, runPreStep } from './fixtures.mjs'
+import { fakeUserMessage, fakeToolResult, fakeAssistantMessage, fakeToolUseBlock, findSilentRepairs, findWatchdogNarratives, freshMessages, makeFakeSession, runPreStep, triggerFinalWatch } from './fixtures.mjs'
 
-// v3.1.0 + clean view — the comparison surface is the FULL visible view
-// (deriveMessages ∪ delta); a delta that omits a settlement the session
-// still vouches for cannot manufacture a gap.
+// v3.6.1 + clean view — the comparison surface is the FINAL outgoing request
+// (llm/stream options.messages); a request that carries a settlement is not
+// a gap, and an intermediate delta cannot manufacture one.
 // ---------------------------------------------------------------------------
 {
-  section('C34: receipt basis is the full visible view (deriveMessages ∪ delta)')
+  section('C34: receipt basis is the final request visible view')
   const tmp = mkdtempSync(join(tmpdir(), 'tlg-c34-'))
   const ctx = stubCtx(tmp)
   guard.apply(ctx, {})
@@ -29,6 +29,7 @@ import { fakeUserMessage, fakeToolResult, fakeAssistantMessage, fakeToolUseBlock
   const outgoing = [fakeUserMessage('u2', 'next instruction')]
   const decision = await runPreStep(ctx, { agent: sessAgent, messages: [] },
     { kind: 'enter', messages: outgoing })
+  triggerFinalWatch(ctx, sess.deriveMessages(), sess.id)
   check('a settlement visible in the session stays quiet even when the delta omits it',
     findSilentRepairs(decision).length === 0 && findWatchdogNarratives(decision).length === 0
       && !ctx.logs.some(l => l.includes('settlement gap detected')))
@@ -157,7 +158,7 @@ section('C34: v2.1.0 window replay downgrade — no freshness anchor means no bl
   rmSync(tmp, { recursive: true, force: true })
 }
 
-section('C35b: delta-only basis retire — a delta that drops a surfaced result is NOT a gap')
+section('C35b: final-request basis — a request carrying a surfaced result is NOT a gap')
 {
   // The 2026-12-07 blind spot went the other way under v3.1.0: diffing the
   // delta alone made every surfaced settlement look lost (#306/#307 false
@@ -174,6 +175,7 @@ section('C35b: delta-only basis retire — a delta that drops a surfaced result 
   sess.append('tool/result', { turn: 0, step: 0, message: fakeToolResult('cDrop', '{"ok":true}') })
   const lossyDecision = { kind: 'enter', messages: sess.deriveMessages().filter(m => m.toolCallId !== 'cDrop') }
   const decision = await runPreStep(ctx, { agent: sessAgent, messages: [] }, lossyDecision)
+  triggerFinalWatch(ctx, sess.deriveMessages(), sess.id)
   check('a delta that drops a surfaced settled result fires no repair and no receipt',
     findSilentRepairs(decision).length === 0 && findWatchdogNarratives(decision).length === 0
       && !ctx.logs.some(l => l.includes('settlement gap detected')))
@@ -218,6 +220,7 @@ section('C37: card answer gaps are operator-side only — the user\'s choice nev
   sess.append('tool/result', { turn: 0, step: 0, message: fakeToolResult('call_CARD2', '{"answers":[{"id":"neurad_state","selected":["不存在"]}]}') }, { surface: false })
   const decision = await runPreStep(ctx, { agent: sessAgent, messages: [] },
     { kind: 'enter', messages: sess.deriveMessages() })
+  triggerFinalWatch(ctx, sess.deriveMessages(), sess.id)
   check('lost card answer is never injected into the delta (no tool-role message, payload absent)',
     decision.messages.every(m => m?.role !== 'tool')
       && !decision.messages.some(m => JSON.stringify(m?.content ?? []).includes('不存在')))
@@ -234,6 +237,7 @@ section('C37: card answer gaps are operator-side only — the user\'s choice nev
   const delta2 = sess.deriveMessages()
   const decision2 = await runPreStep(ctx, { agent: sessAgent, messages: [] },
     { kind: 'enter', messages: delta2 })
+  triggerFinalWatch(ctx, sess.deriveMessages(), sess.id)
   const fresh2 = freshMessages(decision2, delta2)
   check('both gaps stay out of the model view; each is logged operator-side once',
     fresh2.every(m => m?.role !== 'tool')

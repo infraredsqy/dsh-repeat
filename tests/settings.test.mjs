@@ -41,7 +41,7 @@ import {
   agent as testAgent,
   finalSummary,
 } from './regression/harness.mjs'
-import { runPreStep, makeFakeSession, fakeUserMessage, fakeAssistantMessage, fakeToolUseBlock, fakeToolResult } from './regression/fixtures.mjs'
+import { runPreStep, makeFakeSession, fakeUserMessage, fakeAssistantMessage, fakeToolUseBlock, fakeToolResult, triggerFinalWatch } from './regression/fixtures.mjs'
 import { Config } from '../plugin/lib/config.js'
 import { RECOVERY_TOOL_NAME } from '../plugin/index.js'
 import { V3_SECTION_TEXT } from '../plugin/lib/turn-end.js'
@@ -318,6 +318,91 @@ section('S3b: boot-off TURN_END/fallback assembles on a runtime flip (no remount
 }
 
 // ---------------------------------------------------------------------------
+// S3c — a failed recovery-tool register/dispose is visible and self-heals on
+// the next pre-step (never waits for another manual settings change).
+// ---------------------------------------------------------------------------
+
+section('S3c: recovery assembly failures retry via microtask/next pre-step and report the real cause')
+{
+  {
+    const ctx = stubCtx()
+    ctx.systemPrompt = { sections: [], section(def) { this.sections.push(def) } }
+    const realRegister = ctx.tools.register.bind(ctx.tools)
+    let attempts = 0
+    ctx.tools.register = (def) => {
+      attempts += 1
+      if (attempts <= 2) throw new Error('register boom')
+      return realRegister(def)
+    }
+    guard.apply(ctx, {})
+    check('boot registration failure: tool stays absent, boot log names the real cause (no empty reason list), no false toggle hint',
+      ctx.tools.registered.some(def => def.name === RECOVERY_TOOL_NAME) === false
+      && ctx.logs.some(line => line.includes('recovery tool registration failed') && line.includes('register boom'))
+      && ctx.logs.some(line => line.includes('recovery tool not registered') && line.includes('registration failed: register boom'))
+      && !ctx.logs.some(line => line.includes('recovery tool not registered ()'))
+      && !ctx.logs.some(line => line.includes('recovery tool registration failed') && line.includes('switching the switch/mode on re-registers')))
+    await tick()
+    check('the boot failure schedules exactly one microtask retry (it fails too, no self-spin)',
+      attempts === 2 && ctx.tools.registered.some(def => def.name === RECOVERY_TOOL_NAME) === false)
+    await recordStep(ctx, { turn: 1, step: 1 })
+    check('the next pre-step automatically retries registration and heals (tool declared, attempt 3)',
+      attempts === 3 && ctx.tools.registered.some(def => def.name === RECOVERY_TOOL_NAME) === true
+      && ctx.logs.some(line => line.includes('recovery tool registered (pre-step)')))
+  }
+  {
+    const ctx = stubCtx()
+    ctx.systemPrompt = { sections: [], section(def) { this.sections.push(def) } }
+    const realRegister = ctx.tools.register.bind(ctx.tools)
+    let disposeAttempts = 0
+    let failFirstDispose = true
+    ctx.tools.register = (def) => {
+      const dispose = realRegister(def)
+      return () => {
+        disposeAttempts += 1
+        if (failFirstDispose) {
+          failFirstDispose = false
+          throw new Error('dispose boom')
+        }
+        dispose()
+      }
+    }
+    const refs = live({ fallbackContinue: true, fallbackMaxPerTurn: 3, v3Mode: 'shadow' })
+    guard.apply(ctx, refs)
+    check('boot: recovery tool registered before any failure', ctx.tools.registered.some(def => def.name === RECOVERY_TOOL_NAME))
+    updateVolatile(refs.fallbackContinue, createVolatile(false))
+    emitVolatileUpdate(ctx, [['fallbackContinue']])
+    check('dispose throw: logged honestly, declaration may remain stale, unregistered line is NOT emitted',
+      ctx.tools.registered.some(def => def.name === RECOVERY_TOOL_NAME) === true
+      && disposeAttempts === 1
+      && ctx.logs.some(line => line.includes('recovery tool disposal failed') && line.includes('dispose boom'))
+      && !ctx.logs.some(line => line.includes('recovery tool unregistered')))
+    await tick()
+    check('the microtask retry succeeds before the next pre-step captures declarations (stale tool removed)',
+      disposeAttempts === 2
+      && ctx.tools.registered.some(def => def.name === RECOVERY_TOOL_NAME) === false
+      && ctx.logs.some(line => line.includes('recovery tool unregistered (retry)')))
+    await recordStep(ctx, { turn: 1, step: 1 })
+    check('a healed disposal is not repeated by the next pre-step',
+      disposeAttempts === 2
+      && ctx.tools.registered.some(def => def.name === RECOVERY_TOOL_NAME) === false
+      && !ctx.logs.some(line => line.includes('recovery tool unregistered (pre-step)')))
+  }
+  {
+    const prev = process.env.TLG_V3
+    try {
+      process.env.TLG_V3 = 'off'
+      const ctx = guardCtx({ fallbackContinue: false })
+      check('TLG_V3=off + fallbackContinue=false boot hint names both causes (no incomplete unset-only instruction)',
+        ctx.logs.some(line => line.includes('fallbackContinue=false') && line.includes('v3Mode=off')
+          && line.includes('fallbackContinue is off') && line.includes('enable that switch')))
+    } finally {
+      if (prev === undefined) delete process.env.TLG_V3
+      else process.env.TLG_V3 = prev
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // S4 — replay switches hot (replayExclude / replayMode / replayAfter).
 // ---------------------------------------------------------------------------
 
@@ -416,16 +501,19 @@ section('S5: receiptCheck reads live')
   }
   gap('cA')
   await runPreStep(ctx, { agent: sessAgent, messages: [] }, { kind: 'enter', messages: sess.deriveMessages() })
+  triggerFinalWatch(ctx, sess.deriveMessages(), sess.id)
   check('annotate: the gap is logged operator-side exactly once',
     ctx.logs.filter(l => l.includes('settlement gap detected') && l.includes('cA')).length === 1)
   updateVolatile(refs.receiptCheck, createVolatile('off'))
   gap('cB')
   await runPreStep(ctx, { agent: sessAgent, messages: [] }, { kind: 'enter', messages: sess.deriveMessages() })
+  triggerFinalWatch(ctx, sess.deriveMessages(), sess.id)
   check('flipped off in-process: a NEW gap goes undetected (check fully disabled)',
     ctx.logs.every(l => !l.includes('cB')))
   updateVolatile(refs.receiptCheck, createVolatile('annotate'))
   gap('cC')
   await runPreStep(ctx, { agent: sessAgent, messages: [] }, { kind: 'enter', messages: sess.deriveMessages() })
+  triggerFinalWatch(ctx, sess.deriveMessages(), sess.id)
   check('flipped back on: new gaps are seen again (same process)',
     ctx.logs.filter(l => l.includes('settlement gap detected') && l.includes('cC')).length === 1)
 }
@@ -745,9 +833,9 @@ section('S8: package declaration and boot-time env facts')
         else process.env.TLG_DISABLE = prevOff
       }
     })())
-  check('version bumped for the settings family (3.6.0)',
-    pkg.version === '3.6.0' && pkg.description.includes('settings page')
-    && pkg.description.includes('bidirectional'))
+  check('version bumped for the settings family + v3.6.1 watchdog/assembly fixes',
+    pkg.version === '3.6.1' && pkg.description.includes('settings page')
+    && pkg.description.includes('bidirectional') && pkg.description.includes('v3.6.1'))
 }
 
 // ---------------------------------------------------------------------------

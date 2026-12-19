@@ -226,10 +226,12 @@ export const Config = z.object({
   /**
    * Feature A (v2.0.0) — universal settlement receipt.
    * 'annotate' (default) diffs the persisted session event stream against the
-   * FULL model-visible view at every pre-step (session deriveMessages ∪ the
-   * pre-step delta) and handles each settlement the model is about to miss
-   * entirely outside the model: gap logs, dedup and aging are operator-side
-   * telemetry only. No in-context repair exists (v3.2.0 P0 fix — the former
+   * FINAL model-visible request (`llm/stream` options.messages, assembled
+   * after pre-step; v3.6.1) and handles each settlement the model actually
+   * misses entirely outside the model: gap logs, dedup and aging are
+   * operator-side telemetry only. A gap ages per observed step (retries of
+   * one step dedup to one step) and resets as soon as an actual request view
+   * carries the item. No in-context repair exists (v3.2.0 P0 fix — the former
    * delta-channel replay landed tool-role content on disk as role-illegal
    * user messages; see lib/settlement.js). 'off' disables the check
    * entirely (no detection, no logging).

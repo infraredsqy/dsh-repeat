@@ -35,7 +35,7 @@
  * 场景列表与剧本说明见 tools/testbed/README.md；duplicate-tool-call（网关复
  * 制同一工具调用）与 failure-sequence（--fault-seq 按请求序数编排多种故障、
  * 最终正常收尾）走同一个单入口。退出码口径（与实现一致）：
- *   2 = 参数/基础设施错误（未知场景或臂、--plugin-tgz 路径不存在、DSH 目录
+ *   2 = 参数/基础设施错误（未知场景或臂、空臂列表或 --arms 缺值、--plugin-tgz 路径不存在、DSH 目录
  *       缺失、版本门禁不过（含 --version 本身失败）、任一臂插件安装未完成
  *       ——healthy 与故障场景同一口径；原因见 stderr 的 FAIL 行）；
  *   1 = 断言或基线不符（healthy 回合未完成或静默断言漂移、故障场景断言偏离
@@ -78,17 +78,29 @@ if (!scenarioCfg) {
 }
 const asJson = hasFlag('--json');
 // --arms 只对 healthy 有意义（A/B 对照）；故障场景固定单臂 enabled。
-const arms = scenario === 'healthy' || hasFlag('--arms')
+const armsProvided = hasFlag('--arms');
+if (armsProvided) {
+  const at = argv.indexOf('--arms');
+  const value = argv[at + 1];
+  if (value === undefined || value.startsWith('--')) {
+    console.error('run.mjs: --arms requires a comma-separated value (enabled,disabled[,prefix])');
+    process.exit(2);
+  }
+}
+const arms = scenario === 'healthy' || armsProvided
   ? (flag('--arms', ARMS.join(',')) ?? '').split(',').map((s) => s.trim()).filter(Boolean)
   : scenarioCfg.arms;
-if (scenario === 'healthy' || hasFlag('--arms')) {
-  for (const arm of arms) {
-    if (!ARMS.includes(arm) && arm !== 'prefix') {
-      console.error(`run.mjs: unknown arm ${JSON.stringify(arm)}; known: ${ARMS.join(',')},prefix`);
-      process.exit(2);
-    }
+if (arms.length === 0) {
+  console.error('run.mjs: --arms must name at least one arm');
+  process.exit(2);
+}
+for (const arm of arms) {
+  if (!ARMS.includes(arm) && arm !== 'prefix') {
+    console.error(`run.mjs: unknown arm ${JSON.stringify(arm)}; known: ${ARMS.join(',')},prefix`);
+    process.exit(2);
   }
-} else if (JSON.stringify(arms) !== JSON.stringify(scenarioCfg.arms)) {
+}
+if (scenario !== 'healthy' && JSON.stringify(arms) !== JSON.stringify(scenarioCfg.arms)) {
   console.error(`run.mjs: scenario ${scenario} runs arms ${scenarioCfg.arms.join(',')} only`);
   process.exit(2);
 }

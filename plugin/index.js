@@ -28,17 +28,18 @@
  *        between harness and model.
  *   v2.0.0 raises both guards from per-tool patches to mechanism level:
  *   A    clean-view settlement watchdog (docs/CLEAN-VIEW-WATCHDOG.md): at
- *        every `agent/pre-step` the plugin folds the persisted session event
- *        stream and diffs it against the model-visible FULL view — the UNION
- *        of `session.deriveMessages()` (the same source buildRequest uses)
- *        and the pre-step decision.messages delta, whose items reach the
- *        session only at step time; see the basis-selection comment.
+ *        every final model request the plugin folds the persisted session event
+ *        stream and diffs it against the actual outgoing messages array —
+ *        `llm/stream`'s `options.messages`, the exact view handed to the
+ *        adapter (pre-step only pins the session/agent/step context; the
+ *        authoritative check runs when the loop has assembled the request).
  *        A settlement that really happened but is absent from that full view
  *        (a settled `tool/call` whose result is missing — card answers
  *        included, the mechanism knows no tool names — or a persisted user
  *        steer message) is handled entirely OUTSIDE the model: gaps are
  *        reported only to the operator log (once per gap, plus a
- *        persistent-gap alert after ESCALATION_AGING_LIMIT steps).
+ *        persistent-gap alert after ESCALATION_AGING_LIMIT consecutive
+ *        observed steps; a step whose request view shows the item resets it).
  *        The v3.2.0 P0 fix REMOVED the former silent-repair writer: it pushed
  *        tool-role messages into the pre-step delta, and the loop admits every
  *        delta message verbatim as a `user/message` session event, so each
@@ -593,6 +594,13 @@ export function apply(ctx, config) {
   // the llm/stream wrapper, so the model-visible declaration surface always
   // matches the live switch state.
   let fallbackEnabled = false
+  // v3.6.1 — last register/dispose failure. Kept so the boot summary can name
+  // the real cause (never an empty reason list) and a retry can self-heal
+  // without waiting for another settings change. One warn per distinct
+  // failure; a successful alignment clears it.
+  let fallbackAssemblyError = null
+  let fallbackAssemblyFailureLogged = null
+  let fallbackRetryScheduled = false
 
   // v3.4.0 — the recovery tool is hard-excluded from tracking IN ADDITION to
   // the seam-level isolation below: no include/exclude list can ever put it
@@ -1288,15 +1296,14 @@ export function apply(ctx, config) {
   //     same-signature read whose settlement predates fresh user input is
   //     intent, not a lost loop, and must execute fresh.
   // (2) Feature A — the clean-view settlement watchdog. The default decision
-  //     is awaited first, then the committed event stream is diffed against
-  //     the union basis selected below — since the inbox-claim architecture
-  //     decision.messages is only the claimed DELTA, not the outgoing array
-  //     (v3.1.0 #307; details at the basis-selection diff site). The full
-  //     visible view (deriveMessages ∪ delta) is the comparison surface the
-  //     docs/CLEAN-VIEW-WATCHDOG.md mandates: only a settlement absent from
-  //     THAT view counts as a gap. Gap handling never touches the model:
+  //     is awaited first; this seam only pins the session/agent/step context.
+  //     The committed event stream is diffed against the FINAL request in the
+  //     `llm/stream` listener, where the loop has assembled the exact
+  //     messages array the adapter receives (v3.6.1 — no pre-step prediction
+  //     can hide a last-mile rewrite). Gap handling never touches the model:
   //     every gap goes to the operator log only — once per gap, plus an
-  //     operator alert after ESCALATION_AGING_LIMIT consecutive steps.
+  //     operator alert after ESCALATION_AGING_LIMIT consecutive observed
+  //     steps (reset as soon as the actual request view carries the item).
   //     (v3.2.0 P0 fix: the former silent-repair replay into the outgoing
   //     delta is REMOVED — the loop admits delta messages verbatim as
   //     `user/message` events, so tool-role repairs landed on disk as
@@ -1308,7 +1315,117 @@ export function apply(ctx, config) {
   //     zero gaps (the 2026-12-07 lesson — the porting session saw zero
   //     receipts and nobody could tell "all quiet" from "the checker is
   //     dead"); the model context stays untouched in every case.
+  // v3.6.1 — the watchdog now judges the FINAL request. Pre-step only records
+  // the session/agent/position; the outer llm/stream listener (the always-
+  // mounted marker stripper) runs the diff against options.messages, the
+  // exact message array handed to the adapter. The final request is
+  // authoritative: a result it carries is not a gap even if the pre-step
+  // delta omitted it, and a settled result it lacks is a gap even if a
+  // pre-step prediction would have carried it. The pending slot is bounded
+  // (512 sessions, LRU-free overwrite per session; map insertion order is
+  // refreshed on each pre-step) and holds no content beyond references to
+  // the live session/agent plus the position.
+  const watchPending = new Map()
+  const WATCH_PENDING_LIMIT = 512
+  let watchStepSeq = 0
+
+  function rememberWatchStep(agent, session, turn, step) {
+    const sid = String(session.id)
+    if (!watchPending.has(sid) && watchPending.size >= WATCH_PENDING_LIMIT) {
+      watchPending.delete(watchPending.keys().next().value)
+    }
+    watchPending.delete(sid)
+    watchPending.set(sid, { agent, session, turn, step, seq: ++watchStepSeq })
+  }
+
+  function clearGapAging(agent) {
+    const aging = state.gapAging.get(agent)
+    if (aging !== undefined) aging.clear()
+  }
+
+  // Operator-side gap report (clean view §2): the receipt data structure
+  // survives only as a log/monitor record — never as a model-visible message.
+  // A gap ages per observed step, not per request attempt (retries of one
+  // step share the pending record's seq); the count resets as soon as the
+  // actual request view no longer lacks the item. `items` is the COMPLETE
+  // gap list, not the text-truncated receipt slice, so an item beyond
+  // maxItems still ages and is logged correctly.
+  function recordObservedGaps(agent, items, stepSeq) {
+    if (items.length === 0) {
+      clearGapAging(agent)
+      return
+    }
+    let logged = state.gapLogged.get(agent)
+    if (logged === undefined) {
+      logged = new Set()
+      state.gapLogged.set(agent, logged)
+    }
+    if (logged.size > 4096) logged.clear()
+    let aging = state.gapAging.get(agent)
+    if (aging === undefined) {
+      aging = new Map()
+      state.gapAging.set(agent, aging)
+    }
+    if (aging.size > 512) aging.clear()
+    const currentKeys = new Set()
+    for (const item of items) {
+      const key = item.kind === 'call' ? `call:${item.callId}` : `msg:${item.id}`
+      currentKeys.add(key)
+      if (!logged.has(key)) {
+        logged.add(key)
+        log('warn', `settlement gap detected (operator-only; model context kept clean): ${
+          item.kind === 'call'
+            ? `call ${item.callId} (${item.name}) settled ${receiptTimeIso(item.time)} is absent from the full model-visible view`
+            : `user message ${item.id} delivered ${receiptTimeIso(item.time)} is absent from the full model-visible view`
+        }`)
+      }
+      const record = aging.get(key) ?? { steps: 0, alerted: false, lastStep: 0 }
+      if (record.lastStep !== stepSeq) {
+        record.steps += 1
+        record.lastStep = stepSeq
+      }
+      if (record.steps >= ESCALATION_AGING_LIMIT && !record.alerted) {
+        record.alerted = true
+        log('warn', `operator alert: ${key} still absent from the model view after ${record.steps} consecutive step(s); escalate to the operator — no in-context repair is performed (the delta channel cannot carry tool-role content; it would be persisted as a role-illegal user message), no model-side recovery protocol exists`)
+      }
+      aging.set(key, record)
+    }
+    for (const key of [...aging.keys()]) {
+      if (!currentKeys.has(key)) aging.delete(key)
+    }
+    while (aging.size > 512) aging.delete(aging.keys().next().value)
+  }
+
+  function watchFinalRequest(options) {
+    try {
+      if (liveReceiptCheck() === 'off' || options?.signal?.aborted === true) return
+      if (!isAgentLoopRequest(options)) return
+      const sessionId = options?.sessionId === undefined || options?.sessionId === null
+        ? ''
+        : String(options.sessionId)
+      if (sessionId === '') return
+      const pending = watchPending.get(sessionId)
+      if (pending === undefined || !Array.isArray(options.messages)) return
+      const events = pending.session.snapshotEvents()
+      const receipt = buildSettlementReceipt(options.messages, events, {
+        windowMs: receiptWindowMs,
+        maxItems: receiptMaxItems,
+        argsPreviewChars: argumentsPreviewChars,
+        receiptBodyChars,
+        hotfixPresent,
+      })
+      recordObservedGaps(pending.agent, receipt?.allItems ?? receipt?.items ?? [], pending.seq)
+    } catch (error) {
+      log('warn', `settlement watch skipped (${error instanceof Error ? error.message : String(error)})`)
+    }
+  }
+
   ctx.on('agent/pre-step', async ({ agent, messages, signal, turn, step }, next) => {
+    // v3.6.1 — retry any failed recovery-tool register/dispose. The loop
+    // captures this step's tool declarations BEFORE this event, so a success
+    // here lands on the following step's request; the boot/volatile-update
+    // microtask retry above is what can still catch the next capture.
+    ensureFallbackAssembly('pre-step')
     // v3.4.0 fallback continuation — pin the loop position of the step whose
     // request is about to stream, keyed like the llm/stream wrapper reads it
     // (String(session.id) === String(options.sessionId)). recordLoopStep
@@ -1349,8 +1466,13 @@ export function apply(ctx, config) {
         log('info', 'declaration notice injected (persistent; marker [tlg-declaration-notice])')
       }
     }
-    if (liveReceiptCheck() === 'off' || signal?.aborted === true) return decision
-    if (session === null || typeof session !== 'object') return decision
+    if (liveReceiptCheck() === 'off' || signal?.aborted === true) {
+      if (session !== null && typeof session === 'object' && session.id !== undefined) {
+        watchPending.delete(String(session.id))
+      }
+      return decision
+    }
+    if (session === null || typeof session !== 'object' || agent === undefined) return decision
     if (typeof session.snapshotEvents !== 'function') {
       if (!state.receiptSeamReported) {
         state.receiptSeamReported = true
@@ -1358,87 +1480,9 @@ export function apply(ctx, config) {
       }
       return decision
     }
-    // Basis selection (v3.1.0 #307 — DELTA-BASIS FIX, false-receipt root
-    // cause): decision.messages is NOT the outgoing history in the current
-    // dsh-agent-loop. The default 'enter' decision carries only the claimed
-    // inbox delta plus the runtime context (preStep:
-    // `messages: context === void 0 ? claimed : [...claimed, context]`; an
-    // empty decision.messages literally ends the turn), step() then admits
-    // that delta into the session, and buildRequest derives the actual
-    // outgoing array from the SESSION (`session.deriveMessages()`).
-    // v2.1.0's "honest basis" premise (the decision IS the full array)
-    // silently died with that architecture: diffing the whole settled event
-    // stream against the delta alone made every historical settlement look
-    // lost — user messages fired exactly one false receipt each (the msg
-    // loop's receipted-once skip self-silenced them: #306
-    // session-7cd75983, pure chat, zero tool calls, five "missing user
-    // message" items; live repro 2026-12-18: every synthetic goal_round/
-    // system-reminder message fired once), and settled calls re-fired into
-    // every receipt forever (the call loop never skips receipted items;
-    // repeat-cap only bounds their bodies). The honest observable basis is
-    // the UNION: deriveMessages() vouches for everything already admitted
-    // to the session (id-carrying internal Message shape), decision.messages
-    // vouches for the pending delta that reaches the session only at step
-    // time (the v2.1.0 lesson, kept for exactly those fresh items).
     publishSessionToRecoverySlot(session)
-    const derived = typeof session.deriveMessages === 'function' ? session.deriveMessages() : undefined
-    const outgoingDelta = Array.isArray(decision.messages) ? decision.messages : undefined
-    const prefix = outgoingDelta !== undefined
-      ? (Array.isArray(derived) ? [...derived, ...outgoingDelta] : outgoingDelta)
-      : derived
-    if (!Array.isArray(prefix)) return decision
-    try {
-      const events = session.snapshotEvents()
-      // Operator-side gap report (clean view §2): the receipt data structure
-      //    survives, but only as a log/monitor record — never as a
-      //    model-visible message. Log once per gap; age unrepaired gaps and
-      //    alert the operator when the aging limit is reached. No in-context
-      //    write happens here: the delta the loop admits stays exactly what
-      //    the producers claimed (v3.2.0 P0 fix — see the seam comment).
-      const receipt = buildSettlementReceipt(prefix, events, {
-        windowMs: receiptWindowMs,
-        maxItems: receiptMaxItems,
-        argsPreviewChars: argumentsPreviewChars,
-        receiptBodyChars,
-        hotfixPresent,
-      })
-      if (receipt !== undefined) {
-        let logged = state.gapLogged.get(agent)
-        if (logged === undefined) {
-          logged = new Set()
-          state.gapLogged.set(agent, logged)
-        }
-        if (logged.size > 4096) logged.clear()
-        let aging = state.gapAging.get(agent)
-        if (aging === undefined) {
-          aging = new Map()
-          state.gapAging.set(agent, aging)
-        }
-        if (aging.size > 512) aging.clear()
-        for (const item of receipt.items) {
-          const key = item.kind === 'call' ? `call:${item.callId}` : `msg:${item.id}`
-          if (!logged.has(key)) {
-            logged.add(key)
-            log('warn', `settlement gap detected (operator-only; model context kept clean): ${
-              item.kind === 'call'
-                ? `call ${item.callId} (${item.name}) settled ${receiptTimeIso(item.time)} is absent from the full model-visible view`
-                : `user message ${item.id} delivered ${receiptTimeIso(item.time)} is absent from the full model-visible view`
-            }`)
-          }
-          const record = aging.get(key) ?? { steps: 0, alerted: false }
-          record.steps += 1
-          if (record.steps >= ESCALATION_AGING_LIMIT && !record.alerted) {
-            record.alerted = true
-            log('warn', `operator alert: ${key} still absent from the model view after ${record.steps} step(s); escalate to the operator — no in-context repair is performed (the delta channel cannot carry tool-role content; it would be persisted as a role-illegal user message), no model-side recovery protocol exists`)
-          }
-          aging.set(key, record)
-        }
-      }
-      return decision
-    } catch (error) {
-      log('warn', `settlement watch skipped (${error instanceof Error ? error.message : String(error)})`)
-      return decision
-    }
+    if (session.id !== undefined) rememberWatchStep(agent, session, turn, step)
+    return decision
   })
 
   // -- Seam 6: agent/assistant-stream (Feature G observe) ---------------------
@@ -1588,6 +1632,11 @@ export function apply(ctx, config) {
     // Loop-built requests arrive deep-frozen and read-only; we only wrap the
     // outgoing chunk iterator, so frozen options are never mutated.
     ctx.on('llm/stream', (options, next) => {
+      // v3.6.1 — the clean-view watchdog's authoritative basis is the actual
+      // final request assembled by the loop; run it here, where options.messages
+      // is exactly what the adapter is about to receive. Reading only, no
+      // request mutation; the final watcher never blocks the model call.
+      watchFinalRequest(options)
       const sid = options?.sessionId ? String(options.sessionId) : null
       const record = { hadMarker: false, hadToolCall: false, at: Date.now() }
       if (sid) v3StreamRecords.set(sid, record)
@@ -1648,32 +1697,69 @@ export function apply(ctx, config) {
    */
   function ensureFallbackAssembly(trigger) {
     const desired = liveFallbackContinue() && liveV3Mode() !== 'off' && fallbackStructuralOk()
-    if (desired && !fallbackEnabled) {
+    if (desired === fallbackEnabled) {
+      fallbackAssemblyError = null
+      fallbackAssemblyFailureLogged = null
+      return
+    }
+    if (desired) {
       try {
         if (typeof ctx.tools?.register !== 'function') throw new Error('ctx.tools.register unavailable')
         fallbackToolDispose = ctx.tools.register(buildRecoveryToolDefinition())
         fallbackEnabled = true
-        log('info', `fallback: recovery tool registered (${trigger}) — declarations carry ${RECOVERY_TOOL_NAME} from the next request`)
+        fallbackAssemblyError = null
+        fallbackAssemblyFailureLogged = null
+        log('info', `fallback: recovery tool registered (${trigger}) — active for subsequent requests`)
       } catch (error) {
-        log('warn', `fallback continuation disabled: recovery tool registration failed (${error instanceof Error ? error.message : String(error)})`)
+        const message = error instanceof Error ? error.message : String(error)
+        fallbackAssemblyError = `registration failed: ${message}`
+        if (fallbackAssemblyFailureLogged !== fallbackAssemblyError) {
+          fallbackAssemblyFailureLogged = fallbackAssemblyError
+          log('warn', `fallback: recovery tool registration failed (${message}) — tool stays absent; retrying on the next step`)
+        }
+        if (trigger !== 'retry' && trigger !== 'pre-step') scheduleFallbackAssemblyRetry()
       }
-    } else if (!desired && fallbackEnabled) {
+    } else {
       try {
         fallbackToolDispose?.()
       } catch (error) {
-        // The dispose handle IS the registry splice: a throw means the tool
-        // may STILL sit in the registry. Keep the handle and `fallbackEnabled`
-        // =true so the switch state matches the declaration surface, and let
-        // the next ensureFallbackAssembly pass retry the disposal — tearing
-        // both down here would strand the stale tool with no self-heal (a
-        // later re-register would collide with the orphaned declaration).
-        log('warn', `fallback: recovery tool disposal failed (${error instanceof Error ? error.message : String(error)}) — handle kept, retrying on the next assembly pass; declaration surface may not match the switch state`)
+        // The dispose handle is the registry splice: a throw means the tool
+        // may still sit in the registry. Keep the handle and `fallbackEnabled`
+        // true so state matches the declaration surface, and retry on every
+        // following pre-step/volatile-update — never wait for another manual
+        // settings change. While stale, the live engagement gate below keeps
+        // the wrapper inert (no recording, no injection).
+        const message = error instanceof Error ? error.message : String(error)
+        fallbackAssemblyError = `disposal failed: ${message}`
+        if (fallbackAssemblyFailureLogged !== fallbackAssemblyError) {
+          fallbackAssemblyFailureLogged = fallbackAssemblyError
+          log('warn', `fallback: recovery tool disposal failed (${message}) — stale declaration may remain until a retry succeeds; engine inactive; retrying on the next step`)
+        }
+        if (trigger !== 'retry' && trigger !== 'pre-step') scheduleFallbackAssemblyRetry()
         return
       }
       fallbackToolDispose = undefined
       fallbackEnabled = false
-      log('info', `fallback: recovery tool unregistered (${trigger}) — no declarations entry, no recording, no injection`)
+      fallbackAssemblyError = null
+      fallbackAssemblyFailureLogged = null
+      log('info', `fallback: recovery tool unregistered (${trigger}) — absent from subsequent requests; no recording, no injection`)
     }
+  }
+  /**
+   * v3.6.1 — transient register/dispose failures get one immediate retry on
+   * the microtask queue. The loop captures tool declarations BEFORE
+   * agent/pre-step, so this is the one retry that can still land before the
+   * next request is assembled; the next pre-step retry (below) is the fallback
+   * when this one fails too. A retry never re-enqueues itself, so a
+   * permanently broken handle cannot spin the event loop.
+   */
+  function scheduleFallbackAssemblyRetry() {
+    if (fallbackRetryScheduled) return
+    fallbackRetryScheduled = true
+    queueMicrotask(() => {
+      fallbackRetryScheduled = false
+      ensureFallbackAssembly('retry')
+    })
   }
   try {
     ctx.on('llm/stream', (options, next) => {
@@ -1705,12 +1791,17 @@ export function apply(ctx, config) {
       ...(v3SectionReady ? [] : ['section=unavailable']),
       ...(v3StripperReady ? [] : ['stripper=unavailable']),
       ...(fallbackWrapperReady ? [] : ['wrapper=unavailable']),
+      ...(fallbackAssemblyError === null ? [] : [fallbackAssemblyError]),
     ]
     if (!fallbackStructuralOk()) {
       log('warn', `fallback continuation disabled: TURN_END protocol premises unmet (${reasons.join(', ')}) — recovery tool not registered, no synthetic injection (needs remount/restart)`)
+    } else if (fallbackAssemblyError !== null) {
+      log('warn', `fallback continuation inactive: recovery tool not registered (${reasons.join(', ')}) — recovery tool unavailable; retrying on the next step`)
     } else if (v3EnvLocked) {
       const hint = v3Env === 'off'
-        ? 'TLG_V3=off is a startup-level lock: settings-page mode edits do not apply; unset TLG_V3 and restart DSH to assemble'
+        ? (liveFallbackContinue()
+          ? 'TLG_V3=off is a startup-level lock: settings-page mode edits do not apply; unset TLG_V3 and restart DSH to assemble'
+          : 'TLG_V3=off is a startup-level lock and fallbackContinue is off: enable that switch, unset TLG_V3, and restart DSH to assemble')
         : `TLG_V3=${v3Env} is a startup-level lock: settings-page mode edits do not apply; switching the switch on re-registers it without a remount`
       log('info', `fallback continuation inactive: recovery tool not registered (${reasons.join(', ')}) — ${hint}`)
     } else {

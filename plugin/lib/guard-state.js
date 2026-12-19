@@ -70,10 +70,11 @@ export function createGuardState() {
      */
     gapLogged: new WeakMap(),
     /**
-     * Clean view — Agent -> Map(gap key -> { steps, alerted }): consecutive
-     * pre-steps a gap stayed unrepaired; at ESCALATION_AGING_LIMIT the
-     * silent-retry budget is reported as exhausted (operator-side alert).
-     * Entries are cleared when the gap becomes visible or gets repaired.
+     * Clean view — Agent -> Map(gap key -> { steps, alerted, lastStep }):
+     * consecutive observed final-request steps a gap stayed unrepaired; at
+     * ESCALATION_AGING_LIMIT the silent-retry budget is reported as exhausted
+     * (operator-side alert). Entries are cleared when the actual request
+     * view carries the item again; retries inside one step count once.
      */
     gapAging: new WeakMap(),
     /**

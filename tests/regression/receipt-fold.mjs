@@ -58,6 +58,8 @@ section('Tier A: v2.0.0 Feature A pure helpers (foldSessionLedger, buildSettleme
   const capped = guard.buildSettlementReceipt([], three, { maxItems: 2 })
   check('receipt cap keeps the most recent items in log order',
     capped.items.map(item => item.callId).join(',') === 'c2,c3')
+  check('receipt cap keeps the complete allItems list for operator-side aging',
+    Array.isArray(capped.allItems) && capped.allItems.map(item => item.callId).join(',') === 'c1,c2,c3')
 }
 
 {

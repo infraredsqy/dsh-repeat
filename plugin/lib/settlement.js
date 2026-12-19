@@ -35,9 +35,10 @@ function flattenResultText(message) {
 
 /**
  * Fold the persisted session event stream into the settlement ledger the
- * receipt check reads. Pure and stateless: every pre-step re-derives this
- * from `session.snapshotEvents()`, so the fold is restart-safe and needs no
- * in-memory bookkeeping. The fold answers five questions:
+ * receipt check reads. Pure and stateless: every final request re-derives this
+ * from `session.snapshotEvents()` (the watchdog checks it at llm/stream),
+ * so the fold is restart-safe and needs no in-memory bookkeeping. The fold
+ * answers five questions:
  *   calls          — every `tool/call` (callId → {name, arguments, seq, time});
  *   settled        — every settled outcome (callId → {seq, time, isError}),
  *                    paired via the result message's `toolCallId`, the same
@@ -370,7 +371,9 @@ export function receiptTimeIso(time) {
  *                     already delivered in an earlier receipt this session;
  *                     the receipt then renders items + a one-line pointer.
  * Returns undefined when nothing is missing (zero-injection zero-noise
- * contract). Otherwise { message, items }: `message` is a persistent
+ * contract). Otherwise { message, items, allItems, ... }: `items` is the
+ * maxItems-truncated list rendered into `message`; `allItems` is the full
+ * gap list for operator-side accounting (watchdog aging). `message` is a persistent
  * user-message (source kind 'tool-ledger-guard', form 'notice', summary
  * ≤120 chars) whose body names each missing settlement — callId, tool name,
  * arguments preview, settlement time — plus the [tlg-receipt:*] markers the
@@ -588,7 +591,7 @@ export function buildSettlementReceipt(prefix, events, options = {}) {
   // Instead we return the bare text + summary; the caller annexes it onto the
   // last tool-role message, or appends it standalone at the tail when the
   // pairing check proves that safe (v2.1.13 — no user-message merging).
-  return { message, items, text, summary, headerFull: !headerShown && !allCovered }
+  return { message, items, allItems: missing, text, summary, headerFull: !headerShown && !allCovered }
 }
 
 // ---------------------------------------------------------------------------
