@@ -46,6 +46,5 @@ harness 把网关造成的一切磕碰吸收掉，让模型每一轮看到的输
 - 回程丢块（网关删历史调用/结果）从 DSH 一侧不可判定，只有网关两端字节能定性；请求路径改写后 DSH 无回程信号。相关“场合 1/2”保持未验证，不为它增加模型侧协议。
 - 「按合法工具结果挂回原调用」的写入形状留档于 `plugin/lib/settlement.js` 头注释，保持不启用（需插件侧 mid-turn 会话写入这一无先例集成）。
 - 封条是否从 shadow 切 active 属另一条线。
-- wire 层配对校验器的放大器修复见 `skill/dsh-pairing-hotfix/SKILL.md`。
 
 实现入口、配置键与测试入口分别见 `plugin/README.md`、`plugin/lib/config.js`、`REPRODUCE.md`。

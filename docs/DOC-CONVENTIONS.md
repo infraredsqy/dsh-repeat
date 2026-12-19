@@ -30,5 +30,5 @@
 ## 5. 入口约定
 
 - 根 `README.md` 只做入口：项目是什么、从哪看起、测试/运行入口在哪。测试命令只允许出现在 `REPRODUCE.md` 一处，其他文档只留指针。
-- 产品入口（`plugin/README.md`、`skill/dsh-pairing-hotfix/SKILL.md`）按 B 类保留可执行用法，不带变更史与代码复读。
+- 产品入口（`plugin/README.md`）按 B 类保留可执行用法，不带变更史与代码复读。
 - 当前设计方向的唯一权威是 `docs/CLEAN-VIEW-WATCHDOG.md`。

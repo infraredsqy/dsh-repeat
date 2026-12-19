@@ -52,5 +52,3 @@ ln -sfn <DSH_INSTALL_DIR>/node_modules/@deepseek-ai node_modules/@deepseek-ai
 - 回归、演示、插件运行全部本地自洽；npm 发布/拉取默认不可用也不需要。
 - 若走内部 registry：`plugin/package.json` 改 name 为内部 scope、删 `"private": true`，publish 后其他机器用包名安装（测试 import 磁盘 `plugin/index.js`，与包名无关）。
 - 上游链路抖动本身不可本地重放——活体观察只能靠真实会话，插件横幅会当场标记。
-
-wire 层热补丁的部署是另一条线，见 `skill/dsh-pairing-hotfix/SKILL.md`。

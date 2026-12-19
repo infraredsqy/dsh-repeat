@@ -39,4 +39,4 @@ node tools/testbed/run.mjs --scenario duplicate-calls-not-counted --json
 
 以上测试全部确定性、离线。线上网关丢块病态现场需要旧版组合（rc.2 网关 + v2.1.12 及更早插件）才能观察，只在 Git 历史里；当前设计口径见 `docs/CLEAN-VIEW-WATCHDOG.md`。
 
-两层产物：Agent 层插件 `plugin/`（检测、缓冲、续走）；Wire 层热补丁 `skill/dsh-pairing-hotfix/`（配对校验器放大器）。
+核心产物为 Agent 层插件 `plugin/`（检测、缓冲、续走），不修改 DSH 安装树。

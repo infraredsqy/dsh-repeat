@@ -2,7 +2,7 @@
 
 欢迎来到 **dsh-repeat** 👋
 
-这是 **DSH（DeepSeek Harness）** 稳定性插件 [`@local/tool-ledger-guard`](plugin/README.md) 及其配套热补丁、回归测试与本地隔离测试台的维护仓库。
+这是 **DSH（DeepSeek Harness）** 稳定性插件 [`@local/tool-ledger-guard`](plugin/README.md) 及其回归测试与本地隔离测试台的维护仓库。
 
 一句话目标：**当上游网关不太靠谱时，尽量帮模型保住一个干净、可预测的运行环境，同时把真实的异常信号安静、清楚地留给操作者。**
 
@@ -21,7 +21,7 @@
 
 - **吸收磕碰，不污染视角**：缺口与告警只进操作者日志，不把重试计数、故障名词或核对要求塞进模型上下文。
 - **只用真实记录，不伪造结果**：重复调用重放的是真实缓存结果；确实没有结果时如实告警，绝不编造工具输出。
-- **不改 DSH 本体**：核心插件以零依赖、零构建的 profile bundle 运行；如果确实需要缓解 wire 层配对校验器放大“失明自锁”，则单独放在 `skill/` 里按需打热补丁。
+- **不改 DSH 本体**：核心插件以零依赖、零构建的 profile bundle 运行，无需手工修改 DSH 安装目录。
 
 ## 核心机制一览
 
@@ -42,7 +42,6 @@
 - **[docs/DEPLOY.md](docs/DEPLOY.md)** — 安装、升级、运行态核验与 DSH 升级适配手册
 - **[REPRODUCE.md](REPRODUCE.md)** — **唯一测试入口**：环境要求、离线套件、测试台常用入口与可复现边界
 - **[tools/testbed/README.md](tools/testbed/README.md)** — 本地真 DSH 隔离测试台的场景表、基线读数与产物说明
-- **[skill/dsh-pairing-hotfix/SKILL.md](skill/dsh-pairing-hotfix/SKILL.md)** — wire 层配对校验器热补丁的使用与回滚说明
 
 ## 目录结构
 
@@ -52,7 +51,6 @@
 | `tests/` | 离线回归、配对安全、会话合法性、续走与设置页测试 |
 | `tools/` | 仓库工具，含本地真 DSH 隔离测试台 `tools/testbed/` |
 | `docs/` | 设计正本、部署升级手册与文档规范 |
-| `skill/` | DSH 安装树 wire 层热补丁 skill（`dsh-pairing-hotfix`） |
 
 仓库各层目录均配有一份简短的 [AGENTS.md](AGENTS.md) 路牌，方便快速定位子项职责。
 
