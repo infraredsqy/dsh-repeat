@@ -103,8 +103,19 @@ function sessionFacts(result) {
     } else if (event.type === 'assistant/message') {
       const message = event.data?.message;
       const text = messageTextOf(message);
-      const toolCallIds = (Array.isArray(message?.content) ? message.content : []).filter((part) => part?.type === 'tool-call').map((part) => part.id).filter(Boolean);
-      facts.assistantMessages.push({ seq: typeof event.seq === 'number' ? event.seq : null, textChars: text.length, textHead: text.slice(0, 60), toolCallIds });
+      const parts = Array.isArray(message?.content) ? message.content : [];
+      const toolCallIds = parts.filter((part) => part?.type === 'tool-call').map((part) => part.id).filter(Boolean);
+      // 形状证据：part 类型顺序（text 在前 = 原输出保留，tool-call 接在其后）
+      // 与 text part 的原文拼接（用于和网关交付字节逐字符比对）。
+      facts.assistantMessages.push({
+        seq: typeof event.seq === 'number' ? event.seq : null,
+        textChars: text.length,
+        textHead: text.slice(0, 60),
+        toolCallIds,
+        partKinds: parts.map((part) => part?.type ?? '(unknown)'),
+        textOfParts: parts.filter((part) => part?.type === 'text').map((part) => (typeof part?.text === 'string' ? part.text : '')).join(''),
+        toolCalls: parts.filter((part) => part?.type === 'tool-call').map((part) => ({ id: part?.id ?? null, name: part?.name ?? null, args: typeof part?.arguments === 'string' ? part.arguments : null })),
+      });
     }
   }
   return facts;
@@ -113,7 +124,7 @@ function sessionFacts(result) {
 /** guard 操作者日志（logger-less 宿主的文件兜底，JSONL）事实。 */
 function operatorLogFacts(result) {
   const file = result.guardLog?.copied;
-  const facts = { present: Boolean(result.guardLog?.present), path: file ?? null, lines: 0, fallbackInjected: 0, budgetExhausted: 0, injectedCallIds: [], other: [] };
+  const facts = { present: Boolean(result.guardLog?.present), path: file ?? null, lines: 0, fallbackInjected: 0, budgetExhausted: 0, injectedCallIds: [], injectedReasons: [], other: [] };
   if (!file || !fs.existsSync(file)) return facts;
   for (const line of fs.readFileSync(file, 'utf8').split(/\r?\n/)) {
     if (line.trim().length === 0) continue;
@@ -124,10 +135,33 @@ function operatorLogFacts(result) {
       facts.fallbackInjected += 1;
       const match = message.match(/tlg-continue-[\w-]+/);
       if (match) facts.injectedCallIds.push(match[0]);
+      facts.injectedReasons.push(message.slice(0, 200));
     } else if (message.includes('fallback budget exhausted')) {
       facts.budgetExhausted += 1;
     } else {
       facts.other.push(message.slice(0, 120));
+    }
+  }
+  return facts;
+}
+
+/**
+ * 假模型请求记录事实（模型侧证据的采集点）：请求文件计数、agent 类请求
+ * （tools 非空）计数与 agent 请求体——重试耗尽的「模型侧零 agent 请求」与
+ * healthy 的「模型实际收到工具结果」都按这里的记录核对。
+ */
+function modelRequestFacts(result) {
+  const dir = result.dirs.modelDir;
+  const facts = { dir: dir ?? null, requestCount: 0, agentRequestCount: 0, agentBodies: [] };
+  if (!dir || !fs.existsSync(dir)) return facts;
+  const files = fs.readdirSync(dir).filter((f) => /^req-\d+-request\.json$/.test(f)).sort();
+  for (const file of files) {
+    const body = readJsonSafe(path.join(dir, file));
+    if (!body) continue;
+    facts.requestCount += 1;
+    if (Array.isArray(body?.tools) && body.tools.length > 0) {
+      facts.agentRequestCount += 1;
+      facts.agentBodies.push(body);
     }
   }
   return facts;
@@ -207,6 +241,7 @@ function buildEvidence(result) {
       dir: result.dirs.modelDir,
       requestCount: result.finalRequest?.count ?? 0,
       finalBody: result.finalRequest?.final?.body ?? null,
+      ...modelRequestFacts(result),
     },
     gateway: result.gateway ? gatewayEvidence(result.gateway.dir) : null,
     session: sessionFacts(result),

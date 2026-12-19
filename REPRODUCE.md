@@ -27,6 +27,7 @@ node tests/fallback-continue.test.mjs # 残缺续走：三类残缺判定、回�
 node tools/testbed/run.mjs --scenario healthy --json
 node tools/testbed/run.mjs --scenario swallow-tool-call --json
 node tools/testbed/run.mjs --scenario swallow-turn-end --json
+node tools/testbed/run.mjs --scenario max-tokens-truncate --json
 node tools/testbed/run.mjs --scenario continue-budget-exhausted --json
 node tools/testbed/run.mjs --scenario duplicate-calls-not-counted --json
 ```

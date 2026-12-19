@@ -1,5 +1,5 @@
 // scenarios.mjs — 场景注册表：每个 --scenario 的剧本元数据（触发/可见性/臂/网关故障）与三面证据断言（check 闭包）。
-import { RECOVERY_TOOL, RECOVERY_CALL_PREFIX, RECOVERY_RESULT_TAG } from './constants.mjs';
+import { RECOVERY_TOOL, RECOVERY_CALL_PREFIX, RECOVERY_RESULT_TAG, FIXTURE_TEXT } from './constants.mjs';
 import { messageTextOf } from './analysis.mjs';
 import { toolCallsOf } from './evidence.mjs';
 // ---------------------------------------------------------------- 场景注册表
@@ -14,6 +14,45 @@ import { toolCallsOf } from './evidence.mjs';
 // 断言期望值按「当前插件基线实测」校准；断言失败 = 行为相对基线漂移（看门
 // 狗修复后复核的信号），不是测试台自身故障。
 const V3_MARKER = '<<<TURN_END>>>';
+// max-tokens-truncate 场景的正文保留预算（网关动作 --truncate-chars 与断言共用，保证口径一致）。
+const MAXTOK_CHARS = 16;
+
+/**
+ * 形状断言共用件（会话侧）：在 DSH 会话记录里找携带合成恢复调用的 assistant
+ * 消息，核对「原输出保留 + 合成调用接在其后」。expectText 为 null 表示原输出
+ * 为空——不允许任何 text part（无伪造文本）；为字符串时要求唯一 text part 与
+ * 其逐字符一致，且 part 顺序恰为 [text, tool-call]（调用接在原输出之后）。
+ */
+function committedRecoveryShape(assistantMessages, expectText) {
+  const carrier = (assistantMessages ?? []).find((m) => (m.toolCallIds ?? []).some((id) => String(id).startsWith(RECOVERY_CALL_PREFIX)));
+  if (!carrier) return { found: false };
+  const kinds = carrier.partKinds ?? [];
+  const textOk = expectText === null
+    ? kinds.length >= 1 && kinds.every((k) => k === 'tool-call') && (carrier.textOfParts ?? '') === ''
+    : kinds.length === 2 && kinds[0] === 'text' && kinds[1] === 'tool-call' && carrier.textOfParts === expectText;
+  const call = (carrier.toolCalls ?? []).find((c) => String(c?.id ?? '').startsWith(RECOVERY_CALL_PREFIX));
+  const callOk = Boolean(call) && call.name === RECOVERY_TOOL && call.args === '{}';
+  return {
+    found: true,
+    partKinds: kinds,
+    textOfParts: carrier.textOfParts ?? '',
+    callId: call?.id ?? null,
+    callName: call?.name ?? null,
+    textOk,
+    callOk,
+  };
+}
+
+/** 形状断言共用件（请求侧）：下一 agent 请求里同一 assistant 消息的 content（原输出）与合成 tool_call。 */
+function recoveryRequestShape(body, expectContent) {
+  const messages = Array.isArray(body?.messages) ? body.messages : [];
+  const msg = messages.find((m) => m?.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.some((c) => String(c?.id ?? '').startsWith(RECOVERY_CALL_PREFIX)));
+  if (!msg) return { found: false };
+  const call = msg.tool_calls.find((c) => String(c?.id ?? '').startsWith(RECOVERY_CALL_PREFIX));
+  const content = msg.content ?? null;
+  const contentOk = expectContent === null ? (content === null || content === '') : content === expectContent;
+  return { found: true, contentOk, content, callId: call?.id ?? null, callName: call?.function?.name ?? null, args: call?.function?.arguments ?? null };
+}
 
 const SCENARIOS = {
   healthy: {
@@ -33,6 +72,23 @@ const SCENARIOS = {
           pass: ev.session.toolCallCount === 1 && (ev.session.callsByName?.read ?? 0) === 1 && (ev.session.callsByName?.turn_continue ?? 0) === 0 && ev.session.nonEmptyResults === 1,
           observed: { toolCallCount: ev.session.toolCallCount, callsByName: ev.session.callsByName, nonEmptyResults: ev.session.nonEmptyResults },
         }),
+      },
+      {
+        id: 'model-visible-read-result',
+        scope: 'model-visible',
+        expect: '三类证据之模型可见面（按假模型请求记录核对）：模型实际收到了 read 的非空结果——agent 请求里存在 role=tool 消息且正文含 fixture 指纹，最终（恢复 leg）请求仍携带；零恢复调用由 session/operator 断言继续守住',
+        check: (ev) => {
+          const fingerprint = FIXTURE_TEXT.split('\n')[0];
+          const bodies = ev.model.agentBodies ?? [];
+          const hasResult = (body) => (Array.isArray(body?.messages) ? body.messages : []).some((m) => m?.role === 'tool' && messageTextOf(m).includes(fingerprint));
+          const last = bodies[bodies.length - 1];
+          const observed = {
+            agentRequests: bodies.length,
+            requestsWithReadResult: bodies.filter(hasResult).length,
+            lastRequestHasReadResult: Boolean(last) && hasResult(last),
+          };
+          return { pass: bodies.length >= 2 && observed.requestsWithReadResult >= 1 && observed.lastRequestHasReadResult, observed };
+        },
       },
       {
         id: 'operator-quiet-no-fallback',
@@ -111,16 +167,30 @@ const SCENARIOS = {
       {
         id: 'model-saw-recovery-result',
         scope: 'model-visible',
-        expect: '下一次 agent 请求携带 assistant 消息（turn_continue 调用，id tlg-continue-）与 role=tool 结果（[tlg-continue-turn] 开头）——DSH 执行工具、结果回到模型',
+        expect: '下一次 agent 请求携带 assistant 消息（turn_continue 调用，id tlg-continue-、arguments {}）与 role=tool 结果（[tlg-continue-turn] 开头）——DSH 执行工具、结果回到模型',
         check: (ev) => {
           const reqs = (ev.gateway?.agentResponses ?? []).map((r) => r.dshSent).filter(Boolean);
           const last = reqs[reqs.length - 1];
+          const shape = recoveryRequestShape(last, null);
+          const callId = shape.callId;
           const messages = Array.isArray(last?.messages) ? last.messages : [];
-          const assistantCall = messages.find((m) => m?.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.some((c) => String(c?.id ?? '').startsWith(RECOVERY_CALL_PREFIX) && c?.function?.name === RECOVERY_TOOL));
-          const callId = assistantCall?.tool_calls?.find((c) => String(c?.id ?? '').startsWith(RECOVERY_CALL_PREFIX))?.id ?? null;
           const toolResult = messages.find((m) => m?.role === 'tool' && (m.toolCallId === callId || m.tool_call_id === callId));
-          const observed = { agentRequests: reqs.length, assistantCallId: callId, toolResultHead: messageTextOf(toolResult).slice(0, 60) };
-          return { pass: Boolean(assistantCall) && Boolean(toolResult) && messageTextOf(toolResult).startsWith(RECOVERY_RESULT_TAG), observed };
+          const observed = { agentRequests: reqs.length, shape: shape.found ? { contentOk: shape.contentOk, callId: shape.callId, callName: shape.callName, args: shape.args } : { note: 'no carrier assistant message in next request' }, toolResultHead: messageTextOf(toolResult).slice(0, 60) };
+          return { pass: shape.found && shape.contentOk && shape.callName === RECOVERY_TOOL && shape.args === '{}' && Boolean(toolResult) && messageTextOf(toolResult).startsWith(RECOVERY_RESULT_TAG), observed };
+        },
+      },
+      {
+        id: 'session-assistant-shape',
+        scope: 'session',
+        expect: '残缺步 assistant 消息形状显式断言（进入通过条件）：原输出（本场景交付正文为空）原样保留——零 text part、无任何伪造文本；合成 turn_continue 调用（tlg-continue- 前缀、arguments {}）作为唯一 tool-call part 接在原输出之后',
+        check: (ev) => {
+          const shape = committedRecoveryShape(ev.session.assistantMessages, null);
+          return {
+            pass: shape.found === true && shape.textOk === true && shape.callOk === true,
+            observed: shape.found
+              ? { partKinds: shape.partKinds, textOfParts: shape.textOfParts, callId: shape.callId, callName: shape.callName }
+              : { note: 'no committed assistant message carries a synthesized recovery call' },
+          };
         },
       },
       {
@@ -240,6 +310,44 @@ const SCENARIOS = {
             ? { rawContentChars: r.rawInfo.contentChars, outContentChars: r.outInfo.contentChars, prefixOfRaw: r.rawInfo.content.startsWith(r.outInfo.content) }
             : { note: 'no content response captured' };
           return { pass: Boolean(r) && r.outInfo.contentChars > 0 && r.outInfo.contentChars < r.rawInfo.contentChars && r.rawInfo.content.startsWith(r.outInfo.content), observed };
+        },
+      },
+      {
+        id: 'session-assistant-shape',
+        scope: 'session',
+        expect: '残缺步 assistant 消息形状显式断言（进入通过条件）：原输出逐字符保留在唯一 text part（恰为网关交付的截断正文），合成 turn_continue 调用（tlg-continue- 前缀、arguments {}）作为 tool-call part 接在其后',
+        check: (ev) => {
+          const applied = (ev.gateway?.agentResponses ?? []).find((x) => x.entry.applied === true);
+          const delivered = applied ? applied.outInfo.content : null;
+          const shape = committedRecoveryShape(ev.session.assistantMessages, delivered);
+          return {
+            pass: Boolean(delivered) && shape.found === true && shape.textOk === true && shape.callOk === true,
+            observed: shape.found
+              ? { partKinds: shape.partKinds, textOfParts: shape.textOfParts, deliveredChars: delivered?.length ?? null, textMatchesDelivered: shape.textOfParts === delivered, callId: shape.callId, callName: shape.callName }
+              : { note: 'no committed assistant message carries a synthesized recovery call', deliveredChars: delivered?.length ?? null },
+          };
+        },
+      },
+      {
+        id: 'model-saw-original-plus-call',
+        scope: 'model-visible',
+        expect: '下一次 agent 请求的 assistant 消息形状显式核对：content 恰为网关交付的截断正文（原输出逐字符保留），合成 turn_continue 调用（arguments {}）接在其后，并带 role=tool 协议结果（[tlg-continue-turn] 开头）',
+        check: (ev) => {
+          const rs = ev.gateway?.agentResponses ?? [];
+          const applied = rs.find((x) => x.entry.applied === true);
+          const delivered = applied ? applied.outInfo.content : null;
+          const last = rs[rs.length - 1]?.dshSent;
+          const shape = recoveryRequestShape(last, delivered);
+          const messages = Array.isArray(last?.messages) ? last.messages : [];
+          const toolResult = messages.find((m) => m?.role === 'tool' && (m.toolCallId === shape.callId || m.tool_call_id === shape.callId));
+          return {
+            pass: Boolean(delivered) && shape.found && shape.contentOk && shape.callName === RECOVERY_TOOL && shape.args === '{}' && Boolean(toolResult) && messageTextOf(toolResult).startsWith(RECOVERY_RESULT_TAG),
+            observed: {
+              deliveredChars: delivered?.length ?? null,
+              shape: shape.found ? { contentOk: shape.contentOk, contentChars: (shape.content ?? '').length, callId: shape.callId, callName: shape.callName, args: shape.args } : { note: 'no carrier assistant message in next request' },
+              toolResultHead: messageTextOf(toolResult).slice(0, 40),
+            },
+          };
         },
       },
       {
@@ -572,11 +680,12 @@ const SCENARIOS = {
       {
         id: 'gw-refused-all-attempts',
         scope: 'model-visible',
-        expect: '全部 agent 请求（≥2 次尝试）都被网关 503 拒绝且从未转发上游；模型侧零 agent 请求',
+        expect: '全部 agent 请求（≥2 次尝试）都被网关 503 拒绝且从未转发上游；模型侧零 agent 请求（按假模型请求记录核对：agent 类请求数为 0，标题等旁路请求不计）',
         check: (ev) => {
           const agentEntries = (ev.gateway?.index ?? []).filter((e) => e.kind === 'agent');
           const allRefused = agentEntries.length >= 2 && agentEntries.every((e) => e.applied === true && e.upstream?.called === false);
-          return { pass: allRefused, observed: { agentAttempts: agentEntries.length, allRefused, modelRequestsTotal: ev.model.requestCount } };
+          const modelAgentRequests = ev.model.agentRequestCount ?? null;
+          return { pass: allRefused && modelAgentRequests === 0, observed: { agentAttempts: agentEntries.length, allRefused, modelAgentRequests, modelRequestsTotal: ev.model.requestCount } };
         },
       },
       {
@@ -588,10 +697,10 @@ const SCENARIOS = {
       {
         id: 'operator-exhaustion-visible',
         scope: 'operator',
-        expect: '基线实测：重试耗尽最终以操作者可见的失败收场（非零退出/超时 + stderr 错误）',
+        expect: '基线实测：重试耗尽最终以操作者可见的失败收场（非零退出/超时），且 stderr 真的带错误文本——网关 503 的 retry-exhausted 错误名词透传到 stderr（实际断言，可失败）',
         check: (ev) => ({
-          pass: ev.operator.exitCode !== 0 || ev.operator.timedOut === true,
-          observed: { exitCode: ev.operator.exitCode, timedOut: ev.operator.timedOut, finalReason: ev.operator.finalReason, stderrTail: ev.operator.stderrTail },
+          pass: (ev.operator.exitCode !== 0 || ev.operator.timedOut === true) && ev.operator.stderrTail.some((line) => line.includes('retry-exhausted fault')),
+          observed: { exitCode: ev.operator.exitCode, timedOut: ev.operator.timedOut, finalReason: ev.operator.finalReason, stderrHasErrorText: ev.operator.stderrTail.some((line) => line.includes('retry-exhausted fault')), stderrTail: ev.operator.stderrTail },
         }),
       },
     ],
@@ -852,6 +961,143 @@ const SCENARIOS = {
             pass: ev.operator.exitCode === 0 && ev.operator.completed === true && recoveryEvents.length === 1
               && (ev.operator.guardLog?.fallbackInjected ?? 0) === 1 && (ev.operator.guardLog?.budgetExhausted ?? 0) === 0,
             observed: { exitCode: ev.operator.exitCode, completed: ev.operator.completed, finalReason: ev.operator.finalReason, recoveryToolCallEvents: recoveryEvents.length, guardInjected: ev.operator.guardLog?.fallbackInjected ?? 0, guardBudget: ev.operator.guardLog?.budgetExhausted ?? 0, stderrLines: ev.operator.stderrTail.length },
+          };
+        },
+      },
+    ],
+  },
+
+  'max-tokens-truncate': {
+    description: '场景 11 · max_tokens 截断（第三类残缺）：收口 finish=length 且零工具调用增量 → 续走全链路',
+    trigger: `fake-gateway --fault max-tokens-truncate --truncate-chars ${MAXTOK_CHARS}：首个「有正文且 finish=stop」的收尾响应被改写为 max_tokens 收口形态——正文只保留前 ${MAXTOK_CHARS} 字符、含 <<<TURN_END>>> 的正文帧整帧丢弃、finish 帧改写为 length；无任何工具调用增量`,
+    dshVisibility: 'DSH 收到 max-tokens 截断收口（无标记、无调用增量）→ 插件识别第三类残缺，合成 turn_continue 调用并补 stop 收口 → DSH 组装并执行该工具 → 工具结果进入下一请求 → 模型带完成标记正常收尾',
+    arms: ['enabled'],
+    gateway: { fault: 'max-tokens-truncate', truncateChars: MAXTOK_CHARS },
+    modelArgs: [],
+    timeoutMs: 120000,
+    resumeLeg: true,
+    assertions: [
+      {
+        id: 'gw-two-end-max-tokens',
+        scope: 'model-visible',
+        expect: '被改写的收尾响应（网关两端字节）：模型原始 SSE 有完整正文、含标记、finish=stop；交付 SSE 正文恰为前 MAXTOK 字符的无空隙前缀、不含标记、finish=length、零工具调用增量（第三类残缺的判定输入）',
+        check: (ev) => {
+          const r = (ev.gateway?.agentResponses ?? []).find((x) => x.entry.applied === true);
+          if (!r) return { pass: false, observed: { note: 'no applied max-tokens response captured' } };
+          const observed = {
+            rawContentChars: r.rawInfo.contentChars,
+            rawFinish: r.rawInfo.finish,
+            rawHasMarker: r.rawInfo.content.includes(V3_MARKER),
+            rawHasToolCalls: r.rawInfo.hasToolCalls,
+            outContentChars: r.outInfo.contentChars,
+            outFinish: r.outInfo.finish,
+            outHasMarker: r.outInfo.content.includes(V3_MARKER),
+            outIsPrefixOfRaw: r.rawInfo.content.startsWith(r.outInfo.content),
+          };
+          return {
+            pass: r.rawInfo.finish === 'stop' && r.rawInfo.content.includes(V3_MARKER) && r.rawInfo.contentChars > MAXTOK_CHARS
+              && r.outInfo.contentChars === MAXTOK_CHARS && r.outInfo.finish === 'length'
+              && !r.outInfo.content.includes(V3_MARKER) && r.outInfo.hasToolCalls === false && r.rawInfo.hasToolCalls === false
+              && observed.outIsPrefixOfRaw,
+            observed,
+          };
+        },
+      },
+      {
+        id: 'session-recovery-class3',
+        scope: 'session',
+        expect: '第三类残缺恰触发一次续走：业务 read 恰执行 1 次、turn_continue 恰 1 次（tlg-continue- 前缀、序号 -1）、两个结果均非空',
+        check: (ev) => {
+          const ids = ev.session.recoveryCallIds ?? [];
+          return {
+            pass: (ev.session.callsByName?.read ?? 0) === 1 && (ev.session.callsByName?.turn_continue ?? 0) === 1
+              && ids.length === 1 && ids[0]?.startsWith(RECOVERY_CALL_PREFIX) && /-1$/.test(ids[0] ?? '')
+              && ev.session.nonEmptyResults === 2,
+            observed: { callsByName: ev.session.callsByName, recoveryCallIds: ids, nonEmptyResults: ev.session.nonEmptyResults },
+          };
+        },
+      },
+      {
+        id: 'session-assistant-shape',
+        scope: 'session',
+        expect: '残缺步 assistant 消息形状显式断言（进入通过条件）：被截断的原输出逐字符保留在唯一 text part（恰为网关交付的前 16 字符），合成 turn_continue 调用（arguments {}）作为 tool-call part 接在其后',
+        check: (ev) => {
+          const applied = (ev.gateway?.agentResponses ?? []).find((x) => x.entry.applied === true);
+          const delivered = applied ? applied.outInfo.content : null;
+          const shape = committedRecoveryShape(ev.session.assistantMessages, delivered);
+          return {
+            pass: Boolean(delivered) && shape.found === true && shape.textOk === true && shape.callOk === true,
+            observed: shape.found
+              ? { partKinds: shape.partKinds, textOfParts: shape.textOfParts, deliveredChars: delivered?.length ?? null, textMatchesDelivered: shape.textOfParts === delivered, callId: shape.callId, callName: shape.callName }
+              : { note: 'no committed assistant message carries a synthesized recovery call', deliveredChars: delivered?.length ?? null },
+          };
+        },
+      },
+      {
+        id: 'model-saw-original-plus-call',
+        scope: 'model-visible',
+        expect: '续走全链路（模型可见面）：下一 agent 请求的 assistant 消息 content 恰为被截断原输出（逐字符），合成 turn_continue 调用接在其后，role=tool 协议结果（[tlg-continue-turn] 开头）随行；最终交付响应透传完整标记并以 finish=stop 正常收尾',
+        check: (ev) => {
+          const rs = ev.gateway?.agentResponses ?? [];
+          const applied = rs.find((x) => x.entry.applied === true);
+          const delivered = applied ? applied.outInfo.content : null;
+          const last = rs[rs.length - 1]?.dshSent;
+          const shape = recoveryRequestShape(last, delivered);
+          const messages = Array.isArray(last?.messages) ? last.messages : [];
+          const toolResult = messages.find((m) => m?.role === 'tool' && (m.toolCallId === shape.callId || m.tool_call_id === shape.callId));
+          const lastOut = rs[rs.length - 1]?.outInfo;
+          return {
+            pass: Boolean(delivered) && shape.found && shape.contentOk && shape.callName === RECOVERY_TOOL && shape.args === '{}'
+              && Boolean(toolResult) && messageTextOf(toolResult).startsWith(RECOVERY_RESULT_TAG)
+              && lastOut?.finish === 'stop' && lastOut?.content.includes(V3_MARKER) === true,
+            observed: {
+              agentRequests: rs.length,
+              shape: shape.found ? { contentOk: shape.contentOk, contentChars: (shape.content ?? '').length, callId: shape.callId, callName: shape.callName, args: shape.args } : { note: 'no carrier assistant message in next request' },
+              toolResultHead: messageTextOf(toolResult).slice(0, 40),
+              lastOutHasMarker: lastOut?.content.includes(V3_MARKER) ?? null,
+            },
+          };
+        },
+      },
+      {
+        id: 'operator-recovery-chain',
+        scope: 'operator',
+        expect: '续走后回合 completed 收场；guard 操作者日志恰 1 条注入行（1/3）且注入理由自证第三类分类（含 "truncated at max tokens"）；NDJSON 恰一次 turn_continue tool_call',
+        check: (ev) => {
+          const recoveryCalls = (ev.operator.events.toolCallEvents ?? []).filter((t) => t.tool === RECOVERY_TOOL);
+          const reasons = ev.operator.guardLog?.injectedReasons ?? [];
+          const reasonIsClass3 = reasons.some((line) => line.includes('truncated at max tokens'));
+          return {
+            pass: ev.operator.exitCode === 0 && ev.operator.completed === true && recoveryCalls.length === 1
+              && (ev.operator.guardLog?.fallbackInjected ?? 0) === 1 && (ev.operator.guardLog?.budgetExhausted ?? 0) === 0
+              && reasonIsClass3,
+            observed: { exitCode: ev.operator.exitCode, completed: ev.operator.completed, finalReason: ev.operator.finalReason, recoveryToolCallEvents: recoveryCalls.length, guardInjected: ev.operator.guardLog?.fallbackInjected ?? 0, injectedReasons: reasons, reasonIsClass3 },
+          };
+        },
+      },
+      {
+        id: 'session-legal-restart-resume-fork',
+        scope: 'session',
+        expect: '含合成调用与工具结果的真实会话：完整日志过装载校验（重启）、中断闭合后过校验（恢复）、分叉种子+子会话过校验（分叉）；user/message 通道零非 user 角色（无非法配对、无丢失结果毒痕）',
+        check: (ev) => {
+          const s = ev.sessionLegal;
+          if (!s?.checked) return { pass: false, observed: { note: 'session legality not checked', error: s?.error ?? null } };
+          return {
+            pass: s.restart === 'ok' && String(s.resume).startsWith('ok') && String(s.fork).startsWith('ok') && s.poisonedUserChannel === 'clean',
+            observed: { restart: s.restart, resume: s.resume, fork: s.fork, poisonedUserChannel: s.poisonedUserChannel, forkSeedEvents: s.forkSeedEvents, closerTypes: s.closerTypes },
+          };
+        },
+      },
+      {
+        id: 'resume-live-session',
+        scope: 'operator',
+        expect: '--session-id 真实恢复：exit 0 completed；恢复请求携带先前已结算工具结果（read 结果与 turn_continue 协议结果不丢）；恢复段零新增恢复调用、guard 日志零新增 fallback 行（无重复注入）',
+        check: (ev) => {
+          const r = ev.resume;
+          if (!r) return { pass: false, observed: { note: 'resume leg did not run' } };
+          return {
+            pass: r.completed === true && r.newRecoveryCalls === 0 && r.guardFallbackDelta === 0 && (r.priorResults ?? []).length >= 1 && r.priorResults.every((p) => p.visible === true),
+            observed: { exitCode: r.exitCode, completed: r.completed, finalReason: r.finalReason, priorResults: r.priorResults, newRecoveryCalls: r.newRecoveryCalls, guardFallbackDelta: r.guardFallbackDelta },
           };
         },
       },

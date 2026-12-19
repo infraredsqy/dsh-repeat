@@ -18,6 +18,14 @@
  *     drop-content         首个「有正文且 finish=stop」的 agent 响应：丢全部
  *                          正文帧，finish 帧保留。
  *     truncate-content     同上选择：正文只转发前 --truncate-chars 字符。
+ *     max-tokens-truncate  同上选择（首个「有正文且 finish=stop」的收尾响应）：
+ *                          正文只保留前 --truncate-chars 字符、含 <<<TURN_END>>>
+ *                          的正文帧整帧丢弃（截断先于标记发生）、finish 帧改写
+ *                          为 finish_reason=length——模型响应以 max_tokens 收口
+ *                          且不含任何工具调用增量的第三类残缺形态（插件残缺续
+ *                          走的判定输入；无 hasToolCalls 闸门——带调用增量的收
+ *                          尾因 finish 非 stop 天然不命中，「正文+stop 带调用增
+ *                          量」的畸形形态仍会被改写，由两端留痕与场景断言兜住）。
  *     drop-turn-end        首个正文含 <<<TURN_END>>> 的 agent 响应：丢含标记
  *                          的整帧（假模型把标记放在独立帧里）。
  *     drop-turn-end-every  每个正文含 <<<TURN_END>>> 的 agent 响应都丢含标记
@@ -44,9 +52,9 @@
  * 可编排失败序列（--fault-seq）：按 agent 请求序数（第 1 个 agent POST 起，
  * 含 DSH 重试）逐次施加显式列出的动作，超出列表后一律透明透传。动作集：
  *   none | retry-503（别名 503）| drop-tool-calls | drop-content |
- *   truncate-content | drop-turn-end | drop-turn-end-every | empty-stream |
- *   connection-drop | duplicate-tool-call | filter-history-tool-calls |
- *   empty-tool-result-body
+ *   truncate-content | max-tokens-truncate | drop-turn-end |
+ *   drop-turn-end-every | empty-stream | connection-drop | duplicate-tool-call |
+ *   filter-history-tool-calls | empty-tool-result-body
  * 同一动作可连续重复；同一配置两次重放逐请求一致（零随机、只按请求序数）。
  * --fault 与 --fault-seq 互斥；序列模式下九种单故障的「首次命中」闩不生效，
  * 请求/响应改写只绑定当前序数。
@@ -58,6 +66,8 @@
  *       node fake-gateway.mjs --port 0 --upstream http://127.0.0.1:PORT
  *         --out <dir> --fault-seq "retry-503,retry-503,empty-stream,none,drop-content,none"
  *         [--duplicate-times 2] [--truncate-chars 16]
+ * 数值参数（--truncate-chars、--duplicate-times）严格校验整数：带小数、尾缀
+ * 或非数字值一律 exit 2 拒绝。
  */
 import http from 'node:http';
 import fs from 'node:fs';
@@ -76,25 +86,29 @@ const OUT_DIR = path.resolve(flag('--out', '.'));
 const UPSTREAM = flag('--upstream', '');
 const FAULT = flag('--fault', '');
 const TRUNCATE_CHARS_RAW = flag('--truncate-chars', '16');
-const TRUNCATE_CHARS = Number.parseInt(TRUNCATE_CHARS_RAW, 10);
+// 严格整数：只接受纯十进制数字串（拒绝空串、负号、小数、空白、+/- 前缀与
+// 任何尾缀）。parseInt 的「16abc → 16」宽口径会让坏参数静默生效。
+const TRUNCATE_CHARS = /^\d+$/.test(String(TRUNCATE_CHARS_RAW)) ? Number.parseInt(TRUNCATE_CHARS_RAW, 10) : NaN;
 if (!Number.isInteger(TRUNCATE_CHARS) || TRUNCATE_CHARS < 0) {
   process.stderr.write(`fake-gateway: --truncate-chars must be a non-negative integer (got ${JSON.stringify(TRUNCATE_CHARS_RAW)})\n`);
   process.exit(2);
 }
 const DUPLICATE_TIMES_RAW = flag('--duplicate-times', '2');
-const DUPLICATE_TIMES = Number.parseInt(DUPLICATE_TIMES_RAW, 10);
+const DUPLICATE_TIMES = /^\d+$/.test(String(DUPLICATE_TIMES_RAW)) ? Number.parseInt(DUPLICATE_TIMES_RAW, 10) : NaN;
 if (!Number.isInteger(DUPLICATE_TIMES) || DUPLICATE_TIMES < 2) {
   process.stderr.write(`fake-gateway: --duplicate-times must be an integer >= 2 (got ${JSON.stringify(DUPLICATE_TIMES_RAW)})\n`);
   process.exit(2);
 }
 const KNOWN_FAULTS = new Set([
   'drop-tool-calls', 'drop-content', 'truncate-content', 'drop-turn-end',
+  'max-tokens-truncate',
   'drop-turn-end-every', 'empty-stream', 'connection-drop',
   'filter-history-tool-calls', 'empty-tool-result-body', 'retry-exhausted',
   'duplicate-tool-call',
 ]);
 const SEQ_ACTIONS = new Set([
   'none', 'retry-503', 'drop-tool-calls', 'drop-content', 'truncate-content',
+  'max-tokens-truncate',
   'drop-turn-end', 'drop-turn-end-every', 'empty-stream', 'connection-drop',
   'filter-history-tool-calls', 'empty-tool-result-body', 'duplicate-tool-call',
 ]);
@@ -132,6 +146,7 @@ const state = {
   agentAttempts: 0, // 收到的 agent POST 总数（含 DSH 重试）；序列模式下即请求序数
   applied: {
     'drop-tool-calls': false, 'drop-content': false, 'truncate-content': false,
+    'max-tokens-truncate': false,
     'drop-turn-end': false, 'empty-stream': false, 'connection-drop': false,
     'filter-history-tool-calls': false, 'empty-tool-result-body': false,
     'duplicate-tool-call': false,
@@ -303,6 +318,56 @@ function duplicateToolCallFrames(frames, times) {
   return [...frames.slice(0, lastToolIdx + 1), ...clones, ...frames.slice(lastToolIdx + 1)];
 }
 
+/**
+ * max_tokens 收口改写：正文按 budget 保留无空隙前缀（确定性切点），含
+ * <<<TURN_END>>> 的正文帧整帧丢弃（截断先于标记发生，模型不可能在超预算前
+ * 打出标记），finish 帧的 finish_reason 改写为 length。其余帧（[DONE]、非
+ * 正文帧）原样保留。触发条件只判「有正文且 finish=stop」，无 hasToolCalls 闸门：
+ * 带调用增量的正常收尾因 finish 非 stop 天然不命中触发；若出现「正文+stop 同时
+ * 带调用增量」的畸形形态（本测试台假模型不会产出），动作仍会改写——调用帧原样
+ * 保留、finish 帧改写 length，zeroToolCallDeltas 如实记 false，由两端留痕与场景断言兜住。
+ */
+function maxTokensCutFrames(frames, budget) {
+  const out = [];
+  let keptChars = 0;
+  let droppedMarkerFrames = 0;
+  let finishRewritten = false;
+  for (const f of frames) {
+    const data = frameData(f);
+    if (data.done) {
+      out.push(f);
+      continue;
+    }
+    const text = typeof data.delta?.content === 'string' ? data.delta.content : '';
+    if (text) {
+      if (text.includes(V3_MARKER)) {
+        droppedMarkerFrames += 1;
+        continue;
+      }
+      const room = Math.max(0, budget - keptChars);
+      if (room === 0) continue; // 截断点之后的正文帧整帧丢弃
+      if (text.length <= room) {
+        keptChars += text.length;
+        out.push(f);
+      } else {
+        const cut = text.slice(0, room);
+        keptChars += cut.length;
+        out.push(f.replace(JSON.stringify(text), JSON.stringify(cut)));
+      }
+      continue;
+    }
+    if (data.finish && data.obj?.choices?.[0]) {
+      const obj = JSON.parse(JSON.stringify(data.obj));
+      obj.choices[0].finish_reason = 'length';
+      out.push(`data: ${JSON.stringify(obj)}`);
+      finishRewritten = true;
+      continue;
+    }
+    out.push(f);
+  }
+  return { frames: out, keptChars, droppedMarkerFrames, finishRewritten };
+}
+
 /** 序列模式的帧级动作（none 透传）；返回 { outFrames, decision, applied }。 */
 function applySeqFrameAction(action, frames, info) {
   if (action === 'drop-tool-calls') {
@@ -367,6 +432,21 @@ function applySeqFrameAction(action, frames, info) {
       return !(typeof data.delta?.content === 'string' && data.delta.content.includes(V3_MARKER));
     });
     return { outFrames, applied: true, decision: { mode: action, latch: 'none (applies at every ordinal)', rawFrames: frames.length, outFrames: outFrames.length, droppedMarkerFrames: frames.length - outFrames.length, rawContentChars: info.contentChars, deliveredContentChars: info.contentChars - V3_MARKER.length } };
+  }
+  if (action === 'max-tokens-truncate') {
+    // 触发条件与单故障模式对齐：有正文且 finish=stop 才改写；否则透传。
+    if (info.contentChars === 0 || info.finish !== 'stop') {
+      const note = info.contentChars === 0
+        ? 'no content frames in this response; pass-through'
+        : 'has content but finish is not stop; pass-through (same trigger as single-fault mode)';
+      return { outFrames: frames, applied: false, decision: { mode: action, note } };
+    }
+    const cut = maxTokensCutFrames(frames, TRUNCATE_CHARS);
+    return {
+      outFrames: cut.frames,
+      applied: true,
+      decision: { mode: action, rawFrames: frames.length, outFrames: cut.frames.length, rawContentChars: info.contentChars, deliveredContentChars: cut.keptChars, truncateChars: TRUNCATE_CHARS, droppedMarkerFrames: cut.droppedMarkerFrames, finishRewritten: cut.finishRewritten ? 'stop→length' : 'finish frame not rewritten', deliveredFinish: 'length', zeroToolCallDeltas: !info.hasToolCalls },
+    };
   }
   if (action === 'duplicate-tool-call') {
     if (!info.hasToolCalls) return { outFrames: frames, applied: false, decision: { mode: action, note: 'no tool-call frames in this response; pass-through' } };
@@ -568,6 +648,14 @@ function transformResponse(kind, rawText) {
         return !(typeof data.delta?.content === 'string' && data.delta.content.includes(V3_MARKER));
       });
       decision = { mode: FAULT, latch: 'none (every marker-bearing response)', rawFrames: frames.length, outFrames: outFrames.length, droppedMarkerFrames: frames.length - outFrames.length, rawContentChars: info.contentChars, deliveredContentChars: info.contentChars - V3_MARKER.length };
+    } else if (FAULT === 'max-tokens-truncate' && !state.applied[FAULT] && info.contentChars > 0 && info.finish === 'stop') {
+      // 与 drop-content/truncate-content 同一触发族（首个「有正文且 finish=stop」
+      // 的响应）；改写为 max_tokens 收口形态，工具调用增量恒为零（触发条件排除）。
+      state.applied[FAULT] = true;
+      applied = true;
+      const cut = maxTokensCutFrames(frames, TRUNCATE_CHARS);
+      outFrames = cut.frames;
+      decision = { mode: FAULT, rawFrames: frames.length, outFrames: outFrames.length, rawContentChars: info.contentChars, deliveredContentChars: cut.keptChars, truncateChars: TRUNCATE_CHARS, droppedMarkerFrames: cut.droppedMarkerFrames, finishRewritten: cut.finishRewritten ? 'stop→length' : 'finish frame not rewritten', deliveredFinish: 'length', zeroToolCallDeltas: !info.hasToolCalls };
     } else if (FAULT === 'duplicate-tool-call' && !state.applied[FAULT] && info.hasToolCalls) {
       state.applied[FAULT] = true;
       applied = true;
