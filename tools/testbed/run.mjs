@@ -35,14 +35,19 @@
  * 场景列表与剧本说明见 tools/testbed/README.md；duplicate-tool-call（网关复
  * 制同一工具调用）与 failure-sequence（--fault-seq 按请求序数编排多种故障、
  * 最终正常收尾）走同一个单入口。退出码口径（与实现一致）：
- *   2 = 参数/基础设施错误（未知场景或臂、DSH 目录缺失、版本钉死不符、安装
- *       未完成——见 stderr 的 FAIL 行）；
- *   healthy 退出码 0 = 版本钉死通过、两臂安装与回合完成（completed）、产物
- *       齐全，且健康回合静默断言全部成立（两臂零恢复调用、零 fallback 信号、
- *       模型可见面真实收到 read 结果）；A/B 观察差异是数据，不影响退出码，
- *       但静默断言漂移即非零退出（healthy 不再只是「测试台自身运行成功」）；
- *   故障场景退出码 0 = 基础设施完整且全部三证据断言与实测基线一致（断言
- *       失败 = 行为相对基线漂移的信号，非零退出）。
+ *   2 = 参数/基础设施错误（未知场景或臂、--plugin-tgz 路径不存在、DSH 目录
+ *       缺失、版本门禁不过（含 --version 本身失败）、任一臂插件安装未完成
+ *       ——healthy 与故障场景同一口径；原因见 stderr 的 FAIL 行）；
+ *   1 = 断言或基线不符（healthy 回合未完成或静默断言漂移、故障场景断言偏离
+ *       实测基线），以及测试台自身失败（npm pack、未捕获异常——FAIL 行给
+ *       出原因；同属「非通过」，不与参数/基础设施门禁混淆）；
+ *   0 = 通过：
+ *       healthy = 版本钉死通过、两臂安装与回合完成（completed）、产物齐全，
+ *       且健康回合静默断言全部成立（两臂零恢复调用、零 fallback 信号、模型
+ *       可见面真实收到 read 结果）；A/B 观察差异是数据，不影响退出码，但静
+ *       默断言漂移即非零退出（healthy 不再只是「测试台自身运行成功」）；
+ *       故障场景 = 基础设施完整且全部三证据断言与实测基线一致（断言失败 =
+ *       行为相对基线漂移的信号，非零退出）。
  */
 import fs from 'node:fs';
 import os from 'node:os';
@@ -105,7 +110,7 @@ async function main() {
   // ---- 1. 版本门禁：真实 DSH，钉死版本，不符即明确失败 -------------------
   const versionOut = await runCapture(process.execPath, [dshBin, '--version'], { timeoutMs: 30000, label: 'dsh --version' });
   const dshVersion = versionOut.stdout.trim();
-  if (versionOut.code !== 0) fail(`dsh --version exited ${versionOut.code}: ${versionOut.stderr.trim() || versionOut.stdout.trim()}`);
+  if (versionOut.code !== 0) fail(`dsh --version exited ${versionOut.code}: ${versionOut.stderr.trim() || versionOut.stdout.trim()}`, 2);
   if (dshVersion !== DSH_VERSION_PIN) {
     fail(`dsh version mismatch: need ${DSH_VERSION_PIN}, found ${dshVersion} at ${dshDir} — refusing to run (spec pins the runtime)`, 2);
   }
@@ -117,7 +122,7 @@ async function main() {
   let pluginMeta = null;
   if (pluginTgz) {
     pluginTgz = path.resolve(pluginTgz);
-    if (!fs.existsSync(pluginTgz)) fail(`--plugin-tgz not found: ${pluginTgz}`);
+    if (!fs.existsSync(pluginTgz)) fail(`--plugin-tgz not found: ${pluginTgz}`, 2);
     pluginMeta = readJsonSafe(path.join(PLUGIN_DIR, 'package.json')) ?? { note: 'tgz built elsewhere; repo package.json shown for reference' };
   } else {
     const packed = await packPlugin(runRoot);
@@ -203,17 +208,21 @@ async function main() {
   fs.writeFileSync(path.join(runRoot, 'summary.json'), JSON.stringify(summary, null, 2));
 
   const failedAssertions = arms.flatMap((arm) => (results[arm].assertions ?? []).filter((a) => !a.pass).map((a) => ({ arm, id: a.id, scope: a.scope, observed: a.observed })));
+  // 退出码门禁：任一臂安装/基础设施未完成 = 2（healthy 与故障场景同一口径，
+  // 见头部注释）；回合未完成或断言/基线不符 = 1。
   if (scenario === 'healthy') {
+    const infraBroken = arms.filter((arm) => results[arm].install?.exitCode !== 0 || results[arm].install?.error);
+    if (infraBroken.length > 0) fail(`scenario healthy: arm infrastructure incomplete: ${infraBroken.join(', ')} (see install.log under ${runRoot})`, 2);
     const allCompleted = arms.every((arm) => results[arm].headless.completed === true);
-    if (!allCompleted) fail(`not all arms completed their healthy round: ${arms.map((a) => `${a}=${results[a].headless.completed}`).join(' ')}`);
+    if (!allCompleted) fail(`not all arms completed their healthy round: ${arms.map((a) => `${a}=${results[a].headless.completed}`).join(' ')}`, 1);
     // 健康回合的静默断言（零恢复调用、零 fallback 信号）是插件行为要求：
     // 违反即基线漂移，healthy 不再只是「测试台自身运行成功」。
     const failedQuiet = arms.flatMap((arm) => (results[arm].assertions ?? []).filter((a) => !a.pass).map((a) => `${arm}/${a.id}`));
-    if (failedQuiet.length > 0) fail(`scenario healthy: quiet-round assertions diverge (fallback triggered in a healthy round?): ${failedQuiet.join(', ')}`);
+    if (failedQuiet.length > 0) fail(`scenario healthy: quiet-round assertions diverge (fallback triggered in a healthy round?): ${failedQuiet.join(', ')}`, 1);
   } else {
     const infraBroken = arms.filter((arm) => results[arm].install?.exitCode !== 0 || results[arm].install?.error);
     if (infraBroken.length > 0) fail(`scenario ${scenario}: arm infrastructure incomplete: ${infraBroken.join(', ')} (see install.log under ${runRoot})`, 2);
-    if (failedAssertions.length > 0) fail(`scenario ${scenario}: ${failedAssertions.length} assertion(s) diverge from the recorded baseline: ${failedAssertions.map((a) => `${a.arm}/${a.id}`).join(', ')}`);
+    if (failedAssertions.length > 0) fail(`scenario ${scenario}: ${failedAssertions.length} assertion(s) diverge from the recorded baseline: ${failedAssertions.map((a) => `${a.arm}/${a.id}`).join(', ')}`, 1);
   }
 
   if (asJson) process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);

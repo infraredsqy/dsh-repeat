@@ -2,7 +2,7 @@
 
 用真实 DSH（版本钉死，不符即失败）headless 跑固定工具回合：模型与网关替换为本地确定性假模型/假网关（固定 seed、零抖动、只连回环地址），插件从 `npm pack` 产物经 `dsh plugin add` 安装（真实安装路径，不挂源码目录）。每次运行使用独立 DSH home、profile、用户目录与工作目录。故障只发生在网关/模型替身，假模型保持干净协议；健康场景直连假模型做 A/B。
 
-入口与运行命令见 `../../REPRODUCE.md`，其余参数（A/B 臂、插件 tgz、DSH 目录、超时）见 `run.mjs` 头部注释。`--json` 把 summary 打到 stdout，人类日志走 stderr；默认产物落仓库 `.tmp/testbed/<时间戳>-<场景>/`，正式验证请用 `--out` 指到仓外目录。
+入口与运行命令见 `../../REPRODUCE.md`，其余参数（A/B 臂、插件 tgz、DSH 目录、超时）见 `run.mjs` 头部注释。退出码三处口径一致（`run.mjs` 头部注释 ↔ 本页 ↔ 实现）：0 = 通过；1 = 断言或基线不符（含测试台自身失败，原因见 stderr FAIL 行）；2 = 参数或基础设施错误（未知场景/臂、--plugin-tgz 不存在、DSH 目录缺失、版本门禁不过、任一臂插件安装未完成）。`--json` 把 summary 打到 stdout，人类日志走 stderr；默认产物落仓库 `.tmp/testbed/<时间戳>-<场景>/`，正式验证请用 `--out` 指到仓外目录。
 
 ## 场景
 
@@ -26,7 +26,7 @@
 
 详细剧本与断言以 `lib/scenarios.mjs` 为准。
 
-`max-tokens-truncate` 的边界口径：网关动作只改写「有正文且 finish=stop」的响应（与 `drop-content`/`truncate-content` 同一触发族），不设 hasToolCalls 闸门——带调用增量的正常收尾因 finish 非 stop 天然不命中触发，「带调用增量的截断步不注入」这一文档化边界保持原样（见 `docs/CLEAN-VIEW-WATCHDOG.md`），本场景不为它新增断言；若出现「正文+stop 同时带调用增量」的畸形形态（本测试台假模型不会产出），动作仍会改写（调用帧原样保留、finish 改写 `length`、`zeroToolCallDeltas` 如实记 false），由网关两端留痕与场景断言当场兜住。
+`max-tokens-truncate` 的边界口径：网关动作只改写「有正文且 finish=stop」的响应（与 `drop-content`/`truncate-content` 同一触发族），不设 hasToolCalls 闸门——带调用增量的正常收尾因 finish 非 stop 天然不命中触发，「带调用增量的截断步不注入」这一文档化边界保持原样（见 `docs/CLEAN-VIEW-WATCHDOG.md`），本场景不为它新增断言；若出现「正文+stop 同时带调用增量」的畸形形态（本测试台假模型不会产出，也没有针对它的专项场景），动作仍会改写（调用帧原样保留、finish 改写 `length`、`zeroToolCallDeltas` 如实记 false）；此时能拦住它的只有 `gw-two-end-max-tokens` 断言中的零调用增量检查（原始与交付两侧 `hasToolCalls` 须为 false），网关两端留痕供事后核对——这是条件性兜底，不夸大为当场保证。
 
 ## 基线读数（实测校准 2026-12-19；断言期望按「当前插件基线」校准，详见 `lib/scenarios.mjs`）
 

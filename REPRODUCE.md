@@ -33,7 +33,7 @@ node tools/testbed/run.mjs --scenario continue-budget-exhausted --json
 node tools/testbed/run.mjs --scenario duplicate-calls-not-counted --json
 ```
 
-真实 DSH（版本钉死）headless + 本地确定性假模型/假网关，从 `npm pack` 产物安装插件，独立 DSH home/profile/用户目录/工作目录，只连 127.0.0.1；需要真实 DSH 全局安装与 pnpm。运行产物默认落 `.tmp/testbed/`，不进版本库。场景清单、输出结构与边界见 `tools/testbed/README.md`。
+真实 DSH（版本钉死）headless + 本地确定性假模型/假网关，从 `npm pack` 产物安装插件，独立 DSH home/profile/用户目录/工作目录，只连 127.0.0.1；需要真实 DSH 全局安装与 pnpm。运行产物默认落 `.tmp/testbed/`，不进版本库。上面只列常用命令，全部场景的权威列表（含断言口径）、输出结构与边界见 `tools/testbed/README.md`，本页不重复维护场景表。
 
 ## 可复现边界
 
