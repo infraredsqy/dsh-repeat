@@ -6,9 +6,9 @@ import z from '@deepseek-ai/schemastery'
  */
 export const Config = z.object({
   /** Replay from the Nth consecutive same-signature call. Minimum 2. */
-  replayAfter: z.number().default(2),
+  replayAfter: z.number().default(2).volatile(),
   /** 'all' replays every tracked tool; 'mutating' only shell/fs mutators; 'off' records only. */
-  replayMode: z.string().default('all'),
+  replayMode: z.string().default('all').volatile(),
   /** Wildcard tool-name patterns eligible for replay tracking. */
   replayInclude: z.array(z.string()).default(['*']),
   /**
@@ -18,7 +18,7 @@ export const Config = z.object({
    * per P3 semantics: only the PENDING window is deduplicated; a fresh ask
    * after the previous one was answered must genuinely re-ask.
    */
-  replayExclude: z.array(z.string()).default([
+  replayExclude: z.array(z.string()).volatile().default([
     'wait_agent', 'job_output', 'job_list', 'job_kill',
     'terminal_read', 'terminal_send', 'terminal_signal',
     'user_terminal_read', 'ask_user_question',
@@ -161,16 +161,16 @@ export const Config = z.object({
    * classifier; per-attempt records append to
    * ~/.dsh/logs/tool-ledger-guard-stream.log (JSONL) and feed the lint.
    */
-  observe: z.boolean().default(true),
+  observe: z.boolean().default(true).volatile(),
   /**
    * Feature G (v2.2.1) — declaration-tail lint. true: component B checks the
    * closing turn for a declared action with zero tool calls (agent/
    * turn-stopping, serial) and component C injects the ONE persistent
    * pre-step discipline notice. false disables both.
    */
-  declarationLint: z.boolean().default(true),
+  declarationLint: z.boolean().default(true).volatile(),
   /** Gate for the lint's steered continuation reminder; detection stays observe-only when false. */
-  autoNudge: z.boolean().default(true),
+  autoNudge: z.boolean().default(true).volatile(),
   /**
    * v3.0.0 (PR#3 TURN_END) — forward turn-end declaration protocol.
    * 'off' keeps v2.3 behavior. 'shadow' (default) registers the <<<TURN_END>>>
@@ -184,7 +184,32 @@ export const Config = z.object({
    * residual marker must never surface in a reply), but 'off' also disables
    * the fallback continuation entirely (see fallbackContinue).
    */
-  v3Mode: z.string().default('shadow'),
+  v3Mode: z.string().default('shadow').volatile(),
+  /**
+   * v3.5.0 — settings-page env facts (read-only diagnostics, never a user
+   * control). true when TLG_V3 named a valid mode at boot: the TURN_END mode
+   * is then decided by the environment for the whole process, and the page
+   * says so instead of implying the form control is in charge. Maintained by
+   * the bundle mount row's boot-time expressions (cordis.patch.yml), not by
+   * hand.
+   */
+  envLockV3: z.boolean().default(false).volatile(),
+  /**
+   * v3.5.0 — settings-page env facts. The TLG_V3 VALUE when the environment
+   * locked the mode at boot ('off' / 'shadow' / 'active'), '' when unset: it
+   * lets the page derive dependency display (continue-flow availability,
+   * autoNudge inertness) from the mode that actually runs instead of the
+   * config-layer mirror. Maintained by the bundle mount row's boot-time
+   * expressions (cordis.patch.yml), not by hand.
+   */
+  envV3Mode: z.string().default('').volatile(),
+  /**
+   * v3.5.0 — settings-page env facts. true when TLG_DISABLE=1 held at boot:
+   * apply() installed nothing, so no form edit can change the effective
+   * behavior until the variable is unset and DSH restarts. The page renders
+   * one banner and disables every control while this stands.
+   */
+  envLockDisable: z.boolean().default(false).volatile(),
   /** v3.0.0 — steer bound per turn before the marker protocol stands down. */
   v3MaxSteers: z.number().default(3),
   readReplayMode: z.string().default('replay'),
@@ -203,7 +228,7 @@ export const Config = z.object({
    * user messages; see lib/settlement.js). 'off' disables the check
    * entirely (no detection, no logging).
    */
-  receiptCheck: z.string().default('annotate'),
+  receiptCheck: z.string().default('annotate').volatile(),
   /** Lookback window (ms) for the receipt check; 0 covers the whole session (default). */
   receiptWindowMs: z.number().default(0),
   /** Maximum settled items named in ONE receipt message (context-bloat guard). */
@@ -270,7 +295,7 @@ export const Config = z.object({
    * Per-session state lives in a bounded table (512 sessions, LRU eviction;
    * a new turn resets that session's budget immediately).
    */
-  fallbackContinue: z.boolean().default(true),
+  fallbackContinue: z.boolean().default(true).volatile(),
   /** v3.3.0 — fallback injections allowed per turn before the error terminal. */
-  fallbackMaxPerTurn: z.number().default(3),
+  fallbackMaxPerTurn: z.number().default(3).volatile(),
 })

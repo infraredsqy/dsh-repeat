@@ -13,6 +13,13 @@
 
 `plugin_manager list_plugins` 找 `include:tool-ledger-guard`：`enabled:true` 且 `fiberPhase: active`；显示 `restart-required` 则重启该 profile 会话。**模块按进程加载一次：盘上有新版 ≠ 进程在跑新版**——重装/改动后必须重启再验证。辅助核验：guard 的汇总与全部操作者行以 JSONL 追加 `~/.dsh/logs/tool-ledger-guard.log`（带时间戳；headless 这类宿主 logger 无 exporter 的形态下它是唯一落盘证据）——重启后文件出现新时间戳的 `active:` 汇总行即当前版在场。
 
+## 设置页（web/desktop profile）
+
+首次安装或升级后**重装插件并重启一次 DSH**，设置里出现 `tool-ledger-guard` 分区（5 组子功能开关，见 `plugin/README.md`）；之后页面上改开关无需重启 DSH，是否即时生效按两个边界区分：
+
+- 从关改开且启动时机制未装配的开关（启动时 `fallbackContinue=false`、`v3Mode=off`、宣告尾检查关），改开后需再重载一次插件；从开改关永远即时生效。
+- `TLG_V3` / `TLG_DISABLE` 是启动级环境变量，优先于页面；生效时页面如实注明当前生效档位（事实来自挂载行的 `envLockV3` / `envV3Mode` / `envLockDisable` 启动表达式，不要手改）。headless 这类无设置服务的组合没有设置页，插件行为不受影响。
+
 ## 测试依赖：@deepseek-ai（vendored）
 
 `tests/` 解析的 `@deepseek-ai/*` 已随库 vendor 进 `node_modules/`（git 跟踪实文件），clone 即可解析，无需操作。仅当该目录缺失、或升级循环需要与装机 DSH 版本对齐时，才重建符号链接指向安装树（npm 布局）或源码 checkout 的 packages 下同名 scope 目录：

@@ -19,12 +19,30 @@ DSH（DeepSeek Harness）profile 级插件：按 agent 记录工具调用及其�
 2. 老化告警：同一缺口连续 `ESCALATION_AGING_LIMIT`（默认 3）步未愈合升级 `operator alert`。
 3. re-anchor 信号：同签名重放连续超过 `reanchorAfter`（默认 4）次仍重复时记一条 `re-anchor signal`。
 4. fallback 日志：每次注入记一条 `fallback: injected`，预算耗尽记 `fallback budget exhausted` 并以 DSH 错误收场。
+5. 非法整数告警：运行时 volatile 更新携带越界的 `replayAfter` / `fallbackMaxPerTurn` 时沿用启动 floor 并记一条 warn（每次变值一条，与枚举字段的同类告警同型）。
+6. volatile 更新日志：每次 volatile 配置提交记一条 `volatile config updated: <字段>`（设置页保存开关走此通道），列出被改动的字段。
 
 ## 残缺续走开关与前提
 
-- `fallbackContinue`（默认 `true`）— 关闭即整体停用：不注册恢复工具、不注入合成调用，记一条 info 日志。
+- `fallbackContinue`（默认 `true`）— 启动时为关即整体停用：不注册恢复工具、不注入合成调用，记一条 info 日志；运行期从设置页改关只停记录与注入，恢复工具保持注册（生效口径见下方设置页）。
 - `fallbackMaxPerTurn`（默认 `3`）— 每回合注入上限；耗尽后下一残缺步以 DSH error 收场。
 - 前提联动：续走只在 TURN_END 协议完整生效时运行（`v3Mode` 非 `off` + 协议段注册成功 + 完成标记剥除器安装成功）。任一前提不满足即整体停用并记一条 warn 说明缺失前提；协议 `off` 时正常无工具收尾不再判残缺，答复不残留完成标记（剥除器各档位常驻）。
+
+## 设置页（DSH 设置里的 tool-ledger-guard 分区）
+
+首次安装或升级后，重装插件并重启一次 DSH，设置里即出现 `tool-ledger-guard` 分区（`lib/client.js` 免构建客户端注册）；此后本页改动无需重启 DSH，是否即时生效见下方「热更新方向」。页面只展示与写入，运行时联动由插件主逻辑强制。5 组控件：
+
+1. **TURN_END 协议**：模式 `off` / `shadow` / `active`。
+2. **残缺续走**：开关 + 每回合注入上限（整数 ≥ 1）。TURN_END 为 `off` 时（含 `TLG_V3=off` 启动锁定的组合）两者显示为不可用并注明"依赖 TURN_END 协议"（实际注入由主逻辑前提联动强制）。
+3. **同签名重放**：模式 `all` / `mutating` / `off` + 触发次数（整数 ≥ 2）+ 排除名单（每行一个工具名）。
+4. **看门狗遥测**：`annotate` / `off`。
+5. **宣告尾检查**：开关 + 自动提醒开关；TURN_END 非 `off` 时自动提醒显示为不可用（协议自身接管收尾提醒，此开关暂不生效）。
+
+生效口径（与主逻辑一致，离线验证见 `../tests/settings.test.mjs`）：
+
+- **热更新方向**：暴露的开关从开改关即时生效（下回合/下请求即按新值）；从关改开只有当启动时机制已装配才即时生效（`fallbackContinue` 启动时为关 = 恢复工具未注册，`v3Mode`/宣告尾检查启动时为关 = 对应缝未挂载），此时改开需再重载一次插件。
+- **环境变量启动级优先**：`TLG_V3` 生效时模式选择显示为不可用并注明当前生效档位；该档位同时驱动续走与自动提醒的可用性呈现（依赖展示一律按生效值推导）。`TLG_DISABLE=1` 时整页停用并显示横幅（插件零监听，改按钮不改变生效值）。三项事实由挂载行的启动表达式（`cordis.patch.yml` 的 `envLockV3` / `envV3Mode` / `envLockDisable` 诊断字段）带进页面，不要手改这三个字段。
+- **写入通道**：页面读写当前 profile 的插件配置（DSH 设置服务的 volatile 字段，宿主做完整 Config 校验与版本冲突处理）；保存失败时页面回显宿主当前值并给出提示。
 
 ## 配置与开关
 

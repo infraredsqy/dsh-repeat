@@ -94,6 +94,12 @@
  * wire recovery), guard-state (state factory + guard predicates),
  * turn-end (v3 TURN_END protocol), declaration-lint (Feature G stack).
  *
+ * v3.5.0 adds the settings page: the operator-facing switches are volatile
+ * Config fields (plugin/lib/client.js renders them, DSH's settings service
+ * projects and persists them), and this file reads every one of them LIVE at
+ * the seams — a saved switch applies to the next request/turn with no
+ * restart. The boot snapshot stays the fail-loud validation floor.
+ *
  * @module @local/tool-ledger-guard
  */
 
@@ -262,8 +268,15 @@ export function apply(ctx, config) {
     return
   }
   const cfg = config ?? {}
-  const replayAfter = Number(cfg.replayAfter ?? 2)
-  const replayMode = String(cfg.replayMode ?? 'all')
+  // v3.5.0 — settings-exposed switches are volatile Config fields: the
+  // settings page writes them without a remount, the loader commits the new
+  // values into the running references (loader/volatile-update), and the
+  // seams below read them LIVE through the readers defined after `log`.
+  // Boot still validates the snapshot fail-loud (unchanged contract); a
+  // runtime value that arrives invalid keeps the last good one with an
+  // operator warn instead of throwing mid-request.
+  const replayAfter = Number(readLive(cfg.replayAfter, 2))
+  const replayMode = String(readLive(cfg.replayMode, 'all'))
   const fingerprintTools = StringArray(cfg.fingerprintTools, ['write', 'edit', 'str_replace_editor', 'apply_patch'])
   const fingerprintTargetArgs = StringArray(cfg.fingerprintTargetArgs, ['file_path', 'path'])
   const cardTools = StringArray(cfg.cardTools, ['ask_user_question'])
@@ -301,7 +314,7 @@ export function apply(ctx, config) {
   const sideEffectFoldWindowMs = Number(cfg.sideEffectFoldWindowMs ?? 600000)
   const readReplayTools = StringArray(cfg.readReplayTools, ['read', 'grep', 'glob'])
   const readReplayWindowMs = Number(cfg.readReplayWindowMs ?? 300000)
-  const receiptCheck = String(cfg.receiptCheck ?? 'annotate')
+  const receiptCheck = String(readLive(cfg.receiptCheck, 'annotate'))
   const receiptWindowMs = Number(cfg.receiptWindowMs ?? 0)
   const receiptMaxItems = Number(cfg.receiptMaxItems ?? 8)
   const receiptBodyChars = Number.isInteger(cfg.receiptBodyChars) ? cfg.receiptBodyChars : 4096
@@ -315,17 +328,18 @@ export function apply(ctx, config) {
   const createGuardSimilarity = Number(cfg.createGuardSimilarity ?? 0.35)
   const createGuardWindowMs = Number(cfg.createGuardWindowMs ?? 600000)
   // Feature G (v2.2.1) — declaration stream observability switches (defaults on).
-  const observeEnabled = cfg.observe !== false
-  const declarationLintEnabled = cfg.declarationLint !== false
-  const autoNudgeEnabled = cfg.autoNudge !== false
+  const observeEnabled = readLive(cfg.observe, true) !== false
+  const declarationLintEnabled = readLive(cfg.declarationLint, true) !== false
+  const autoNudgeEnabled = readLive(cfg.autoNudge, true) !== false
 
   // v3.0.0 — env TLG_V3 wins over config; an invalid env value warns and
   // falls back (never crash DSH boot on an ops-typed env var). While v3 is
   // non-off the declaration lint is forced observe-only: one steer channel.
   const v3Env = String(process.env.TLG_V3 ?? '').trim().toLowerCase()
-  const v3Mode = ['off', 'shadow', 'active'].includes(v3Env)
+  const v3EnvLocked = ['off', 'shadow', 'active'].includes(v3Env)
+  const v3Mode = v3EnvLocked
     ? v3Env
-    : (['off', 'shadow', 'active'].includes(String(cfg.v3Mode)) ? String(cfg.v3Mode) : 'shadow')
+    : (['off', 'shadow', 'active'].includes(String(readLive(cfg.v3Mode, 'shadow'))) ? String(readLive(cfg.v3Mode, 'shadow')) : 'shadow')
   if (v3Env && !['off', 'shadow', 'active'].includes(v3Env)) {
     console.warn(`[tool-ledger-guard] TLG_V3="${v3Env}" invalid — falling back to v3Mode=${v3Mode} (valid: off|shadow|active)`)
   }
@@ -333,9 +347,10 @@ export function apply(ctx, config) {
   const lintAutoNudge = v3Mode === 'off' ? autoNudgeEnabled : false
 
   // v3.3.0 — incomplete-output fallback continuation switches (default on).
-  const fallbackContinue = cfg.fallbackContinue !== false
-  const fallbackMaxPerTurn = Number.isInteger(cfg.fallbackMaxPerTurn) && cfg.fallbackMaxPerTurn >= 1
-    ? cfg.fallbackMaxPerTurn
+  const fallbackContinue = readLive(cfg.fallbackContinue, true) !== false
+  const fallbackMaxPerTurnRaw = readLive(cfg.fallbackMaxPerTurn, undefined)
+  const fallbackMaxPerTurn = Number.isInteger(fallbackMaxPerTurnRaw) && fallbackMaxPerTurnRaw >= 1
+    ? fallbackMaxPerTurnRaw
     : 3
 
   // Fail-loud validation (mirrors repeat-tool-reminder's contract).
@@ -416,7 +431,7 @@ export function apply(ctx, config) {
   }
 
   const replayIncludePatterns = WildcardArray(cfg.replayInclude, ['*'])
-  const replayExcludePatterns = WildcardArray(cfg.replayExclude, [
+  const replayExcludePatterns = WildcardArray(readLive(cfg.replayExclude, undefined), [
     'wait_agent', 'job_output', 'job_list', 'job_kill',
     'terminal_read', 'terminal_send', 'terminal_signal',
     'user_terminal_read', 'ask_user_question',
@@ -452,10 +467,90 @@ export function apply(ctx, config) {
     }
   }
 
-  if (cfg.fallbackMaxPerTurn !== undefined
-    && (!Number.isInteger(cfg.fallbackMaxPerTurn) || cfg.fallbackMaxPerTurn < 1)) {
-    log('warn', `fallbackMaxPerTurn "${cfg.fallbackMaxPerTurn}" invalid — falling back to ${fallbackMaxPerTurn} (must be an integer >= 1)`)
+  if (fallbackMaxPerTurnRaw !== undefined
+    && (!Number.isInteger(fallbackMaxPerTurnRaw) || fallbackMaxPerTurnRaw < 1)) {
+    log('warn', `fallbackMaxPerTurn "${fallbackMaxPerTurnRaw}" invalid — falling back to ${fallbackMaxPerTurn} (must be an integer >= 1)`)
   }
+
+  // -- Live switch readers (v3.5.0 settings hot update) ---------------------
+  // Every settings-exposed switch reads through these at USE time, so a saved
+  // form edit applies to the next request/turn with no restart. The boot
+  // snapshot above stays the last-known-good floor: a value that arrives
+  // invalid at runtime keeps the floor and logs one operator warn per change.
+  const isVolatileRef = (value) => value !== null && typeof value === 'object' && typeof value.get === 'function'
+  const enumReader = (ref, floor, valid, label) => {
+    let good = floor
+    let warned
+    return () => {
+      const raw = isVolatileRef(ref) ? ref.get() : ref
+      if (typeof raw === 'string' && valid.includes(raw)) {
+        good = raw
+        warned = undefined
+        return raw
+      }
+      if (raw === undefined || raw === null) return good
+      if (warned !== String(raw)) {
+        warned = String(raw)
+        log('warn', `${label} "${String(raw)}" invalid — keeping ${good} (valid: ${valid.join('|')})`)
+      }
+      return good
+    }
+  }
+  const boolReader = (ref, floor) => () => {
+    const raw = isVolatileRef(ref) ? ref.get() : ref
+    return raw === undefined || raw === null ? floor : raw !== false
+  }
+  const intReader = (ref, floor, min, label) => {
+    let warned
+    return () => {
+      const raw = isVolatileRef(ref) ? ref.get() : ref
+      if (Number.isInteger(raw) && raw >= min) {
+        warned = undefined
+        return raw
+      }
+      if (raw === undefined || raw === null) return floor
+      if (warned !== String(raw)) {
+        warned = String(raw)
+        log('warn', `${label} "${String(raw)}" invalid — keeping ${floor} (must be an integer >= ${min})`)
+      }
+      return floor
+    }
+  }
+  const liveReplayMode = enumReader(cfg.replayMode, replayMode, ['all', 'mutating', 'off'], 'replayMode')
+  const liveReceiptCheck = enumReader(cfg.receiptCheck, receiptCheck, ['off', 'annotate'], 'receiptCheck')
+  const liveV3Mode = v3EnvLocked
+    ? () => v3Env
+    : enumReader(cfg.v3Mode, v3Mode, ['off', 'shadow', 'active'], 'v3Mode')
+  const liveObserve = boolReader(cfg.observe, observeEnabled)
+  const liveDeclarationLint = boolReader(cfg.declarationLint, declarationLintEnabled)
+  const liveAutoNudge = boolReader(cfg.autoNudge, autoNudgeEnabled)
+  const liveLintAutoNudge = () => (liveV3Mode() === 'off' ? liveAutoNudge() : false)
+  const liveFallbackContinue = boolReader(cfg.fallbackContinue, fallbackContinue)
+  const liveFallbackMaxPerTurn = intReader(cfg.fallbackMaxPerTurn, fallbackMaxPerTurn, 1, 'fallbackMaxPerTurn')
+  const liveReplayAfter = intReader(cfg.replayAfter, replayAfter, 2, 'replayAfter')
+  // The recovery tool's runtime premises: boot registration decides whether
+  // the machinery exists at all; these gates decide whether it engages NOW
+  // (TURN_END off and/or the switch off ⇒ no recording, no injection).
+  const liveFallbackEngaged = () => fallbackEnabled && liveV3Mode() !== 'off' && liveFallbackContinue()
+  // replayExclude hot recompile: a plain string array re-compiles once per
+  // distinct value; anything else keeps the boot compile.
+  let excludeCompiled = replayExcludePatterns
+  let excludeCacheKey = JSON.stringify(readLive(cfg.replayExclude, undefined) ?? null)
+  const liveReplayExcludePatterns = () => {
+    const raw = isVolatileRef(cfg.replayExclude) ? cfg.replayExclude.get() : cfg.replayExclude
+    if (Array.isArray(raw) && raw.every(item => typeof item === 'string')) {
+      const key = JSON.stringify(raw)
+      if (key !== excludeCacheKey) {
+        excludeCacheKey = key
+        excludeCompiled = raw.map(wildcardToRegExp)
+      }
+    }
+    return excludeCompiled
+  }
+  // Operator evidence for settings-driven hot updates (one line per commit).
+  ctx.on('loader/volatile-update', (paths) => {
+    log('info', `volatile config updated: ${Array.isArray(paths) ? paths.map(path => path.join('.')).join(', ') : String(paths)}`)
+  })
 
   // v3.4.0 — the recovery tool's registration moved below the TURN_END
   // protocol premises (seam 8/9): the fallback continuation is an extension
@@ -470,9 +565,11 @@ export function apply(ctx, config) {
   // v3.4.0 — the recovery tool is hard-excluded from tracking IN ADDITION to
   // the seam-level isolation below: no include/exclude list can ever put it
   // into a replay path.
+  // v3.5.0 — the exclusion list reads live (settings-page edits apply to the
+  // next call without a remount); the include patterns stay boot-fixed.
   const tracked = (toolName) =>
     toolName !== RECOVERY_TOOL_NAME
-    && matchAny(replayIncludePatterns, toolName) && !matchAny(replayExcludePatterns, toolName)
+    && matchAny(replayIncludePatterns, toolName) && !matchAny(liveReplayExcludePatterns(), toolName)
   const isCardTool = (toolName) => matchAny(cardPatterns, toolName)
   const isFingerprintTool = (toolName) => matchAny(fingerprintPatterns, toolName)
   const isDestructiveText = (norm) => destructivePatterns.some(regexp => regexp.test(norm))
@@ -809,9 +906,10 @@ export function apply(ctx, config) {
       && freshnessOk(entry)
 
     // P1a consecutive-chain path — semantics unchanged since v1.0.0.
+    // v3.5.0 — replayAfter / replayMode read live (settings hot update).
     const chainReplay = tracked(exec.name)
-      && count >= replayAfter
-      && modeAllowsReplay(replayMode, exec.name, mutatingPatterns)
+      && count >= liveReplayAfter()
+      && modeAllowsReplay(liveReplayMode(), exec.name, mutatingPatterns)
       && entry !== undefined
       && freshnessOk(entry)
     // Feature F (v2.2.0) — side-effect window fold: a same-signature call on
@@ -1180,7 +1278,7 @@ export function apply(ctx, config) {
     // eviction (priority 2) inside the bounded shard table — no whole-table
     // clear, no timer. Recording is skipped entirely while the fallback is
     // disabled. Pure bookkeeping, never model-visible.
-    if (fallbackEnabled && agent?.session?.id !== undefined) {
+    if (fallbackEnabled && liveFallbackEngaged() && agent?.session?.id !== undefined) {
       recordLoopStep(state, String(agent.session.id), { turn, step })
     }
     if (messages !== undefined && agent !== undefined
@@ -1199,7 +1297,7 @@ export function apply(ctx, config) {
     // two notices in one two-step session). One notice per session view;
     // the [tlg-declaration-notice] marker keeps it restart-safe (re-injected
     // once if history management later removes it).
-    if (declarationLintEnabled && signal?.aborted !== true && Array.isArray(decision.messages)
+    if (liveDeclarationLint() && signal?.aborted !== true && Array.isArray(decision.messages)
       && !decision.messages.some(isDeclarationNoticeMessage)) {
       let noticeSeen = false
       if (session !== null && typeof session === 'object' && typeof session.deriveMessages === 'function') {
@@ -1213,7 +1311,7 @@ export function apply(ctx, config) {
         log('info', 'declaration notice injected (persistent; marker [tlg-declaration-notice])')
       }
     }
-    if (receiptCheck === 'off' || signal?.aborted === true) return decision
+    if (liveReceiptCheck() === 'off' || signal?.aborted === true) return decision
     if (session === null || typeof session !== 'object') return decision
     if (typeof session.snapshotEvents !== 'function') {
       if (!state.receiptSeamReported) {
@@ -1312,6 +1410,7 @@ export function apply(ctx, config) {
   // never allowed to break the stream it watches.
   if (observeEnabled) {
     ctx.on('agent/assistant-stream', ({ agent, frame }) => {
+      if (!liveObserve()) return // v3.5.0: switched off from the settings page
       try {
         observeAssistantStreamFrame(agent, frame, state.streamAttempts, state.lastAttemptByTurn, log)
       } catch (error) {
@@ -1330,8 +1429,9 @@ export function apply(ctx, config) {
   if (declarationLintEnabled) {
     ctx.on('agent/turn-stopping', ({ agent, turn, signal }) => {
       if (signal?.aborted === true) return
+      if (!liveDeclarationLint()) return // v3.5.0: switched off from the settings page
       try {
-        let verdict = lintDeclarationTail(agent, turn, state, { autoNudge: lintAutoNudge }).verdict
+        let verdict = lintDeclarationTail(agent, turn, state, { autoNudge: liveLintAutoNudge() }).verdict
         if (verdict === 'no-stream') {
           // Live finding 2026-12-18: assistant-stream frames may not reach
           // plugin listeners — the lint must NOT depend on the observer.
@@ -1339,7 +1439,7 @@ export function apply(ctx, config) {
           // last assistant message straight from the session.
           const session = agent?.session
           const messages = typeof session?.deriveMessages === 'function' ? session.deriveMessages() : undefined
-          const fallback = lintDeclarationTailFromMessages(agent, Array.isArray(messages) ? messages : undefined, state, { autoNudge: lintAutoNudge })
+          const fallback = lintDeclarationTailFromMessages(agent, Array.isArray(messages) ? messages : undefined, state, { autoNudge: liveLintAutoNudge() })
           if (fallback.verdict !== 'no-stream' && fallback.verdict !== 'not-declaration' && fallback.verdict !== 'has-tool-calls') {
             log('info', `declaration lint: session fallback engaged (observer record missing, turn=${turn})`)
           }
@@ -1395,6 +1495,10 @@ export function apply(ctx, config) {
     ctx.on('agent/turn-stopping', ({ agent, turn, signal }) => {
       if (signal?.aborted === true) return
       try {
+        // v3.5.0 — the mode reads live: switching off from the settings page
+        // stops compliance logging and steering on the next turn boundary.
+        const mode = liveV3Mode()
+        if (mode === 'off') return
         const sid = agent?.session?.id ? String(agent.session.id) : null
         const record = sid ? v3StreamRecords.get(sid) : undefined
         if (!record) return // no wrapped final stream observed; nothing to judge
@@ -1404,7 +1508,7 @@ export function apply(ctx, config) {
         }
         if (record.hadToolCall) return // plans to continue; not a stop candidate
         const tag = agentTag(agent)
-        if (v3Mode === 'shadow') {
+        if (mode === 'shadow') {
           log('info', `v3 shadow: clean stop WITHOUT marker (turn=${turn}; agent=${tag}) — compliance miss recorded`)
           return
         }
@@ -1487,18 +1591,39 @@ export function apply(ctx, config) {
     }
   }
   if (fallbackEnabled) {
-    ctx.on('llm/stream', (options, next) => wrapStreamForFallback(next(), {
-      state,
-      log,
-      isLoopRequest: isAgentLoopRequest(options),
-      sessionId: options?.sessionId ? String(options.sessionId) : null,
-      signal: options?.signal,
-      declaredTools: Array.isArray(options?.tools) ? options.tools.map(tool => tool?.name) : [],
-      maxPerTurn: fallbackMaxPerTurn,
-    }))
+    ctx.on('llm/stream', (options, next) => {
+      // v3.5.0 — the engagement gates read live: TURN_END switched off and/or
+      // the switch switched off stops recording AND injecting from the next
+      // stream on; the per-turn budget reads live too. Turning the switch ON
+      // again at runtime needs the boot registration (see the README note).
+      if (!liveFallbackEngaged()) return next()
+      return wrapStreamForFallback(next(), {
+        state,
+        log,
+        isLoopRequest: isAgentLoopRequest(options),
+        sessionId: options?.sessionId ? String(options.sessionId) : null,
+        signal: options?.signal,
+        declaredTools: Array.isArray(options?.tools) ? options.tools.map(tool => tool?.name) : [],
+        maxPerTurn: liveFallbackMaxPerTurn(),
+      })
+    })
   }
 
-  log('info', `active: replayAfter=${replayAfter} mode=${replayMode} reanchorAfter=${reanchorAfter} destructiveGuard=${destructiveGuard} cardAnswerReplay=${cardAnswerReplay}@${cardAnswerSimilarity} labelMap=${cardLabelMapping}@${cardLabelMapSimilarity} staleWriteHint=${staleWriteHint} readReplay=${readReplayMode}@${readReplayWindowMs} receiptCheck=${receiptCheck}(basis=full-visible-view; operator-side watch; in-context repair removed — v3.2.0 P0) createGuard=${createGuard}@${createGuardSimilarity}@${createGuardWindowMs}ms sideEffect=${sideEffectPolicy}@${sideEffectFoldWindowMs}ms declarationLint=${declarationLintEnabled} autoNudge=${autoNudgeEnabled} observe=${observeEnabled} v3=${v3Mode}@${v3MaxSteers} lintNudge=${lintAutoNudge} fallback=${fallbackEnabled}@${fallbackMaxPerTurn}/turn`)
+  log('info', `active: replayAfter=${replayAfter} mode=${replayMode} reanchorAfter=${reanchorAfter} destructiveGuard=${destructiveGuard} cardAnswerReplay=${cardAnswerReplay}@${cardAnswerSimilarity} labelMap=${cardLabelMapping}@${cardLabelMapSimilarity} staleWriteHint=${staleWriteHint} readReplay=${readReplayMode}@${readReplayWindowMs} receiptCheck=${receiptCheck}(basis=full-visible-view; operator-side watch; in-context repair removed — v3.2.0 P0) createGuard=${createGuard}@${createGuardSimilarity}@${createGuardWindowMs}ms sideEffect=${sideEffectPolicy}@${sideEffectFoldWindowMs}ms declarationLint=${declarationLintEnabled} autoNudge=${autoNudgeEnabled} observe=${observeEnabled} v3=${v3Mode}@${v3MaxSteers} lintNudge=${lintAutoNudge} fallback=${fallbackEnabled}@${fallbackMaxPerTurn}/turn settings=on(volatile) envV3=${v3EnvLocked ? v3Env : 'unset'} envDisable=${process.env.TLG_DISABLE === '1'}`)
+}
+
+/**
+ * v3.5.0 — read one config field that may be a live volatile reference (a
+ * settings-page edit commits into the running references without a remount).
+ * A reference reads through `.get()`; a plain value (offline tests, ordinary
+ * boot rows) passes through; `undefined` yields the fallback either way.
+ */
+function readLive(value, fallback) {
+  if (value !== null && typeof value === 'object' && typeof value.get === 'function') {
+    const current = value.get()
+    return current === undefined ? fallback : current
+  }
+  return value === undefined ? fallback : value
 }
 
 function StringArray(value, fallback) {

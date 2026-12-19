@@ -17,6 +17,7 @@ node tests/c41-pairing-safety.mjs    # C41 配对安全断言组
 node tests/declaration-lint.test.mjs # 宣告尾检查用例
 node tests/session-legality.test.mjs # 会话合法性：真实 vendored DSH 校验/恢复/分叉不变量
 node tests/fallback-continue.test.mjs # 残缺续走：三类残缺判定、回合预算、恢复工具与流式契约
+node tests/settings.test.mjs         # 设置页与开关：volatile 投影面、env 启动级优先、开关热更新、客户端模块注册
 ```
 
 `tests/` 其余脚本为一次性探针（`debug-*.mjs`、`repro_demo.mjs`、`calibration_check.mjs`），不属常规回归。
