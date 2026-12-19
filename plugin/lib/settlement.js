@@ -605,12 +605,11 @@ export function buildSettlementReceipt(prefix, events, options = {}) {
 // compaction replace shadowed it (already excluded) — and a log whose
 // tool/result lacks the marker cannot even be restored. Gaps now age in the
 // operator log only (ESCALATION_AGING_LIMIT), per the sanctioned disable
-// branch of docs/CLEAN-VIEW-ROADMAP.md. If a future node re-opens an
+// documented in docs/CLEAN-VIEW-WATCHDOG.md. If a future node re-opens an
 // in-context repair, the legal write shape is a `tool/result` event appended
 // to the session with the ORIGINAL call's turn/step, message.source.callId
 // === message.toolCallId, surfaceOp 'append' and sourceEventSeqs [callSeq]
-// (the dsh-tools BatchSettlement.commit shape) — probe:
-// nodes/7e66f87e-*/temp/probe-dsh-session-legality.mjs.
+// (the dsh-tools BatchSettlement.commit shape).
 // ---------------------------------------------------------------------------
 
 /**

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * v3.3.0 — incomplete-output fallback continuation: offline invariant suite.
+ * v3.4.0 — incomplete-output fallback continuation: offline invariant suite.
  *
  * The seams are driven exactly as DSH drives them: `agent/pre-step` first
  * (the loop position record), then the `llm/stream` waterfall with a REAL
@@ -13,7 +13,7 @@
  *
  * Run: node tests/fallback-continue.test.mjs   (exit 0 = all green)
  *
- * Pins (docs/CLEAN-VIEW-ROADMAP.md 第三解 + node spec):
+ * Pins (docs/CLEAN-VIEW-WATCHDOG.md 残缺续走（第三解） + node spec):
  *   1. the three incomplete classes trigger exactly once per step; healthy,
  *      marker-compliant, real-tool-call, cancel, and DSH-retry streams never
  *      trigger;
@@ -30,10 +30,20 @@
  *      appended after them, and tool name / call-id prefix / result marker /
  *      operator log are all identifiable;
  *   6. the v3 marker stripper composes with this wrapper unchanged;
- *   7. the size-cap housekeeping keeps THIS request's live keys: past the
- *      caps the stale history is dropped, but the live turn's count and the
- *      live step's dedupe entry survive — overflow cleanup never re-opens
- *      the per-turn budget nor un-dedupes an already-judged step.
+ *   7. the per-session state is ONE bounded shard table (MAX_FALLBACK_
+ *      SESSIONS, LRU-by-touch): a new turn drops the old turn's budget and
+ *      judged steps immediately; eviction before a new registration never
+ *      touches the live request session or another session's shard; no
+ *      whole-table clear, no TTL sweep, no timer (node spec §3);
+ *   8. the premise interlock (node spec §1): TURN_END off, section
+ *      registration failure, or stripper install failure each disable the
+ *      fallback ENTIRELY (no recovery tool, no injection) with one operator
+ *      log naming the missing premise; a normal stop reply keeps no residual
+ *      completion marker while the protocol is off;
+ *   9. the guard isolation (node spec §2): user include/exclude overrides
+ *      cannot pull the recovery tool into any tool-name-filtered guard —
+ *      consecutive incomplete steps each run the REAL body and return the
+ *      fixed protocol text without any replay prefix.
  */
 
 import {
@@ -60,14 +70,32 @@ import {
   RECOVERY_CALL_ID_PREFIX,
   RECOVERY_RESULT_MARKER,
   RECOVERY_TOOL_DESCRIPTION,
+  V3_TURN_END_MARKER,
+  MAX_FALLBACK_SESSIONS,
   buildRecoveryToolDefinition,
   judgeStepClosure,
+  recordLoopStep,
+  recoveryProtocolText,
   synthesizeRecoveryCall,
+  touchFallbackSession,
   wrapStreamForFallback,
   createGuardState,
 } from '../plugin/index.js'
 
 const SID = 'sess-fallback'
+
+/**
+ * stubCtx + a systemPrompt stand-in whose section() succeeds: the TURN_END
+ * protocol premises hold, so the fallback keeps registering (the interlock).
+ * A bare stubCtx (no systemPrompt service) is exactly the "section
+ * unavailable" negative case and stays in use in F11/F12.
+ */
+function guardCtx(config = {}) {
+  const ctx = stubCtx()
+  ctx.systemPrompt = { sections: [], section(def) { this.sections.push(def) } }
+  guard.apply(ctx, config)
+  return ctx
+}
 
 /** A REAL loop-marked request like dsh-agent-loop's buildRequest produces. */
 function loopRequest({ sessionId = SID, tools = [RECOVERY_TOOL_NAME, 'read'], signal } = {}) {
@@ -129,8 +157,7 @@ const isSyntheticBlock = (chunk) => chunk?.type === 'block-end' && chunk.block?.
 
 section('F1: incomplete closures judged (three classes, one injection each)')
 {
-  const ctx = stubCtx()
-  guard.apply(ctx, {})
+  const ctx = guardCtx()
   // Each case gets its own turn: the per-turn budget must never silence a
   // class demonstration.
 
@@ -191,8 +218,7 @@ section('F1: incomplete closures judged (three classes, one injection each)')
 
 section('F2: healthy shapes never trigger')
 {
-  const ctx = stubCtx()
-  guard.apply(ctx, {})
+  const ctx = guardCtx()
   const cases = [
     ['marker-compliant stop', record => record, [text(0, 'All done.'), textEnd(0, 'All done.\n<<<TURN_END>>>'), stop()]],
     ['real tool call, no marker', record => record, [...realToolCall(0, 'call-real-1'), stop()]],
@@ -240,8 +266,7 @@ section('F2: healthy shapes never trigger')
 
 section('F3: fallback budget counts injections only and errors the turn when exhausted')
 {
-  const ctx = stubCtx()
-  guard.apply(ctx, {})
+  const ctx = guardCtx()
   const incomplete = [text(0, 'still going'), stop()]
   const healthyCall = [...realToolCall(0, 'call-biz'), stop()]
 
@@ -277,8 +302,7 @@ section('F3: fallback budget counts injections only and errors the turn when exh
 
 section('F4: budget bound is configurable; one injection per step')
 {
-  const ctx = stubCtx()
-  guard.apply(ctx, { fallbackMaxPerTurn: 1 })
+  const ctx = guardCtx({ fallbackMaxPerTurn: 1 })
   const incomplete = [text(0, 'go'), stop()]
   await recordStep(ctx, { turn: 1, step: 1 })
   await runFallback(ctx, loopRequest(), incomplete)
@@ -287,16 +311,14 @@ section('F4: budget bound is configurable; one injection per step')
   check('fallbackMaxPerTurn=1: the second incomplete step ends the turn with the error',
     second.error instanceof Error && second.error.message.includes('fallback budget'))
 
-  const ctx2 = stubCtx()
-  guard.apply(ctx2, {})
+  const ctx2 = guardCtx()
   await recordStep(ctx2, { sessionId: SID, turn: 3, step: 4 })
   const first = await runFallback(ctx2, loopRequest(), incomplete)
   const again = await runFallback(ctx2, loopRequest(), incomplete)
   check('same step streamed twice: at most one injection (per-step dedupe)',
     first.out.length === incomplete.length + 3 && again.out.length === incomplete.length && again.error === undefined)
 
-  const ctx3 = stubCtx()
-  guard.apply(ctx3, {})
+  const ctx3 = guardCtx()
   const unpositioned = await runFallback(ctx3, loopRequest(), incomplete)
   check('no loop step context recorded (pre-step never ran): skip + operator warn, stream untouched',
     unpositioned.out.length === incomplete.length
@@ -309,8 +331,7 @@ section('F4: budget bound is configurable; one injection per step')
 
 section('F5: recovery tool definition, policy pipeline, and protocol text')
 {
-  const ctx = stubCtx()
-  guard.apply(ctx, {})
+  const ctx = guardCtx()
   const registered = ctx.tools.registered.filter(def => def.name === RECOVERY_TOOL_NAME)
   check('recovery tool registered exactly once with a neutral description',
     registered.length === 1 && registered[0].description === RECOVERY_TOOL_DESCRIPTION)
@@ -363,8 +384,7 @@ section('F5: recovery tool definition, policy pipeline, and protocol text')
 
 section('F6: synthetic chunks pass the real BlockAssembler and the durable stream validation')
 {
-  const ctx = stubCtx()
-  guard.apply(ctx, {})
+  const ctx = guardCtx()
   await recordStep(ctx, { turn: 2, step: 1 })
   const original = [{ type: 'block-start', index: 0, blockType: 'text' }, text(0, 'Working on it…'), textEnd(0, 'Working on it…'), usage(), stop()]
   const run = await runFallback(ctx, loopRequest(), original)
@@ -414,8 +434,7 @@ section('F6: synthetic chunks pass the real BlockAssembler and the durable strea
 
 section('F7: v3 stripper wraps the fallback wrapper; both behaviors intact')
 {
-  const ctx = stubCtx()
-  guard.apply(ctx, {})
+  const ctx = guardCtx()
   const listeners = ctx.listeners.get('llm/stream') ?? []
   check('registration order: v3 stripper first (outermost), fallback wrapper last (innermost)',
     listeners.length === 2)
@@ -458,8 +477,7 @@ section('F7: v3 stripper wraps the fallback wrapper; both behaviors intact')
 
 section('F8: feature switch and synthesis purity')
 {
-  const ctx = stubCtx()
-  guard.apply(ctx, { fallbackContinue: false })
+  const ctx = guardCtx({ fallbackContinue: false })
   check('fallbackContinue=false: no recovery tool registered, no wrapper listener',
     ctx.tools.registered.some(def => def.name === RECOVERY_TOOL_NAME) === false
     && (ctx.listeners.get('llm/stream') ?? []).length === 1)
@@ -490,88 +508,82 @@ section('F8: feature switch and synthesis purity')
 }
 
 // ---------------------------------------------------------------------------
-// 7. Size-cap housekeeping — cleanup must keep the live turn/step keys.
+// 7. Bounded per-session state — LRU eviction never resets a live shard.
 // ---------------------------------------------------------------------------
 
-section('F9: overflow cleanup keeps the live keys (budget and dedupe survive)')
+section('F9: bounded session table — churn keeps budgets, dedupe, and other shards')
 {
-  // Direct env drives (F8 style): the plugin's private state is replaced by a
-  // createGuardState() instance pre-filled past the caps with stale history
-  // plus the live keys, exactly the long-lived-process shape that broke the
-  // blind clear(). The stale fills use turn/step keys a real session would
-  // have accumulated.
+  // Direct env drives (F8 style): a createGuardState() instance whose shard
+  // table is filled exactly as the agent/pre-step seam fills it
+  // (recordLoopStep — turn-boundary reset and LRU eviction inside), plus the
+  // live session pinned before the wrapper runs. The stale fills are real
+  // per-session shards a long-lived process would have accumulated.
   const incomplete = [text(0, 'still incomplete'), stop()]
-  // Pin the loop position exactly as the agent/pre-step seam does, then hand
-  // the wrapper a direct env (F8 style): the plugin's private state is a
-  // createGuardState() instance pre-filled past the caps with stale history
-  // plus the live keys — the long-lived-process shape that broke the blind
-  // clear().
-  const directEnv = (state, logs, { turn, step }) => {
-    state.loopSteps.set(SID, { turn, step })
+  const directEnv = (state, logs, { sessionId = SID, turn, step }) => {
+    recordLoopStep(state, sessionId, { turn, step })
     return {
       state,
       log: (level, line) => logs.push(`${level}: ${line}`),
       isLoopRequest: true,
-      sessionId: SID,
+      sessionId,
       signal: undefined,
       declaredTools: [RECOVERY_TOOL_NAME],
       maxPerTurn: 3,
     }
   }
+  const stream = () => (async function* inner() {
+    for (const chunk of incomplete) yield chunk
+  })()
+  const junkSessions = (state, count) => {
+    for (let i = 0; i < count; i += 1) recordLoopStep(state, `sess-old-${i}`, { turn: i, step: 1 })
+  }
 
-  // A — counts overflow: the live turn already burned its budget (3/3); a
-  // blind clear() would reset it and inject a 4th time.
+  // A — the live turn's spent budget (3/3) survives table churn: no
+  // eviction or housekeeping may re-open it (a blind clear() shape would
+  // inject a 4th time).
   {
     const state = createGuardState()
-    const liveTurnKey = `${SID}@1000`
-    state.fallbackCounts.set(liveTurnKey, 3)
-    for (let i = 0; i < 600; i += 1) state.fallbackCounts.set(`sess-old-${i}@${i}`, 1)
-    for (let i = 0; i < 1100; i += 1) state.fallbackSteps.add(`sess-old-${i}@${i}@1`)
+    junkSessions(state, MAX_FALLBACK_SESSIONS) // table at cap before the live session
     const logs = []
-    const run = await drain(wrapStreamForFallback((async function* inner() {
-      for (const chunk of incomplete) yield chunk
-    })(), directEnv(state, logs, { turn: 1000, step: 4 })))
-    check('counts overflow: the live turn\'s spent budget survives cleanup — the 4th step ends the turn with the error, no 4th injection',
+    for (let stepNo = 1; stepNo <= 3; stepNo += 1) {
+      await drain(wrapStreamForFallback(stream(), directEnv(state, logs, { turn: 1000, step: stepNo })))
+    }
+    check('three incomplete steps burned the live turn budget to 3/3',
+      logs.filter(line => line.includes('fallback: injected') && line.includes('(3/3 this turn')).length === 1)
+    for (let i = 0; i < 50; i += 1) recordLoopStep(state, `churn-${i}`, { turn: i, step: 1 }) // eviction pressure
+    const run = await drain(wrapStreamForFallback(stream(), directEnv(state, logs, { turn: 1000, step: 4 })))
+    check('after churn the 4th incomplete step still errors — the spent budget was never reset (no whole-table clear exists)',
       run.error instanceof Error && run.error.message.includes('fallback budget')
-      && run.out.length === incomplete.length
-      && state.fallbackCounts.get(liveTurnKey) === 3)
-    check('counts overflow: cleanup actually shrank the map to the live entries',
-      state.fallbackCounts.size === 1)
+      && run.out.length === incomplete.length)
+    check('churn kept the live session and the bounded cap (eviction touched only least-recently-touched junk)',
+      state.fallbackSessions.has(SID) && state.fallbackSessions.size === MAX_FALLBACK_SESSIONS)
   }
 
-  // B — steps overflow: this step was already injected once; a blind clear()
-  // would un-dedupe it and inject a second time.
+  // B — this step was already injected once; churn must not un-dedupe it.
   {
     const state = createGuardState()
-    const liveStepKey = `${SID}@7@2`
-    state.fallbackSteps.add(liveStepKey)
-    for (let i = 0; i < 1100; i += 1) state.fallbackSteps.add(`sess-old-${i}@9@${i}`)
+    junkSessions(state, MAX_FALLBACK_SESSIONS)
     const logs = []
-    const run = await drain(wrapStreamForFallback((async function* inner() {
-      for (const chunk of incomplete) yield chunk
-    })(), directEnv(state, logs, { turn: 7, step: 2 })))
-    check('steps overflow: the already-judged live step stays deduped — no second injection',
-      run.error === undefined && run.out.length === incomplete.length
-      && run.out.every((chunk, at) => JSON.stringify(chunk) === JSON.stringify(incomplete[at])))
-    check('steps overflow: cleanup shrank the set to the live step',
-      state.fallbackSteps.size === 1 && state.fallbackSteps.has(liveStepKey))
+    const first = await drain(wrapStreamForFallback(stream(), directEnv(state, logs, { turn: 7, step: 2 })))
+    const again = await drain(wrapStreamForFallback(stream(), directEnv(state, logs, { turn: 7, step: 2 })))
+    check('full table: the same step streamed twice stays deduped — one injection total',
+      first.error === undefined && first.out.length === incomplete.length + 3
+      && again.error === undefined && again.out.length === incomplete.length
+      && again.out.every((chunk, at) => JSON.stringify(chunk) === JSON.stringify(incomplete[at])))
   }
 
-  // C — housekeeping must not block a fresh injection: over-cap state with a
-  // brand-new turn/step still injects, and the containers end bounded.
+  // C — a brand-new session over a FULL table still injects: eviction only
+  // makes room, it never suppresses a legitimate first injection.
   {
     const state = createGuardState()
-    for (let i = 0; i < 600; i += 1) state.fallbackCounts.set(`sess-old-${i}@${i}`, 1)
-    for (let i = 0; i < 1100; i += 1) state.fallbackSteps.add(`sess-old-${i}@9@${i}`)
+    junkSessions(state, MAX_FALLBACK_SESSIONS)
     const logs = []
-    const run = await drain(wrapStreamForFallback((async function* inner() {
-      for (const chunk of incomplete) yield chunk
-    })(), directEnv(state, logs, { turn: 42, step: 1 })))
-    check('overflow with a fresh turn/step: injection still happens once (cleanup never suppresses a legitimate first injection)',
+    const run = await drain(wrapStreamForFallback(stream(), directEnv(state, logs, { turn: 42, step: 1 })))
+    check('full table: injection still happens once (eviction never suppresses a legitimate first injection)',
       run.error === undefined && run.out.slice(incomplete.length).filter(isSyntheticBlock).length === 1)
-    check('overflow with a fresh turn/step: both containers end bounded at the live entries',
-      state.fallbackCounts.size === 1 && state.fallbackSteps.size === 1
-      && state.fallbackCounts.get(`${SID}@42`) === 1)
+    check('full table: the shard table stays bounded at the constant after the insert',
+      state.fallbackSessions.size === MAX_FALLBACK_SESSIONS
+      && state.fallbackSessions.get(SID)?.injections === 1)
   }
 }
 
@@ -592,6 +604,7 @@ section('F10: operator audit reaches the guard file sink (logger-less and logger
   process.env.HOME = tmp
   const bare = stubCtx()
   delete bare.logger // headless 形态：宿主不提供 logger（或无 exporter 等价不可达）
+  bare.systemPrompt = { sections: [], section() {} }
   guard.apply(bare, {})
   const sinkFile = join(tmp, '.dsh', 'logs', 'tool-ledger-guard.log')
   await recordStep(bare, { turn: 1, step: 1 })
@@ -611,6 +624,7 @@ section('F10: operator audit reaches the guard file sink (logger-less and logger
 
   // 有 logger 的宿主：文件兜底是"always-on"审计副本，host 通道照常并行。
   const hosted = stubCtx()
+  hosted.systemPrompt = { sections: [], section() {} }
   guard.apply(hosted, {})
   const beforeInjected = records.filter(rec => rec.message.includes('fallback: injected')).length
   await recordStep(hosted, { turn: 2, step: 1 })
@@ -622,6 +636,193 @@ section('F10: operator audit reaches the guard file sink (logger-less and logger
   process.env.USERPROFILE = prevUserProfile
   process.env.HOME = prevHome
   rmSync(tmp, { recursive: true, force: true })
+}
+
+// ---------------------------------------------------------------------------
+// 9. Node spec §4 regressions — interlock, isolation, and the session table.
+// ---------------------------------------------------------------------------
+
+section('F11: v3 off — no continuation at all, no residual marker on a normal stop')
+{
+  const ctx = stubCtx() // no systemPrompt service; v3 off does not even try it
+  guard.apply(ctx, { v3Mode: 'off' })
+  check('v3 off: no recovery tool registered, only the marker stripper listens on llm/stream, no v3 steer seam',
+    ctx.tools.registered.some(def => def.name === RECOVERY_TOOL_NAME) === false
+    && (ctx.listeners.get('llm/stream') ?? []).length === 1
+    && (ctx.listeners.get('agent/turn-stopping') ?? []).length === 1) // the declaration lint only
+  check('v3 off: exactly one operator log names the unmet premise (v3Mode=off)',
+    ctx.logs.filter(line => line.includes('fallback continuation disabled') && line.includes('v3Mode=off')).length === 1)
+  // A normal no-tool stop through the ONLY listener (the stripper): the
+  // reply must keep no residual completion marker and nothing may inject.
+  const stripper = ctx.listeners.get('llm/stream')[0]
+  const marked = [text(0, 'All done.\n<<<TURN_END>>>'), textEnd(0, 'All done.\n<<<TURN_END>>>'), stop()]
+  const r = await drain(stripper(loopRequest(), async function* inner() {
+    for (const chunk of marked) yield chunk
+  }))
+  check('v3 off: a normal stop reply carries no residual completion marker and no injection',
+    r.error === undefined
+    && r.out.every(chunk => !JSON.stringify(chunk).includes(V3_TURN_END_MARKER))
+    && r.out.filter(isSyntheticBlock).length === 0)
+  check('v3 off: no fallback log line at all (injection machinery absent)',
+    ctx.logs.every(line => !line.includes('fallback: injected')))
+}
+
+section('F12: section or stripper registration failure — continuation not enabled')
+{
+  // (a) the section service is unavailable (stubCtx carries no systemPrompt)
+  const noSp = stubCtx()
+  guard.apply(noSp, {})
+  check('section unavailable: no recovery tool, stripper still installed, one premise log',
+    noSp.tools.registered.some(def => def.name === RECOVERY_TOOL_NAME) === false
+    && (noSp.listeners.get('llm/stream') ?? []).length === 1
+    && noSp.logs.some(line => line.includes('fallback continuation disabled') && line.includes('section=unavailable')))
+
+  // (b) the llm/stream install itself fails (waterfall registration throws)
+  const broken = stubCtx()
+  broken.systemPrompt = { sections: [], section() {} }
+  const realOn = broken.on.bind(broken)
+  broken.on = (event, handler) => {
+    if (event === 'llm/stream') throw new Error('waterfall registration unavailable')
+    realOn(event, handler)
+  }
+  guard.apply(broken, {})
+  check('stripper install failure: no recovery tool, NO llm/stream listener, one premise log',
+    broken.tools.registered.some(def => def.name === RECOVERY_TOOL_NAME) === false
+    && (broken.listeners.get('llm/stream') ?? []).length === 0
+    && broken.logs.some(line => line.includes('fallback continuation disabled') && line.includes('stripper=unavailable')))
+}
+
+section('F13: user list overrides cannot pull the recovery tool into any guard')
+{
+  // The user explicitly names the recovery tool in EVERY tool-name filter
+  // and empties the replay exclusion list: the guards must still never
+  // engage, and consecutive incompletes each get a real recovery call.
+  const ctx = guardCtx({
+    replayInclude: ['turn_continue', '*'],
+    replayExclude: [],
+    fingerprintTools: ['turn_continue'],
+    readReplayTools: ['turn_continue'],
+    sideEffectTools: ['turn_continue'],
+  })
+  const incomplete = [text(0, 'incomplete again'), stop()]
+  await recordStep(ctx, { turn: 11, step: 1 })
+  const r1 = await runFallback(ctx, loopRequest(), incomplete)
+  await recordStep(ctx, { turn: 11, step: 2 })
+  const r2 = await runFallback(ctx, loopRequest(), incomplete)
+  check('two consecutive incomplete steps: each injects its own recovery call (2/3 budget intact)',
+    r1.error === undefined && r2.error === undefined
+    && r1.out.slice(incomplete.length).filter(isSyntheticBlock).length === 1
+    && r2.out.slice(incomplete.length).filter(isSyntheticBlock).length === 1
+    && ctx.logs.filter(line => line.includes('fallback: injected') && line.includes('turn=11')).length === 2)
+
+  // Each synthesized call, when DSH executes it, runs the BODY and renders
+  // exactly the fixed protocol text — no replay banner, no fingerprint, no
+  // fold prefix. Both calls carry the SAME arguments ({}, exactly the shape
+  // synthesizeRecoveryCall emits via argumentsDelta: '{}'): same-signature
+  // replay and side-effect fold key on the arguments, so the second identical
+  // call in the same turn is the discriminating case — an old build that lets
+  // any guard engage fails here (body executes once, banner appears).
+  const def = ctx.tools.registered.find(entry => entry.name === RECOVERY_TOOL_NAME)
+  const pipeline = new MiniPipeline(ctx, new Map([[RECOVERY_TOOL_NAME, def]]))
+  const expected = `${RECOVERY_RESULT_MARKER} ${recoveryProtocolText()}`
+  const bodyText = (result) => result.content.map(block => block?.text).join('\n')
+  const p1 = await pipeline.run({ callId: 'fb-iso-1', name: RECOVERY_TOOL_NAME, arguments: {}, agent: testAgent })
+  check('recovery call #1: body executes, model-visible text is exactly the fixed protocol (no replay prefix)',
+    pipeline.bodyCount(RECOVERY_TOOL_NAME) === 1 && p1.isError === false && bodyText(p1) === expected)
+  const p2 = await pipeline.run({ callId: 'fb-iso-2', name: RECOVERY_TOOL_NAME, arguments: {}, agent: testAgent })
+  check('recovery call #2 (same turn, SAME signature {}): body executes AGAIN, same fixed protocol text',
+    pipeline.bodyCount(RECOVERY_TOOL_NAME) === 2 && p2.isError === false && bodyText(p2) === expected)
+  check('no guard engaged: no replay/fold/stamp log lines for the recovery tool',
+    ctx.logs.every(line => !line.includes(`replay ${RECOVERY_TOOL_NAME}`)
+      && !line.includes('replay result stamped')
+      && !line.includes('side-effect fold')))
+}
+
+section('F14: capacity eviction is LRU-by-touch and spares the live request session')
+{
+  const state = createGuardState()
+  for (let i = 0; i < MAX_FALLBACK_SESSIONS - 1; i += 1) {
+    recordLoopStep(state, `sess-old-${i}`, { turn: 1, step: 1 })
+  }
+  recordLoopStep(state, 'sess-refreshed', { turn: 1, step: 2 }) // touch refresh: becomes recent
+  const refreshed = state.fallbackSessions.get('sess-refreshed')
+  refreshed.injections = 2 // real spent budget that eviction must preserve
+  refreshed.judgedSteps.add(1)
+  recordLoopStep(state, 'sess-live', { turn: 9, step: 1 }) // the live request's session, at a full table
+  check('over-cap insert: the table stays bounded at the constant',
+    state.fallbackSessions.size === MAX_FALLBACK_SESSIONS)
+  check('the least-recently-touched session was evicted; the refreshed one survived with its budget and judged steps',
+    !state.fallbackSessions.has('sess-old-0')
+    && state.fallbackSessions.has('sess-refreshed')
+    && state.fallbackSessions.get('sess-refreshed').injections === 2
+    && state.fallbackSessions.get('sess-refreshed').judgedSteps.has(1))
+  check('the current request session registered intact (never its own eviction victim)',
+    state.fallbackSessions.has('sess-live')
+    && state.fallbackSessions.get('sess-live').turn === 9
+    && state.fallbackSessions.get('sess-live').injections === 0)
+  const logs = []
+  const run = await drain(wrapStreamForFallback((async function* inner() {
+    yield text(0, 'go'); yield stop()
+  })(), {
+    state,
+    log: (level, line) => logs.push(`${level}: ${line}`),
+    isLoopRequest: true,
+    sessionId: 'sess-live',
+    signal: undefined,
+    declaredTools: [RECOVERY_TOOL_NAME],
+    maxPerTurn: 3,
+  }))
+  check('the live session injects over the full table (one synthetic call, fresh budget)',
+    run.error === undefined
+    && run.out.filter(isSyntheticBlock).length === 1
+    && logs.some(line => line.includes('fallback: injected') && line.includes('(1/3 this turn')))
+}
+
+section('F15: a new turn resets only that session; other sessions are untouched')
+{
+  const state = createGuardState()
+  recordLoopStep(state, 'sessA', { turn: 1, step: 1 })
+  recordLoopStep(state, 'sessB', { turn: 5, step: 2 })
+  const shardA = state.fallbackSessions.get('sessA')
+  const shardB = state.fallbackSessions.get('sessB')
+  shardA.injections = 2 // near-exhausted old turn
+  shardA.judgedSteps.add(1)
+  recordLoopStep(state, 'sessA', { turn: 2, step: 1 }) // turn boundary for A only
+  check('turn boundary: the old turn\'s injection count and judged steps dropped immediately',
+    shardA.injections === 0 && shardA.judgedSteps.size === 0 && shardA.turn === 2 && shardA.step === 1)
+  check('cross-session: B\'s shard untouched by A\'s turn switch',
+    shardB.turn === 5 && shardB.step === 2 && shardB.injections === 0 && shardB.judgedSteps.size === 0)
+  const logs = []
+  const env = (sessionId) => ({
+    state,
+    log: (level, line) => logs.push(`${level}: ${line}`),
+    isLoopRequest: true,
+    sessionId,
+    signal: undefined,
+    declaredTools: [RECOVERY_TOOL_NAME],
+    maxPerTurn: 3,
+  })
+  const incomplete = [text(0, 'post-reset'), stop()]
+  const stream = () => (async function* inner() {
+    for (const chunk of incomplete) yield chunk
+  })()
+  const rA = await drain(wrapStreamForFallback(stream(), env('sessA')))
+  const rB1 = await drain(wrapStreamForFallback(stream(), env('sessB')))
+  recordLoopStep(state, 'sessB', { turn: 5, step: 3 }) // B advances its own step
+  const rB2 = await drain(wrapStreamForFallback(stream(), env('sessB')))
+  check('A injects fresh after the reset (1/3); B counts its own injections (2/3)',
+    rA.error === undefined && rA.out.filter(isSyntheticBlock).length === 1
+    && rB1.error === undefined && rB1.out.filter(isSyntheticBlock).length === 1
+    && rB2.error === undefined && rB2.out.filter(isSyntheticBlock).length === 1
+    && logs.some(line => line.includes('tlg-continue-2-1-1') && line.includes('(1/3 this turn'))
+    && logs.some(line => line.includes('tlg-continue-5-3-2') && line.includes('(2/3 this turn')))
+  check('every state update keeps one bounded table with no timer-based or whole-table reset',
+    state.fallbackSessions.size === 2
+    && typeof MAX_FALLBACK_SESSIONS === 'number' && MAX_FALLBACK_SESSIONS === 512)
+  // Touch order is refreshed by an explicit touch too (Map insertion order).
+  touchFallbackSession(state, 'sessA')
+  check('touch order: an explicit touch moves the session to the LRU back',
+    state.fallbackSessions.keys().next().value === 'sessB')
 }
 
 // midPointExit exits 1 with the failure list when anything above failed;

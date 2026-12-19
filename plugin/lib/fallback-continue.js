@@ -1,7 +1,7 @@
 /**
- * v3.3.0 — incomplete-output fallback continuation (第三解, the compat hack).
+ * v3.4.0 — incomplete-output fallback continuation (第三解, the compat hack).
  *
- * docs/CLEAN-VIEW-ROADMAP.md: when a model step closes with a CLEARLY
+ * docs/CLEAN-VIEW-WATCHDOG.md: when a model step closes with a CLEARLY
  * incomplete output, the plugin synthesizes ONE model tool call into the
  * output stream BEFORE DSH commits the assistant message. DSH executes it as
  * a real model action and feeds the fixed protocol result back — the neutral
@@ -38,6 +38,29 @@
  * through DSH's own error path (`agent/error` + `turn/end` reason error) —
  * operator-visible, model untouched, no fourth prompt, no failure narrative.
  *
+ * State (v3.4.0) — per-session shards in ONE bounded table (`fallbackSessions`
+ * in guard-state): each shard holds the latest step position, the current
+ * turn's injection count, the current turn's judged-step set, and its LRU
+ * touch order (Map insertion order). Priority 1, turn boundary: entering a new
+ * turn drops that session's old-turn injection count and judged steps
+ * IMMEDIATELY — old-turn state is never kept or counted again. Priority 2,
+ * capacity: the table is capped at MAX_FALLBACK_SESSIONS; eviction runs ONLY
+ * before a new session registration, least-recently-touched first, one shard
+ * at a time, and never touches the session of the request being processed.
+ * No TTL sweep, no timer, no whole-table clear; a turn reset or an eviction
+ * never alters any other session's shard.
+ *
+ * Switching and isolation (v3.4.0, wired in index.js) — the fallback runs
+ * only while the TURN_END protocol is fully in force (mode non-off + the
+ * protocol section registered + the marker stripper installed) AND the
+ * fallback switch is on; any unmet premise disables it ENTIRELY (no recovery
+ * tool registration, no injection) with one operator log line. The recovery
+ * tool is the plugin's own protocol channel and is hard-isolated from every
+ * tool-name-filtered guard (same-signature replay, read-class window,
+ * side-effect fold, fingerprint): even a user list that includes it never
+ * intercepts it, and a second recovery call in one turn executes the body
+ * again and returns the same fixed protocol text — never a replay banner.
+ *
  * Streaming contract: the synthetic call is emitted as a closed block
  * (block-start → tool-call-delta → block-end) at a fresh block index, after
  * every original chunk. Class 3 additionally appends a corrective
@@ -59,6 +82,57 @@ export const RECOVERY_CALL_ID_PREFIX = 'tlg-continue-'
 
 /** Short marker that opens the recovery tool's model-visible result text. */
 export const RECOVERY_RESULT_MARKER = '[tlg-continue-turn]'
+
+/**
+ * The per-session fallback state table's hard cap (one constant, one place).
+ * Eviction is LRU-by-last-touch and happens only before a new registration.
+ */
+export const MAX_FALLBACK_SESSIONS = 512
+
+/**
+ * Refresh a session's LRU touch order (Map insertion order IS the touch
+ * order). Every state update for a session goes through here: a new step
+ * position and a judged continuation stream both count as touches.
+ */
+export function touchFallbackSession(state, sessionId) {
+  const sessions = state?.fallbackSessions
+  const shard = sessions?.get(sessionId)
+  if (shard === undefined) return
+  sessions.delete(sessionId)
+  sessions.set(sessionId, shard)
+}
+
+/**
+ * Record the loop position of a session's step whose request is about to
+ * stream (the agent/pre-step seam). Turn boundary first: a different turn
+ * resets the shard's injection count and judged steps on the spot. Capacity
+ * second: BEFORE a brand-new registration, evict least-recently-touched
+ * sessions one by one until the insert fits — the session being inserted
+ * belongs to the request being processed, so it can never be its own
+ * eviction victim, and no other session's shard contents are altered.
+ */
+export function recordLoopStep(state, sessionId, { turn, step }) {
+  const sessions = state?.fallbackSessions
+  if (sessions === undefined || sessionId === undefined || sessionId === null) return
+  const existing = sessions.get(sessionId)
+  if (existing !== undefined) {
+    if (existing.turn !== turn) {
+      existing.injections = 0
+      existing.judgedSteps.clear() // old-turn judged steps die with the turn
+    }
+    existing.turn = turn
+    existing.step = step
+    sessions.delete(sessionId)
+    sessions.set(sessionId, existing) // refresh touch order
+    return
+  }
+  while (sessions.size >= MAX_FALLBACK_SESSIONS) {
+    const oldest = sessions.keys().next().value
+    if (oldest === undefined) break
+    sessions.delete(oldest)
+  }
+  sessions.set(sessionId, { turn, step, injections: 0, judgedSteps: new Set() })
+}
 
 /**
  * Neutral description for the request declarations. Pure protocol: what the
@@ -178,8 +252,8 @@ export function synthesizeRecoveryCall({ blockIndex, callId, correctiveFinish = 
  *                    must be one of them before any injection).
  *   maxPerTurn     — injection budget per turn (default 3).
  *   log            — the guard's operator logger (never model-facing).
- *   state          — guard state holding loopSteps / fallbackCounts /
- *                    fallbackSteps.
+ *   state          — guard state holding the fallbackSessions shard table
+ *                    (written by the pre-step seam via recordLoopStep).
  */
 export async function* wrapStreamForFallback(inner, env) {
   const { state, log } = env
@@ -231,9 +305,11 @@ export async function* wrapStreamForFallback(inner, env) {
       endMarker: [...textByIndex.values()].some(text => text.includes(V3_TURN_END_MARKER)),
     })
     if (verdict === undefined) return
-    // Turn/step position recorded by the pre-step seam for THIS session.
-    const stepCtx = state.loopSteps.get(env.sessionId)
-    if (stepCtx === undefined) {
+    // The per-session shard recorded by the pre-step seam for THIS session:
+    // latest step position, this turn's injection count, this turn's judged
+    // steps. No shard ⇒ the pre-step never pinned a position ⇒ skip.
+    const shard = state?.fallbackSessions?.get(env.sessionId)
+    if (shard === undefined) {
       log('warn', 'fallback skipped: no loop step context recorded for this request (operator-only; model context untouched)')
       return
     }
@@ -241,39 +317,25 @@ export async function* wrapStreamForFallback(inner, env) {
       log('warn', 'fallback skipped: recovery tool absent from this request\'s tool declarations (operator-only)')
       return
     }
-    // Housekeeping — both containers grow by one entry per judged turn/step in
-    // a long-lived process. Past the caps, drop the stale history but keep
-    // THIS request's live keys: a blind clear() would wipe the current turn's
-    // count (re-opening up to maxPerTurn extra injections in one turn) and
-    // un-dedupe an already-judged step. Value read first, clear, backfill.
-    const turnKey = `${env.sessionId}@${stepCtx.turn}`
-    const stepKey = `${env.sessionId}@${stepCtx.turn}@${stepCtx.step}`
-    if (state.fallbackSteps.size > 1024) {
-      const liveStepJudged = state.fallbackSteps.has(stepKey)
-      state.fallbackSteps.clear()
-      if (liveStepJudged) state.fallbackSteps.add(stepKey)
-    }
-    if (state.fallbackSteps.has(stepKey)) return // at most one injection per step
-    if (state.fallbackCounts.size > 512) {
-      const liveTurnCount = state.fallbackCounts.get(turnKey) ?? 0
-      state.fallbackCounts.clear()
-      if (liveTurnCount > 0) state.fallbackCounts.set(turnKey, liveTurnCount)
-    }
-    const used = state.fallbackCounts.get(turnKey) ?? 0
+    // Judging a continuation stream is a touch: refresh the LRU order before
+    // any per-shard decision.
+    touchFallbackSession(state, env.sessionId)
+    if (shard.judgedSteps.has(shard.step)) return // at most one injection per step
+    const used = shard.injections
     if (used >= env.maxPerTurn) {
       // Budget exhausted: stop injecting, end the turn through DSH's error
       // path. Throwing after the original chunks streamed keeps them in the
       // durable assistant/attempt record and surfaces `agent/error` +
       // `turn/end { kind: 'error' }` to the operator — no fourth prompt, no
       // model-facing failure narrative.
-      state.fallbackSteps.add(stepKey)
-      log('warn', `fallback budget exhausted (${used}/${env.maxPerTurn} injections this turn, turn=${stepCtx.turn}) — ending the turn with an error for the operator; no further injection`)
-      throw new Error(`[tool-ledger-guard] turn ended by fallback budget: ${used} consecutive incomplete steps this turn received the continuation protocol and still closed without a valid ending; operator attention required (turn=${stepCtx.turn}, last step=${stepCtx.step})`)
+      shard.judgedSteps.add(shard.step)
+      log('warn', `fallback budget exhausted (${used}/${env.maxPerTurn} injections this turn, turn=${shard.turn}) — ending the turn with an error for the operator; no further injection`)
+      throw new Error(`[tool-ledger-guard] turn ended by fallback budget: ${used} consecutive incomplete steps this turn received the continuation protocol and still closed without a valid ending; operator attention required (turn=${shard.turn}, last step=${shard.step})`)
     }
-    state.fallbackSteps.add(stepKey)
-    state.fallbackCounts.set(turnKey, used + 1)
-    const callId = `${RECOVERY_CALL_ID_PREFIX}${stepCtx.turn}-${stepCtx.step}-${used + 1}`
-    log('warn', `fallback: injected ${RECOVERY_TOOL_NAME} (${callId}) at turn=${stepCtx.turn} step=${stepCtx.step} — ${verdict.reason} (${used + 1}/${env.maxPerTurn} this turn; original output preserved)`)
+    shard.judgedSteps.add(shard.step)
+    shard.injections = used + 1
+    const callId = `${RECOVERY_CALL_ID_PREFIX}${shard.turn}-${shard.step}-${shard.injections}`
+    log('warn', `fallback: injected ${RECOVERY_TOOL_NAME} (${callId}) at turn=${shard.turn} step=${shard.step} — ${verdict.reason} (${shard.injections}/${env.maxPerTurn} this turn; original output preserved)`)
     for (const chunk of synthesizeRecoveryCall({
       blockIndex: maxIndex + 1,
       callId,

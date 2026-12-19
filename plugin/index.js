@@ -149,6 +149,7 @@ import {
 import {
   RECOVERY_TOOL_NAME,
   buildRecoveryToolDefinition,
+  recordLoopStep,
   wrapStreamForFallback,
 } from './lib/fallback-continue.js'
 
@@ -456,25 +457,22 @@ export function apply(ctx, config) {
     log('warn', `fallbackMaxPerTurn "${cfg.fallbackMaxPerTurn}" invalid — falling back to ${fallbackMaxPerTurn} (must be an integer >= 1)`)
   }
 
-  // v3.3.0 — register the dedicated recovery tool for the fallback
-  // continuation. It must be declared in EVERY request's tool list (that is
-  // the injection gate), which a registration here, in the plugin's scope,
-  // guarantees. Fail-soft: an unavailable tools service or a name conflict
-  // disables the fallback (injection is gated on the declaration anyway) —
-  // a loud operator warning instead of a broken harness boot.
-  let fallbackToolReady = false
-  if (fallbackContinue) {
-    try {
-      if (typeof ctx.tools?.register !== 'function') throw new Error('ctx.tools.register unavailable')
-      ctx.tools.register(buildRecoveryToolDefinition())
-      fallbackToolReady = true
-    } catch (error) {
-      log('warn', `fallback continuation disabled: recovery tool registration failed (${error instanceof Error ? error.message : String(error)})`)
-    }
-  }
+  // v3.4.0 — the recovery tool's registration moved below the TURN_END
+  // protocol premises (seam 8/9): the fallback continuation is an extension
+  // of that protocol, so ANY unmet premise (mode off / section registration
+  // failed / stripper install failed / switch off) must leave NO recovery
+  // tool registered and NO wrapper listening — no half-open state that
+  // could judge a healthy, protocol-less stop as incomplete.
+  // `fallbackEnabled` is finalized down there and read by the pre-step seam
+  // at runtime.
+  let fallbackEnabled = false
 
+  // v3.4.0 — the recovery tool is hard-excluded from tracking IN ADDITION to
+  // the seam-level isolation below: no include/exclude list can ever put it
+  // into a replay path.
   const tracked = (toolName) =>
-    matchAny(replayIncludePatterns, toolName) && !matchAny(replayExcludePatterns, toolName)
+    toolName !== RECOVERY_TOOL_NAME
+    && matchAny(replayIncludePatterns, toolName) && !matchAny(replayExcludePatterns, toolName)
   const isCardTool = (toolName) => matchAny(cardPatterns, toolName)
   const isFingerprintTool = (toolName) => matchAny(fingerprintPatterns, toolName)
   const isDestructiveText = (norm) => destructivePatterns.some(regexp => regexp.test(norm))
@@ -629,7 +627,10 @@ export function apply(ctx, config) {
   // observe-and-enrich pattern repeat-tool-reminder uses on post-execute.
   ctx.on('tools/pre-execute', async (exec, next) => {
     const downstream = await next()
-    if (downstream.kind !== 'allow') return downstream
+    // v3.4.0 — the recovery tool is the plugin's OWN protocol channel: it
+    // never enters any tool-name-filtered guard below (pending-card,
+    // destructive, create), whatever the user's include/exclude lists say.
+    if (downstream.kind !== 'allow' || exec.name === RECOVERY_TOOL_NAME) return downstream
     if (exec.agent === undefined) return downstream
     const nowIso = new Date().toISOString()
 
@@ -735,7 +736,11 @@ export function apply(ctx, config) {
   // runs; the pipeline re-renders the cached canonical value via the tool's
   // own output.render (normalizeDispatchResult), so content stays faithful.
   ctx.on('tools/execute', async (exec, next) => {
-    if (exec.agent === undefined) return next()
+    // v3.4.0 — recovery calls bypass the whole replay/fold machinery: the
+    // body runs on EVERY recovery call (a second one in the same turn too)
+    // and the fixed protocol text renders untouched — no cached value, no
+    // banner, no chain/ledger/card bookkeeping.
+    if (exec.agent === undefined || exec.name === RECOVERY_TOOL_NAME) return next()
     const nowIso = new Date().toISOString()
     const key = signatureKey(exec.name, exec.arguments)
 
@@ -922,7 +927,10 @@ export function apply(ctx, config) {
   // the re-anchor notice. Delegates first; folds onto the downstream decision.
   ctx.on('tools/post-execute', async (exec, result, next) => {
     const decision = await next()
-    if (exec.agent === undefined) return decision
+    // v3.4.0 — recovery results are recorded nowhere and stamped with
+    // nothing (no fingerprint suffix, no replay/fold banners): the
+    // model-visible text stays exactly the tool's own fixed protocol render.
+    if (exec.agent === undefined || exec.name === RECOVERY_TOOL_NAME) return decision
     const nowIso = new Date().toISOString()
     const key = signatureKey(exec.name, exec.arguments)
 
@@ -1165,13 +1173,15 @@ export function apply(ctx, config) {
   //     receipts and nobody could tell "all quiet" from "the checker is
   //     dead"); the model context stays untouched in every case.
   ctx.on('agent/pre-step', async ({ agent, messages, signal, turn, step }, next) => {
-    // v3.3.0 fallback continuation — pin the loop position of the step whose
+    // v3.4.0 fallback continuation — pin the loop position of the step whose
     // request is about to stream, keyed like the llm/stream wrapper reads it
-    // (String(session.id) === String(options.sessionId)). Pure bookkeeping:
-    // one Map.set per step, never model-visible.
-    if (agent?.session?.id !== undefined) {
-      if (state.loopSteps.size > 512) state.loopSteps.clear()
-      state.loopSteps.set(String(agent.session.id), { turn, step })
+    // (String(session.id) === String(options.sessionId)). recordLoopStep
+    // handles the turn-boundary reset (priority 1) and the capacity LRU
+    // eviction (priority 2) inside the bounded shard table — no whole-table
+    // clear, no timer. Recording is skipped entirely while the fallback is
+    // disabled. Pure bookkeeping, never model-visible.
+    if (fallbackEnabled && agent?.session?.id !== undefined) {
+      recordLoopStep(state, String(agent.session.id), { turn, step })
     }
     if (messages !== undefined && agent !== undefined
       && messages.some(message => message?.source?.kind === 'user')) {
@@ -1354,9 +1364,19 @@ export function apply(ctx, config) {
   // without tool calls and without the marker. The declaration lint above is
   // observe-only while v3 is non-off (one steer channel per turn). The
   // TLG_DISABLE kill-switch above still wins over everything v3 does.
+  //
+  // v3.4.0 — this seam also owns the fallback continuation's premises: the
+  // continuation is an extension of THIS protocol, so it runs only while the
+  // mode is non-off, the section registered, and the marker stripper
+  // installed (see seam 9). The stripper itself is v3-mode INDEPENDENT: with
+  // the protocol off no model is taught the marker, but a residual marker
+  // (a session that ran while the protocol was on) must still never surface
+  // in a reply.
+  let v3SectionReady = false
+  let v3StripperReady = false
+  const v3StreamRecords = new Map() // sessionId -> { hadMarker, hadToolCall, at }
+  const v3SteerCounts = new Map() // "sessionId@turn" -> steers issued
   if (v3Mode !== 'off') {
-    const v3StreamRecords = new Map() // sessionId -> { hadMarker, hadToolCall, at }
-    const v3SteerCounts = new Map() // "sessionId@turn" -> steers issued
     try {
       // Optional access can be unreachable from a plugin fiber's scope; the
       // bundle patch declares inject:['systemPrompt'] so ctx.systemPrompt
@@ -1364,26 +1384,13 @@ export function apply(ctx, config) {
       const sp = ctx.systemPrompt ?? ctx.get?.('systemPrompt')
       if (sp && typeof sp.section === 'function') {
         sp.section({ name: V3_SECTION_NAME, order: V3_SECTION_ORDER, text: V3_SECTION_TEXT, interpolate: false })
+        v3SectionReady = true
         log('info', `v3: TURN_END protocol section registered (order=${V3_SECTION_ORDER}, mode=${v3Mode})`)
       } else {
         log('warn', 'v3: systemPrompt service unavailable — protocol section not registered')
       }
     } catch (error) {
       log('warn', `v3: section registration suppressed: ${error instanceof Error ? error.message : String(error)}`)
-    }
-    try {
-      // Waterfall around EVERY streaming model call (retry, replay, routing).
-      // Loop-built requests arrive deep-frozen and read-only; we only wrap the
-      // outgoing chunk iterator, so frozen options are never mutated.
-      ctx.on('llm/stream', (options, next) => {
-        const sid = options?.sessionId ? String(options.sessionId) : null
-        const record = { hadMarker: false, hadToolCall: false, at: Date.now() }
-        if (sid) v3StreamRecords.set(sid, record)
-        return wrapStreamForMarker(next(), record)
-      })
-      log('info', `v3: llm/stream marker stripper installed (mode=${v3Mode})`)
-    } catch (error) {
-      log('warn', `v3: llm/stream install suppressed: ${error instanceof Error ? error.message : String(error)}`)
     }
     ctx.on('agent/turn-stopping', ({ agent, turn, signal }) => {
       if (signal?.aborted === true) return
@@ -1420,9 +1427,24 @@ export function apply(ctx, config) {
       }
     })
   }
+  try {
+    // Waterfall around EVERY streaming model call (retry, replay, routing).
+    // Loop-built requests arrive deep-frozen and read-only; we only wrap the
+    // outgoing chunk iterator, so frozen options are never mutated.
+    ctx.on('llm/stream', (options, next) => {
+      const sid = options?.sessionId ? String(options.sessionId) : null
+      const record = { hadMarker: false, hadToolCall: false, at: Date.now() }
+      if (sid) v3StreamRecords.set(sid, record)
+      return wrapStreamForMarker(next(), record)
+    })
+    v3StripperReady = true
+    log('info', `v3: llm/stream marker stripper installed (mode=${v3Mode})`)
+  } catch (error) {
+    log('warn', `v3: llm/stream install suppressed: ${error instanceof Error ? error.message : String(error)}`)
+  }
 
   // -- Seam 9 (v3.3.0): incomplete-output fallback continuation --------------
-  // Roadmap 第三解 (docs/CLEAN-VIEW-ROADMAP.md): a loop step DSH finally
+  // 第三解 (docs/CLEAN-VIEW-WATCHDOG.md): a loop step DSH finally
   // hands over clearly incomplete gets ONE synthesized `turn_continue` call
   // appended to its model output stream — BEFORE the loop commits the
   // assistant message — so DSH executes it as a real model action and the
@@ -1437,7 +1459,34 @@ export function apply(ctx, config) {
   // closest to the adapter — it must judge the RAW text (the marker is
   // still present here) and let its synthetic chunks flow outward through
   // the stripper into the loop's durable record.
-  if (fallbackContinue && fallbackToolReady) {
+  //
+  // v3.4.0 — premise interlock: the recovery tool is registered ONLY while
+  // every premise holds, and one operator log names the missing premises
+  // when the switch is on but the protocol is not in force. No middle
+  // state: off means no registered tool and no injected call, so a
+  // protocol-less healthy stop is never judged; a second recovery call in
+  // one turn executes the tool body again and returns the same fixed
+  // protocol text (the guard isolation in seams 1-3 keeps every
+  // tool-name-filtered guard away from it).
+  const fallbackPremisesOk = v3Mode !== 'off' && v3SectionReady && v3StripperReady
+  if (!fallbackContinue) {
+    log('info', 'fallback continuation disabled by config (fallbackContinue=false) — no recovery tool registered, no synthetic injection')
+  } else if (!fallbackPremisesOk) {
+    log('warn', `fallback continuation disabled: TURN_END protocol premises unmet (v3Mode=${v3Mode}, section=${v3SectionReady ? 'registered' : 'unavailable'}, stripper=${v3StripperReady ? 'installed' : 'unavailable'}) — no recovery tool registered, no synthetic injection`)
+  }
+  if (fallbackContinue && fallbackPremisesOk) {
+    // Fail-soft: an unavailable tools service or a name conflict disables
+    // the fallback (injection is gated on the declaration anyway) — a loud
+    // operator warning instead of a broken harness boot.
+    try {
+      if (typeof ctx.tools?.register !== 'function') throw new Error('ctx.tools.register unavailable')
+      ctx.tools.register(buildRecoveryToolDefinition())
+      fallbackEnabled = true
+    } catch (error) {
+      log('warn', `fallback continuation disabled: recovery tool registration failed (${error instanceof Error ? error.message : String(error)})`)
+    }
+  }
+  if (fallbackEnabled) {
     ctx.on('llm/stream', (options, next) => wrapStreamForFallback(next(), {
       state,
       log,
@@ -1449,7 +1498,7 @@ export function apply(ctx, config) {
     }))
   }
 
-  log('info', `active: replayAfter=${replayAfter} mode=${replayMode} reanchorAfter=${reanchorAfter} destructiveGuard=${destructiveGuard} cardAnswerReplay=${cardAnswerReplay}@${cardAnswerSimilarity} labelMap=${cardLabelMapping}@${cardLabelMapSimilarity} staleWriteHint=${staleWriteHint} readReplay=${readReplayMode}@${readReplayWindowMs} receiptCheck=${receiptCheck}(basis=full-visible-view; operator-side watch; in-context repair removed — v3.2.0 P0) createGuard=${createGuard}@${createGuardSimilarity}@${createGuardWindowMs}ms sideEffect=${sideEffectPolicy}@${sideEffectFoldWindowMs}ms declarationLint=${declarationLintEnabled} autoNudge=${autoNudgeEnabled} observe=${observeEnabled} v3=${v3Mode}@${v3MaxSteers} lintNudge=${lintAutoNudge} fallback=${fallbackContinue && fallbackToolReady}@${fallbackMaxPerTurn}/turn`)
+  log('info', `active: replayAfter=${replayAfter} mode=${replayMode} reanchorAfter=${reanchorAfter} destructiveGuard=${destructiveGuard} cardAnswerReplay=${cardAnswerReplay}@${cardAnswerSimilarity} labelMap=${cardLabelMapping}@${cardLabelMapSimilarity} staleWriteHint=${staleWriteHint} readReplay=${readReplayMode}@${readReplayWindowMs} receiptCheck=${receiptCheck}(basis=full-visible-view; operator-side watch; in-context repair removed — v3.2.0 P0) createGuard=${createGuard}@${createGuardSimilarity}@${createGuardWindowMs}ms sideEffect=${sideEffectPolicy}@${sideEffectFoldWindowMs}ms declarationLint=${declarationLintEnabled} autoNudge=${autoNudgeEnabled} observe=${observeEnabled} v3=${v3Mode}@${v3MaxSteers} lintNudge=${lintAutoNudge} fallback=${fallbackEnabled}@${fallbackMaxPerTurn}/turn`)
 }
 
 function StringArray(value, fallback) {
@@ -1515,5 +1564,6 @@ export { V3_TURN_END_MARKER } from './lib/turn-end.js'
 export {
   RECOVERY_TOOL_NAME, RECOVERY_CALL_ID_PREFIX, RECOVERY_RESULT_MARKER,
   RECOVERY_TOOL_DESCRIPTION, recoveryProtocolText, buildRecoveryToolDefinition,
+  MAX_FALLBACK_SESSIONS, recordLoopStep, touchFallbackSession,
   judgeStepClosure, synthesizeRecoveryCall, wrapStreamForFallback,
 } from './lib/fallback-continue.js'

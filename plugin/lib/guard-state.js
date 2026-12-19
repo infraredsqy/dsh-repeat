@@ -77,15 +77,16 @@ export function createGuardState() {
      */
     gapAging: new WeakMap(),
     /**
-     * v3.3.0 fallback continuation — sessionId -> { turn, step } of the loop
-     * step whose request is about to stream, recorded at agent/pre-step so
-     * the llm/stream wrapper can budget per turn and dedupe per step.
+     * v3.4.0 fallback continuation — the ONE bounded per-session state table:
+     * sessionId -> { turn, step, injections, judgedSteps:Set } for the
+     * session's CURRENT turn only. Map insertion order is the LRU touch
+     * order (refreshed by touchFallbackSession on every update). Capacity is
+     * MAX_FALLBACK_SESSIONS (lib/fallback-continue.js): eviction happens
+     * only before a new registration, least-recently-touched first; a turn
+     * boundary resets the shard in place. No TTL sweep, no timer, no
+     * whole-table clear — and no reset ever touches another session's shard.
      */
-    loopSteps: new Map(),
-    /** v3.3.0 fallback — `${sessionId}@${turn}` -> injections made this turn. */
-    fallbackCounts: new Map(),
-    /** v3.3.0 fallback — `${sessionId}@${turn}@${step}` steps already judged. */
-    fallbackSteps: new Set(),
+    fallbackSessions: new Map(),
   }
 }
 

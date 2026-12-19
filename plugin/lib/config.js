@@ -180,6 +180,9 @@ export const Config = z.object({
    * continuation request (v3MaxSteers per turn) when a turn stops with no
    * tool call and no marker. Env TLG_V3 overrides at boot; the declaration
    * lint's autoNudge is forced observe-only while v3 is non-off.
+   * The marker stripper is installed in every mode (an untaught model's
+   * residual marker must never surface in a reply), but 'off' also disables
+   * the fallback continuation entirely (see fallbackContinue).
    */
   v3Mode: z.string().default('shadow'),
   /** v3.0.0 — steer bound per turn before the marker protocol stands down. */
@@ -250,16 +253,22 @@ export const Config = z.object({
   /** Window (ms) in which a prior similar creation counts for the create guard. */
   createGuardWindowMs: z.number().default(600000),
   /**
-   * v3.3.0 — incomplete-output fallback continuation (第三解, docs/
-   * CLEAN-VIEW-ROADMAP.md). true: a loop step that closes clearly incomplete
+   * v3.4.0 — incomplete-output fallback continuation (第三解, docs/
+   * CLEAN-VIEW-WATCHDOG.md). true: a loop step that closes clearly incomplete
    * (no tool call and no turn-end marker; finish claiming calls with none
    * assembled; max-token truncation without tool-call deltas) gets ONE
    * synthesized `turn_continue` call appended to its output stream, DSH
    * executes it, and the fixed protocol result steers the next attempt.
    * Per-turn injection budget: fallbackMaxPerTurn; exhausted ⇒ the next
    * incomplete step ends the turn with a DSH-visible error. false disables
-   * judgment and injection entirely (the recovery tool stays registered but
-   * inert).
+   * the feature entirely: the recovery tool is NOT registered and no
+   * synthetic call is injected (no "registered but inert" middle state).
+   * The feature also requires the TURN_END protocol to be fully in force —
+   * v3Mode non-off, the protocol section registered, and the marker
+   * stripper installed; any unmet premise disables it with one operator
+   * log line, so a protocol-less healthy stop is never judged incomplete.
+   * Per-session state lives in a bounded table (512 sessions, LRU eviction;
+   * a new turn resets that session's budget immediately).
    */
   fallbackContinue: z.boolean().default(true),
   /** v3.3.0 — fallback injections allowed per turn before the error terminal. */
