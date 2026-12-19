@@ -89,44 +89,6 @@ export function textSimilarity(a, b) {
   return (2 * overlap) / (ga.length + gb.length)
 }
 
-/**
- * v2.1.0 — semantic text of ONE call for the create guard. Half-mechanical by
- * design (the v2.0.0 lesson: patch layers, not tools): no per-tool field
- * switch. A call qualifies when its name carries creation semantics
- * (create/add/spawn/register/schedule/fork/attach) OR its arguments carry a
- * long free-text field — the shape of stateful creators. The intent text is
- * ALL string argument values joined (objective/subject/prompt alike need no
- * per-tool knowledge); idempotent classes (file writes, shell, reads) are
- * excluded by the caller — byte-level repeats of those are already held by
- * signature replay, fingerprints, and the chain path. Empty string = the call
- * does not qualify and the guard must skip it.
- */
-export function createIntentText(toolName, argumentsValue) {
-  if (argumentsValue === null || typeof argumentsValue !== 'object') return ''
-  const nameQualifies = /create|add|spawn|register|schedule|fork|attach|agent/i.test(toolName)
-  const strings = []
-  const collect = (value) => {
-    if (typeof value === 'string') {
-      if (value.length > 0) strings.push(value)
-      return
-    }
-    if (Array.isArray(value)) {
-      for (const item of value) collect(item)
-      return
-    }
-    if (value !== null && typeof value === 'object') {
-      for (const item of Object.values(value)) collect(item)
-    }
-  }
-  collect(argumentsValue)
-  if (!nameQualifies) {
-    // Fallback: a ≥20-char free-text argument field is the shape of a
-    // stateful creator (prompt/objective/description bodies).
-    if (!strings.some(value => value.length >= 20)) return ''
-  }
-  return strings.join('|')
-}
-
 /** All option labels of one card call's arguments. */
 export function optionLabelsOf(argumentsValue) {
   const out = []

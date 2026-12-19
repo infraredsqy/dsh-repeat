@@ -22,8 +22,8 @@ export const Config = z.object({
     'wait_agent', 'job_output', 'job_list', 'job_kill',
     'terminal_read', 'terminal_send', 'terminal_signal',
     'user_terminal_read', 'ask_user_question',
-    // v3.3.0 — the dedicated recovery tool: its repeat IS the protocol at
-    // work; a cached answer must never stand in for the fixed result text.
+    // The dedicated recovery tool: its repeat IS the protocol at work; a
+    // cached answer must never stand in for the fixed result text.
     'turn_continue',
   ]),
   /** Wildcard tool-name patterns that get an on-disk fingerprint appended. */
@@ -85,9 +85,8 @@ export const Config = z.object({
   cardAnswerWindowMs: z.number().default(600000),
   /**
    * Dice-coefficient character-bigram similarity over normalized card intent
-   * text. Calibrated on the 2026-12-01 live incident evidence: same-intent
-   * variant pairs score 0.440–0.724, different-intent pairs 0.069–0.146
-   * (evidence_fork/calibration_check.mjs). Minimum 0.3, maximum 1.
+   * text. Same-intent variant pairs score 0.440–0.724, different-intent pairs
+   * 0.069–0.146. Minimum 0.3, maximum 1.
    */
   cardAnswerSimilarity: z.number().default(0.35),
   /**
@@ -105,12 +104,8 @@ export const Config = z.object({
    */
   cardLabelMapping: z.string().default('fuzzy'),
   /**
-   * Minimum character-bigram similarity for a fuzzy label mapping.
-   * Calibrated on the 2026-12-01 night evidence: the correct isolated best
-   * matches score 0.267 / 0.500 with every other option at exactly 0.000
-   * (evidence_fork/evidence_cards_20261201_night.jsonl), so uniqueness does
-   * the real work and this floor only rejects weak unique overlaps.
-   * Minimum 0.05, maximum 1.
+   * Minimum character-bigram similarity for a fuzzy label mapping. Minimum
+   * 0.05, maximum 1.
    */
   cardLabelMapSimilarity: z.number().default(0.2),
   /**
@@ -161,134 +156,36 @@ export const Config = z.object({
   /** Window (ms) in which a prior side-effect settlement stays fold-eligible. */
   sideEffectFoldWindowMs: z.number().default(600000),
   /**
-   * Feature G (v2.2.1) — declaration stream observability (SEND-SIDE
-   * 20261217). observe: component A — the agent/assistant-stream five-silence
-   * classifier; per-attempt records append to
-   * ~/.dsh/logs/tool-ledger-guard-stream.log (JSONL) and feed the lint.
-   * v3.6.0 — NOT a settings form field (volatile projection revoked): it is
-   * boot/patch-row configuration only; the page never showed it as a control.
-   */
-  observe: z.boolean().default(true),
-  /**
-   * Feature G (v2.2.1) — declaration-tail lint. true: component B checks the
-   * closing turn for a declared action with zero tool calls (agent/
-   * turn-stopping, serial) and component C injects the ONE persistent
-   * pre-step discipline notice. false disables both.
-   */
-  declarationLint: z.boolean().default(true).volatile(),
-  /** Gate for the lint's steered continuation reminder; detection stays observe-only when false. */
-  autoNudge: z.boolean().default(true).volatile(),
-  /**
-   * v3.0.0 (PR#3 TURN_END) — forward turn-end declaration protocol.
-   * 'off' keeps v2.3 behavior. 'shadow' (default) registers the <<<TURN_END>>>
-   * protocol section, strips the marker from committed history via the
-   * llm/stream waterfall, and RECORDS clean-stop compliance without steering
-   * (the compliance-rate instrument). 'active' additionally steers a bounded
-   * continuation request (v3MaxSteers per turn) when a turn stops with no
-   * tool call and no marker. Env TLG_V3 overrides at boot; the declaration
-   * lint's autoNudge is forced observe-only while v3 is non-off.
-   * The marker stripper is installed in every mode (an untaught model's
-   * residual marker must never surface in a reply), but 'off' also disables
-   * the fallback continuation entirely (see fallbackContinue).
-   */
-  v3Mode: z.union(['off', 'shadow', 'active']).default('shadow').volatile(),
-  /**
-   * v3.5.0 — settings-page env facts (read-only diagnostics, never a user
-   * control). true when TLG_V3 named a valid mode at boot: the TURN_END mode
-   * is then decided by the environment for the whole process, and the page
-   * says so instead of implying the form control is in charge. Maintained by
-   * the bundle mount row's boot-time expressions (cordis.patch.yml), not by
-   * hand.
-   */
-  envLockV3: z.boolean().default(false).volatile(),
-  /**
-   * v3.5.0 — settings-page env facts. The TLG_V3 VALUE when the environment
-   * locked the mode at boot ('off' / 'shadow' / 'active'), '' when unset: it
-   * lets the page derive dependency display (continue-flow availability,
-   * autoNudge inertness) from the mode that actually runs instead of the
-   * config-layer mirror. Maintained by the bundle mount row's boot-time
-   * expressions (cordis.patch.yml), not by hand.
-   */
-  envV3Mode: z.string().default('').volatile(),
-  /**
-   * v3.5.0 — settings-page env facts. true when TLG_DISABLE=1 held at boot:
-   * apply() installed nothing, so no form edit can change the effective
-   * behavior until the variable is unset and DSH restarts. The page renders
-   * one banner and disables every control while this stands.
+   * Settings-page env fact (read-only diagnostic, never a user control). true
+   * when TLG_DISABLE=1 held at boot: apply() installed nothing, so no form edit
+   * can change effective behavior until the variable is unset and DSH restarts.
    */
   envLockDisable: z.boolean().default(false).volatile(),
-  /** v3.0.0 — steer bound per turn before the marker protocol stands down. */
-  v3MaxSteers: z.number().default(3),
   /** Wildcard tool-name patterns eligible for the read-class window path. */
   readReplayTools: z.array(z.string()).default(['read', 'grep', 'glob']),
   /** Window (ms) counted from a read call's ORIGINAL settlement inside which the window path may replay it. */
   readReplayWindowMs: z.number().default(300000),
   /**
-   * Feature A (v2.0.0) — universal settlement receipt.
-   * 'annotate' (default) diffs the persisted session event stream against the
-   * FINAL model-visible request (`llm/stream` options.messages, assembled
-   * after pre-step; v3.6.1) and handles each settlement the model actually
-   * misses entirely outside the model: gap logs, dedup and aging are
-   * operator-side telemetry only. A gap ages per observed step (retries of
-   * one step dedup to one step) and resets as soon as an actual request view
-   * carries the item. No in-context repair exists (v3.2.0 P0 fix — the former
-   * delta-channel replay landed tool-role content on disk as role-illegal
-   * user messages; see lib/settlement.js). 'off' disables the check
-   * entirely (no detection, no logging).
+   * Operator-side clean-view settlement watchdog. 'annotate' (default) diffs
+   * the persisted session event stream against the final outgoing `llm/stream`
+   * `options.messages` and logs missing items strictly outside the model
+   * context (gap log, dedup, consecutive aging alert). 'off' disables detection
+   * and logging entirely.
    */
   receiptCheck: z.union(['off', 'annotate']).default('annotate').volatile(),
-  /** Lookback window (ms) for the receipt check; 0 covers the whole session (default). */
+  /** Lookback window (ms) for the watchdog; 0 covers the whole session (default). */
   receiptWindowMs: z.number().default(0),
-  /** Maximum settled items named in ONE receipt message (context-bloat guard). */
-  receiptMaxItems: z.number().default(8),
   /**
-   * v2.1.2 — bound for card-answer bodies annexed into receipts (chars).
-   * The v2.1.1 unbounded capture leaked ~9.7KB through the receipt channel
-   * during the 13:31 wedge (WEDGE-CASE-20261207). 4096 keeps typical card
-   * answers and truncated previews intact while capping worst-case bloat.
-   */
-  receiptBodyChars: z.number().default(4096),
-  /**
-   * v2.1.0 — stateful-creator near-duplicate guard (the G2/G3 lesson: a lost
-   * step regenerates the same intent with NEW call ids and REWORDED payloads,
-   * so call-id/payload-hash idempotency cannot catch it — the 2026-12-07
-   * double create_goal and dual task-board wave). 'annotate' (default) lets
-   * the call run but stamps a warning when a semantically similar creation by
-   * the same agent settled recently; 'off' disables the guard. Never 'deny':
-   * legitimate re-creation after an acknowledged failure must stay possible.
-   */
-  createGuard: z.string().default('annotate'),
-  /** Tools the create guard watches (stateful creators only). */
-  createGuardTools: z.array(z.string()).default([
-    'create_goal', 'team_task_create', 'subagent', 'schedule_create',
-  ]),
-  /** Character-bigram similarity threshold for the create guard (same calibration as cardAnswerSimilarity). */
-  createGuardSimilarity: z.number().default(0.35),
-  /** Window (ms) in which a prior similar creation counts for the create guard. */
-  createGuardWindowMs: z.number().default(600000),
-  /**
-   * v3.4.0 — incomplete-output fallback continuation (第三解, docs/
-   * CLEAN-VIEW-WATCHDOG.md). true: a loop step that closes clearly incomplete
-   * (no tool call and no turn-end marker; finish claiming calls with none
-   * assembled; max-token truncation without tool-call deltas) gets ONE
-   * synthesized `turn_continue` call appended to its output stream, DSH
-   * executes it, and the fixed protocol result steers the next attempt.
-   * Per-turn injection budget: fallbackMaxPerTurn; exhausted ⇒ the next
-   * incomplete step ends the turn with a DSH-visible error.
-   * v3.6.0 — BIDIRECTIONALLY hot (settings-page switch): the recovery tool's
-   * registration follows the LIVE switch and TURN_END premises — switching
-   * off removes the tool from the request declarations and stops recording
-   * and injection on the next request; switching it (and the protocol) back
-   * on re-registers the tool without a remount, even when the feature was
-   * off at boot. No "registered but inert" middle state: off means no
-   * declarations entry and no injected call. Env TLG_V3 / TLG_DISABLE stay
-   * boot-level overrides. The feature also requires the TURN_END protocol
-   * machinery (protocol section registered, marker stripper installed);
-   * a broken premise degrades with one honest operator log line, never a
-   * false "on". Per-session state lives in a bounded table (512 sessions,
-   * LRU eviction; a new turn resets that session's budget immediately).
+   * Incomplete-output fallback continuation: when a loop step closes clearly
+   * incomplete (no tool call and no <<<TURN_END>>> marker; finish claiming
+   * tool calls with none assembled; max-token truncation without tool-call
+   * deltas), append ONE synthesized `turn_continue` call to the model output
+   * stream so DSH executes it and the fixed protocol result steers the next
+   * attempt. Bidirectionally hot: turning it off removes the tool declaration
+   * and stops recording/injection on the next request; turning it back on
+   * re-registers without a remount.
    */
   fallbackContinue: z.boolean().default(true).volatile(),
-  /** v3.3.0 — fallback injections allowed per turn before the error terminal. */
+  /** Fallback injections allowed per turn before ending through DSH's error terminal. */
   fallbackMaxPerTurn: z.number().step(1).min(1).default(3).volatile(),
 })

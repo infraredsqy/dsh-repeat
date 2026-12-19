@@ -87,28 +87,15 @@
  *
  * Layout: index.js is the entry + assembly — the plugin identity, the
  * replay banners, and apply(ctx) (every seam registration) live here. The pure
- * subsystems live in ./lib/* and are re-exported below, so the public export
- * surface and every importer path stay unchanged: config (schema),
+ * subsystems live in ./lib/* and are re-exported below: config (schema),
  * signature (call signature + fingerprints), card-similarity (intent and
- * label matching), settlement (fold / receipt / operator aging / annex),
- * guard-state (state factory + guard predicates), turn-end (v3 TURN_END
- * protocol), declaration-lint (Feature G stack).
+ * label matching), settlement (operator-side gap watchdog diff), guard-state
+ * (state factory + guard predicates), turn-end (always-on <<<TURN_END>>>
+ * protocol), and fallback-continue (turn_continue recovery tool).
  *
- * v3.5.0 adds the settings page: the operator-facing switches are volatile
- * Config fields (plugin/lib/client.js renders them, DSH's settings service
- * projects and persists them), and this file reads every one of them LIVE at
- * the seams — a saved switch applies to the next request/turn with no
- * restart. The boot snapshot stays the fail-loud validation floor.
- *
- * v3.6.0 makes the switches fully BIDIRECTIONAL: the same-signature family
- * on the page now covers the whole guard (chain replay, read-class window
- * replay, side-effect fold + the shared exclusion list, each mode hot), the
- * TURN_END protocol section carries dynamic text (off renders nothing, a
- * page flip teaches the marker from the next request), and the recovery
- * tool's registration follows the live v3Mode/fallbackContinue state —
- * switched off it leaves the request declarations entirely; switched back
- * on it re-registers without a remount. Env TLG_V3 / TLG_DISABLE remain
- * boot-level overrides.
+ * The settings page (plugin/lib/client.js) edits the volatile Config fields
+ * live on the next request/turn with no restart. `TLG_DISABLE=1` remains a
+ * boot-time kill-switch for A/B runs.
  *
  * @module @local/tool-ledger-guard
  */
@@ -131,7 +118,6 @@ import {
   normalizeCommand,
   cardIntentText,
   textSimilarity,
-  createIntentText,
   optionLabelsOf,
   parseAnsweredCard,
   mapAnsweredCard,
@@ -141,24 +127,15 @@ import {
   freshnessNote,
   ESCALATION_AGING_LIMIT,
   receiptTimeIso,
-  buildSettlementReceipt,
+  detectSettlementGaps,
 } from './lib/settlement.js'
-import { createGuardState, SHELL_TOOLS, matchAny, modeAllowsReplay } from './lib/guard-state.js'
+import { createGuardState, SHELL_TOOLS, matchAny, modeAllowsReplay, agentTag } from './lib/guard-state.js'
 import {
   V3_SECTION_NAME,
   V3_SECTION_ORDER,
   V3_SECTION_TEXT,
   wrapStreamForMarker,
-  buildTurnEndNudgeMessage,
 } from './lib/turn-end.js'
-import {
-  agentTag,
-  isDeclarationNoticeMessage,
-  buildDeclarationNoticeMessage,
-  observeAssistantStreamFrame,
-  lintDeclarationTail,
-  lintDeclarationTailFromMessages,
-} from './lib/declaration-lint.js'
 import {
   RECOVERY_TOOL_NAME,
   buildRecoveryToolDefinition,
@@ -172,18 +149,11 @@ export const name = 'tool-ledger-guard'
 export const inject = ['tools']
 
 // ---------------------------------------------------------------------------
-// Plugin apply — the entire harness glue (five ctx.on registrations)
+// Plugin apply — the entire harness glue (10 ctx.on registrations)
 // ---------------------------------------------------------------------------
 
 /** The replay banner prepended to a cached result's content. */
 function replayBanner(entry, nowIso) {
-  // v2.1.7 — slimmed from ~700ch: the guidance lines duplicated the receipt
-  // header, and in a wedge the banner-stamped outcome becomes the receipt's
-  // bodyPreview, where the old banner ate ~700 of ~730 chars (fixing-session
-  // quantification; WEDGE-EVIDENCE-20261208). Identity fields stay (tests
-  // assert the prefix and first_executed_at / original_call_id); freshness
-  // note stays (C34 semantics); the '>> outcome:' terminal marker lets
-  // stripReplayBanner recover the content part deterministically.
   return [
     '[tool-ledger-guard] replayed: NOT re-executed.',
     `first_executed_at: ${entry.firstAtIso} | original_call_id: ${entry.firstCallId} | replayed_at: ${nowIso}`,
@@ -233,9 +203,6 @@ function answeredReplayBanner(info, nowIso) {
   }
   lines.push(`first_answered_at: ${at} | original_call_id: ${originalCallId} | replayed_at: ${nowIso}`)
   lines.push(`label_mapping: ${mappingParts.length > 0 ? mappingParts.join(' ; ') : 'none — labels matched verbatim'}`)
-  // v2.1.8 — terminal marker: lets stripReplayBanner deterministically cut
-  // this banner out of flattened result bodies before they spend the
-  // receipt's bodyPreview budget (same contract as the replayed: banner).
   lines.push('>> outcome:')
   return lines.join(' ')
 }
@@ -313,39 +280,8 @@ export function apply(ctx, config) {
   const readReplayWindowMs = Number(cfg.readReplayWindowMs ?? 300000)
   const receiptCheck = String(readLive(cfg.receiptCheck, 'annotate'))
   const receiptWindowMs = Number(cfg.receiptWindowMs ?? 0)
-  const receiptMaxItems = Number(cfg.receiptMaxItems ?? 8)
-  const receiptBodyChars = Number.isInteger(cfg.receiptBodyChars) ? cfg.receiptBodyChars : 4096
-  const createGuard = String(cfg.createGuard ?? 'annotate')
-  const createGuardTools = StringArray(cfg.createGuardTools, [
-    'create_goal', 'team_task_create', 'subagent', 'schedule_create',
-  ])
-  const createGuardSimilarity = Number(cfg.createGuardSimilarity ?? 0.35)
-  const createGuardWindowMs = Number(cfg.createGuardWindowMs ?? 600000)
-  // Feature G (v2.2.1) — declaration stream observability switches (defaults on).
-  const observeEnabled = readLive(cfg.observe, true) !== false
-  const declarationLintEnabled = readLive(cfg.declarationLint, true) !== false
-  const autoNudgeEnabled = readLive(cfg.autoNudge, true) !== false
 
-  // v3.0.0 — env TLG_V3 wins over config; an invalid env value warns and
-  // falls back (never crash DSH boot on an ops-typed env var). While v3 is
-  // non-off the declaration lint is forced observe-only: one steer channel.
-  const v3Env = String(process.env.TLG_V3 ?? '').trim().toLowerCase()
-  const v3EnvLocked = ['off', 'shadow', 'active'].includes(v3Env)
-  const rawCfgV3Mode = readLive(cfg.v3Mode, 'shadow')
-  const v3Mode = v3EnvLocked
-    ? v3Env
-    : (['off', 'shadow', 'active'].includes(String(rawCfgV3Mode)) ? String(rawCfgV3Mode) : 'shadow')
-  if (v3Env && !['off', 'shadow', 'active'].includes(v3Env)) {
-    console.warn(`[tool-ledger-guard] TLG_V3="${v3Env}" invalid — falling back to v3Mode=${v3Mode} (valid: off|shadow|active)`)
-  }
-  if (!v3EnvLocked && !['off', 'shadow', 'active'].includes(String(rawCfgV3Mode))) {
-    console.warn(`[tool-ledger-guard] v3Mode="${String(rawCfgV3Mode)}" invalid — falling back to v3Mode=${v3Mode} (valid: off|shadow|active)`)
-  }
-  const v3MaxSteersRaw = cfg.v3MaxSteers
-  const v3MaxSteers = Number.isInteger(v3MaxSteersRaw) && v3MaxSteersRaw >= 1 ? v3MaxSteersRaw : 3
-  const lintAutoNudge = v3Mode === 'off' ? autoNudgeEnabled : false
-
-  // v3.3.0 — incomplete-output fallback continuation switches (default on).
+  // Incomplete-output fallback continuation switches (default on).
   const fallbackContinue = readLive(cfg.fallbackContinue, true) !== false
   const fallbackMaxPerTurnRaw = readLive(cfg.fallbackMaxPerTurn, undefined)
   const fallbackMaxPerTurn = Number.isInteger(fallbackMaxPerTurnRaw) && fallbackMaxPerTurnRaw >= 1
@@ -373,12 +309,6 @@ export function apply(ctx, config) {
   }
   if (!Number.isInteger(destructiveWindowMs) || destructiveWindowMs < 1) {
     throw new Error(`tool-ledger-guard: invalid destructiveWindowMs ${destructiveWindowMs} — must be an integer >= 1`)
-  }
-  if (v3MaxSteersRaw !== undefined && (!Number.isInteger(v3MaxSteersRaw) || v3MaxSteersRaw < 1)) {
-    throw new Error(`tool-ledger-guard: invalid v3MaxSteers ${v3MaxSteersRaw} — must be an integer >= 1`)
-  }
-  if (cfg.receiptBodyChars !== undefined && (!Number.isInteger(cfg.receiptBodyChars) || cfg.receiptBodyChars < 1)) {
-    throw new Error(`tool-ledger-guard: invalid receiptBodyChars ${cfg.receiptBodyChars} — must be an integer >= 1`)
   }
   if (!Number.isInteger(argumentsPreviewChars) || argumentsPreviewChars < 1) {
     throw new Error(`tool-ledger-guard: invalid argumentsPreviewChars ${argumentsPreviewChars} — must be an integer >= 1`)
@@ -425,24 +355,12 @@ export function apply(ctx, config) {
   if (!Number.isInteger(receiptWindowMs) || receiptWindowMs < 0) {
     throw new Error(`tool-ledger-guard: invalid receiptWindowMs ${receiptWindowMs} — must be an integer >= 0 (0 = whole session)`)
   }
-  if (!Number.isInteger(receiptMaxItems) || receiptMaxItems < 1) {
-    throw new Error(`tool-ledger-guard: invalid receiptMaxItems ${receiptMaxItems} — must be an integer >= 1`)
-  }
-  if (!['off', 'annotate'].includes(createGuard)) {
-    throw new Error(`tool-ledger-guard: invalid createGuard "${createGuard}" — must be off | annotate`)
-  }
-  if (!Number.isFinite(createGuardSimilarity) || createGuardSimilarity < 0.1 || createGuardSimilarity > 1) {
-    throw new Error(`tool-ledger-guard: invalid createGuardSimilarity ${createGuardSimilarity} — must be within 0.1..1`)
-  }
-  if (!Number.isInteger(createGuardWindowMs) || createGuardWindowMs < 1000) {
-    throw new Error(`tool-ledger-guard: invalid createGuardWindowMs ${createGuardWindowMs} — must be an integer >= 1000`)
-  }
 
   const defaultReplayExclude = [
     'wait_agent', 'job_output', 'job_list', 'job_kill',
     'terminal_read', 'terminal_send', 'terminal_signal',
     'user_terminal_read', 'ask_user_question',
-    RECOVERY_TOOL_NAME, // v3.3.0: the recovery call's repeat is the protocol working, never a replay candidate
+    RECOVERY_TOOL_NAME, // the recovery call's repeat is the protocol working, never a replay candidate
   ]
   const replayIncludePatterns = WildcardArray(cfg.replayInclude, ['*'])
   const replayExcludePatterns = WildcardArray(readLive(cfg.replayExclude, undefined), defaultReplayExclude)
@@ -451,7 +369,6 @@ export function apply(ctx, config) {
   const mutatingPatterns = WildcardArray(['bash', 'pwsh', ...fingerprintTools], null)
   const sideEffectPatterns = WildcardArray(['bash', 'pwsh', ...fingerprintTools, ...sideEffectTools], null)
   const readReplayPatterns = WildcardArray(readReplayTools, null)
-  const createGuardPatterns = new Set(createGuardTools)
 
   const state = createGuardState()
 
@@ -541,26 +458,14 @@ export function apply(ctx, config) {
   }
   const liveReplayMode = enumReader(cfg.replayMode, replayMode, ['all', 'mutating', 'off'], 'replayMode')
   const liveReceiptCheck = enumReader(cfg.receiptCheck, receiptCheck, ['off', 'annotate'], 'receiptCheck')
-  const liveV3Mode = v3EnvLocked
-    ? () => v3Env
-    : enumReader(cfg.v3Mode, v3Mode, ['off', 'shadow', 'active'], 'v3Mode')
-  const liveObserve = boolReader(cfg.observe, observeEnabled, 'observe')
-  const liveDeclarationLint = boolReader(cfg.declarationLint, declarationLintEnabled, 'declarationLint')
-  const liveAutoNudge = boolReader(cfg.autoNudge, autoNudgeEnabled, 'autoNudge')
-  const liveLintAutoNudge = () => (liveV3Mode() === 'off' ? liveAutoNudge() : false)
   const liveFallbackContinue = boolReader(cfg.fallbackContinue, fallbackContinue, 'fallbackContinue')
   const liveFallbackMaxPerTurn = intReader(cfg.fallbackMaxPerTurn, fallbackMaxPerTurn, 1, 'fallbackMaxPerTurn')
   const liveReplayAfter = intReader(cfg.replayAfter, replayAfter, 2, 'replayAfter')
-  // v3.6.0 — the whole same-signature family reads live: the read-class
-  // window mode and the side-effect fold mode join replayMode/replayAfter/
-  // replayExclude as settings-page switches (volatile), each honored on the
-  // next request without a remount.
+  // The whole same-signature family reads live from the settings page.
   const liveReadReplayMode = enumReader(cfg.readReplayMode, readReplayMode, ['off', 'annotate', 'replay'], 'readReplayMode')
   const liveSideEffectPolicy = enumReader(cfg.sideEffectPolicy, sideEffectPolicy, ['off', 'fold'], 'sideEffectPolicy')
-  // The recovery tool's runtime premises: boot registration decides whether
-  // the machinery exists at all; these gates decide whether it engages NOW
-  // (TURN_END off and/or the switch off ⇒ no recording, no injection).
-  const liveFallbackEngaged = () => fallbackEnabled && liveV3Mode() !== 'off' && liveFallbackContinue()
+  // The recovery tool's runtime premise: engaged while registered and enabled.
+  const liveFallbackEngaged = () => fallbackEnabled && liveFallbackContinue()
   // replayExclude hot recompile: a plain string array re-compiles once per
   // distinct value; undefined restores the default list; anything else warns
   // once and keeps the last compiled value.
@@ -595,10 +500,8 @@ export function apply(ctx, config) {
     return excludeCompiled
   }
   // Operator evidence for settings-driven hot updates (one line per commit).
-  // v3.6.0 — a commit that touches v3Mode / fallbackContinue also re-runs the
-  // fallback continuation's dynamic assembly (seam 9): the recovery tool's
-  // registration follows the live switch state, so a settings edit moves the
-  // tool in/out of the request declarations without a remount.
+  // A commit touching fallbackContinue also re-runs dynamic assembly so the
+  // recovery tool joins/leaves the request declarations without a remount.
   ctx.on('loader/volatile-update', (paths) => {
     const rendered = Array.isArray(paths)
       ? paths.map(path => Array.isArray(path) ? path.join('.') : String(path)).join(', ')
@@ -607,7 +510,7 @@ export function apply(ctx, config) {
     const names = Array.isArray(paths)
       ? paths.map(path => Array.isArray(path) ? path[path.length - 1] : String(path))
       : [String(paths)]
-    if (names.includes('v3Mode') || names.includes('fallbackContinue')) {
+    if (names.includes('fallbackContinue')) {
       ensureFallbackAssembly('volatile-update')
     }
   })
@@ -624,7 +527,7 @@ export function apply(ctx, config) {
   // could judge a healthy, protocol-less stop as incomplete.
   // v3.6.0 — the registration is DYNAMIC: `fallbackEnabled` flips both ways
   // at runtime (ensureFallbackAssembly at boot and on every volatile update
-  // touching v3Mode / fallbackContinue) and gates the pre-step recording and
+  // touching fallbackContinue) and gates the pre-step recording and
   // the llm/stream wrapper, so the model-visible declaration surface always
   // matches the live switch state.
   let fallbackEnabled = false
@@ -801,18 +704,15 @@ export function apply(ctx, config) {
     return best
   }
 
-  // -- Seam 1 of 5: tools/pre-execute --------------------------------------
+  // -- Seam 1: tools/pre-execute -------------------------------------------
   // Delegate first (permission/ask/guard semantics of other listeners are
-  // preserved), then deny on top of a downstream allow — the same
-  // observe-and-enrich pattern repeat-tool-reminder uses on post-execute.
+  // preserved), then deny on top of a downstream allow.
   ctx.on('tools/pre-execute', async (exec, next) => {
     const downstream = await next()
-    // v3.4.0 — the recovery tool is the plugin's OWN protocol channel: it
-    // never enters any tool-name-filtered guard below (pending-card,
-    // destructive, create), whatever the user's include/exclude lists say.
+    // The recovery tool is the plugin's own protocol channel: never enter
+    // any tool-name-filtered guard below (pending-card, destructive).
     if (downstream.kind !== 'allow' || exec.name === RECOVERY_TOOL_NAME) return downstream
     if (exec.agent === undefined) return downstream
-    const nowIso = new Date().toISOString()
 
     // P3: a pending user-facing card must not be double-issued.
     if (isCardTool(exec.name)) {
@@ -862,56 +762,10 @@ export function apply(ctx, config) {
       }
     }
 
-    // v2.1.0 create guard (annotate only): a stateful creation whose intent
-    // text is near-identical to a recent settlement by this agent is the
-    // lost-step-regeneration signature (same intent, NEW call id, reworded
-    // arguments — G2/G3 in GATEWAY-REPRO.md). Never denied: the earlier call
-    // may legitimately have failed, and creation is not destructive. The
-    // stamp post-execute names the earlier settlement so the model can
-    // verify-first (team_task_list / get_goal) instead of blind-duplicating.
-    if (createGuard !== 'off' && createGuardPatterns.has(exec.name)
-      && !SHELL_TOOLS.has(exec.name) && !isFingerprintTool(exec.name)
-      && !isCardTool(exec.name) && !matchAny(readReplayPatterns, exec.name)) {
-      const intent = createIntentText(exec.name, exec.arguments)
-      if (intent.length > 0) {
-        const map = ledgerFor(exec.agent)
-        const now = Date.now()
-        let prior
-        for (const entry of map.values()) {
-          if (entry.tool !== exec.name || entry.isError) continue
-          if (entry.firstCallId === exec.callId) continue
-          const at = Date.parse(entry.firstAtIso)
-          if (!Number.isFinite(at) || now - at > createGuardWindowMs) continue
-          // The ledger key carries the canonical arguments as a JSON STRING;
-          // recover the parsed arguments the same way findAnsweredMatch does.
-          let oldArguments
-          try {
-            const parsedKey = JSON.parse(entry.key)
-            oldArguments = Array.isArray(parsedKey) ? parsedKey[1] : undefined
-            if (typeof oldArguments === 'string') oldArguments = JSON.parse(oldArguments)
-          } catch {
-            oldArguments = undefined
-          }
-          const priorIntent = oldArguments === undefined || oldArguments === null || typeof oldArguments !== 'object'
-            ? ''
-            : createIntentText(entry.tool, oldArguments)
-          if (priorIntent.length === 0) continue
-          const sim = textSimilarity(priorIntent, intent)
-          if (sim < createGuardSimilarity) continue
-          if (prior === undefined || sim > prior.sim) {
-            prior = { sim, at, callId: entry.firstCallId }
-          }
-        }
-        if (prior !== undefined) {
-          state.annotateCreate.set(exec, prior)
-          log('info', `create near-duplicate annotated (${exec.callId}) vs ${prior.callId} sim=${Math.round(prior.sim * 100)}%`)
-        }
-      }
-    }
     return downstream
   })
 
-  // -- Seam 2 of 5: tools/execute (around dispatch) ------------------------
+  // -- Seam 2: tools/execute (around dispatch) -----------------------------
   // The replay path: return WITHOUT calling next() so the tool body never
   // runs; the pipeline re-renders the cached canonical value via the tool's
   // own output.render (normalizeDispatchResult), so content stays faithful.
@@ -1056,16 +910,9 @@ export function apply(ctx, config) {
         replayed: true, count, via,
       })
       log('info', `replay ${exec.name} (${exec.callId}) count=${count} original=${entry.firstCallId} via=${via}`)
-      if (entry.isError) {
-        return {
-          isError: true,
-          error: entry.error,
-          content: entry.content,
-          ...(entry.meta !== undefined ? { meta: entry.meta } : {}),
-        }
-      }
-      // Success replay: hand back only the canonical value; the pipeline
-      // re-validates and re-renders it through the tool's own output contract.
+      // Success replay (all three entry gates require !entry.isError): hand back
+      // only the canonical value; the pipeline re-validates and re-renders it
+      // through the tool's own output contract.
       return { isError: false, value: entry.value }
     }
 
@@ -1274,7 +1121,6 @@ export function apply(ctx, config) {
     const entry = recordOutcome(exec, key, finalResult, nowIso)
 
     const suffix = []
-    const extraContexts = []
 
     // P1b: mutation fingerprint on success of a fingerprint-tracked tool.
     if (!finalIsError && isFingerprintTool(exec.name) && entry.targetPath !== undefined) {
@@ -1336,24 +1182,6 @@ export function apply(ctx, config) {
         ].join(' ') })
     }
 
-    // v2.1.0 create guard annotate mode: the create that just ran is
-    // near-identical in intent to one that settled moments ago. The model
-    // could not see that earlier settlement (the lost-step loop), so this
-    // stamp reconciles instead of accusing: verify the earlier result first.
-    const createPrior = state.annotateCreate.get(exec)
-    state.annotateCreate.delete(exec)
-    if (createPrior !== undefined) {
-      const percent = Math.round(createPrior.sim * 100)
-      const seconds = Math.max(1, Math.round((Date.now() - createPrior.at) / 1000))
-      suffix.push({ type: 'text', text: [
-        `[tool-ledger-guard] create-near-duplicate: an intent-${percent}%-similar ${exec.name}`,
-        `settled ${seconds}s ago (call ${createPrior.callId}). If that result never reached your`,
-        'context, this call is likely its duplicate — verify before continuing',
-        '(get_goal / team_task_list / session state) and reconcile with the earlier',
-        'outcome; do not keep re-creating the same thing against memory.',
-      ].join(' ') })
-    }
-
     // P2-A' stale-write hint: a FAILED fingerprint-tool call (edit reporting
     // old_string-not-found is the classic shape) on a file this agent recently
     // WROTE is the lost-write loop signature — the earlier write executed, its
@@ -1389,7 +1217,7 @@ export function apply(ctx, config) {
       }
     }
 
-    return stampDecision(decision, result, { suffix, contexts: extraContexts })
+    return stampDecision(decision, result, { suffix })
   })
 
   /** Fold content prefix/suffix and additional contexts onto a post-execute decision. */
@@ -1414,7 +1242,7 @@ export function apply(ctx, config) {
     }
   }
 
-  // -- Seam 4 of 5: tools/result -------------------------------------------
+  // -- Seam 4: tools/result ------------------------------------------------
   // Clear the pending card when the card call settles (answered/cancelled/timeout).
   ctx.on('tools/result', (exec) => {
     if (exec.agent === undefined || !isCardTool(exec.name)) return
@@ -1424,7 +1252,7 @@ export function apply(ctx, config) {
     }
   })
 
-  // -- Seam 5 of 5: agent/pre-step -----------------------------------------
+  // -- Seam 5: agent/pre-step ----------------------------------------------
   // Two jobs on the same seam:
   // (1) A user interjection breaks the repetition chain (reminder semantics)
   //     AND pins the interjection clock for Feature B's window path: a
@@ -1545,15 +1373,11 @@ export function apply(ctx, config) {
       const pending = watchPending.get(sessionId)
       if (pending === undefined || !Array.isArray(options.messages)) return
       const events = pending.session.snapshotEvents()
-      const receipt = buildSettlementReceipt(options.messages, events, {
+      const gaps = detectSettlementGaps(options.messages, events, {
         windowMs: receiptWindowMs,
-        maxItems: receiptMaxItems,
-        argsPreviewChars: argumentsPreviewChars,
-        receiptBodyChars,
       })
       lastWatchError = null
-      if (receipt?.skippedEscalated > 0 && (receipt.allItems?.length ?? 0) === 0) return
-      recordObservedGaps(pending.agent, receipt?.allItems ?? receipt?.items ?? [], pending.seq)
+      recordObservedGaps(pending.agent, gaps?.allItems ?? [], pending.seq)
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error)
       if (lastWatchError !== msg) {
@@ -1589,30 +1413,6 @@ export function apply(ctx, config) {
       state.interjectionOrder.set(agent, state.order)
     }
     const session = agent?.session
-    // Feature G (v2.2.1) — Component C: ONE persistent declaration-discipline
-    // notice via the official pre-step injection shape. Dedup scans the FULL
-    // model-visible view (deriveMessages ∪ delta), not the delta alone: the
-    // delta never contains items admitted at earlier steps, so a delta-only
-    // check re-injected the notice on every step (healthy A/B 2026-12-18:
-    // two notices in one two-step session). One notice per session view;
-    // the [tlg-declaration-notice] marker keeps it restart-safe (re-injected
-    // once if history management later removes it). Skip empty deltas so an
-    // empty step closure is never forced open.
-    if (liveDeclarationLint() && signal?.aborted !== true && Array.isArray(decision.messages)
-      && decision.messages.length > 0
-      && !decision.messages.some(isDeclarationNoticeMessage)) {
-      let noticeSeen = false
-      if (session !== null && typeof session === 'object' && typeof session.deriveMessages === 'function') {
-        try {
-          const derivedForNotice = session.deriveMessages()
-          noticeSeen = Array.isArray(derivedForNotice) && derivedForNotice.some(isDeclarationNoticeMessage)
-        } catch { /* fail-soft: fall back to the delta-only check above */ }
-      }
-      if (!noticeSeen) {
-        decision = { ...decision, messages: [...decision.messages, buildDeclarationNoticeMessage()] }
-        log('info', 'declaration notice injected (persistent; marker [tlg-declaration-notice])')
-      }
-    }
     if (liveReceiptCheck() === 'off' || signal?.aborted === true) {
       if (session !== null && typeof session === 'object' && session.id !== undefined) {
         watchPending.delete(String(session.id))
@@ -1631,153 +1431,49 @@ export function apply(ctx, config) {
     return decision
   })
 
-  // -- Seam 6: agent/assistant-stream (Feature G observe) ---------------------
-  // @mode emit, synchronous. SEND-SIDE 3.1/3.2: the protocol already reports
-  // how each interaction ended — finish chunk, end outcome, block closure.
-  // Fail-soft with visible scars: an observer error is logged and suppressed,
-  // never allowed to break the stream it watches.
-  if (observeEnabled) {
-    ctx.on('agent/assistant-stream', ({ agent, frame }) => {
-      if (!liveObserve()) return // v3.5.0: switched off from the settings page
-      try {
-        observeAssistantStreamFrame(agent, frame, state.streamAttempts, state.lastAttemptByTurn, log)
-      } catch (error) {
-        log('warn', `stream observer suppressed: ${error instanceof Error ? error.message : String(error)}`)
-      }
-    })
-  }
-
-  // -- Seam 7: agent/turn-stopping (Feature G declaration lint) ----------------
-  // @mode serial, awaited before the boundary commits (dsh-agent-loop
-  // dispatches when turnEnds && inbox.nextStep is empty). The documented
-  // objection path is agent.steer(...) — the machine re-reads its inbox and
-  // runs another step, so the reminder AUTO-CONTINUES the turn. Rate-limited
-  // per agent; autoNudge=false keeps the lint observe-only; environments
-  // without agent.steer degrade to log-only.
-  // v3.6.0 — the lint seam is mounted ALWAYS and gates on the live switch
-  // inside: a boot with declarationLint=false no longer means the seam is
-  // missing when the settings page turns it on (bidirectional hot switches).
-  {
-    ctx.on('agent/turn-stopping', ({ agent, turn, signal }) => {
-      if (signal?.aborted === true) return
-      if (!liveDeclarationLint()) return // v3.5.0: switched off from the settings page
-      try {
-        let verdict = lintDeclarationTail(agent, turn, state, { autoNudge: liveLintAutoNudge() }).verdict
-        if (verdict === 'no-stream') {
-          // Live finding 2026-12-18: assistant-stream frames may not reach
-          // plugin listeners — the lint must NOT depend on the observer.
-          // Fallback to the original #291 message-level design: read the
-          // last assistant message straight from the session.
-          const session = agent?.session
-          const messages = typeof session?.deriveMessages === 'function' ? session.deriveMessages() : undefined
-          const fallback = lintDeclarationTailFromMessages(agent, Array.isArray(messages) ? messages : undefined, state, { autoNudge: liveLintAutoNudge(), turn })
-          if (fallback.verdict !== 'no-stream' && fallback.verdict !== 'not-declaration' && fallback.verdict !== 'has-tool-calls') {
-            log('info', `declaration lint: session fallback engaged (observer record missing, turn=${turn})`)
-          }
-          verdict = fallback.verdict
-        }
-        if (verdict === 'steered') log('info', `declaration lint: steered continuation reminder (turn=${turn})`)
-        else if (verdict === 'would-nudge') log('info', `declaration lint: HIT, observe-only (autoNudge=off, turn=${turn})`)
-        else if (verdict === 'rate-limited') log('info', `declaration lint: HIT but rate-limited (turn=${turn})`)
-        else if (verdict === 'no-stream') log('info', `declaration lint: no stream attempt observed (turn=${turn}; silence family 2.1/2.5)`)
-        else if (verdict === 'steer-unavailable') log('warn', `declaration lint: HIT but agent.steer unavailable (turn=${turn}; observe-only)`)
-      } catch (error) {
-        log('warn', `declaration lint suppressed: ${error instanceof Error ? error.message : String(error)}`)
-      }
-    })
-  }
-
-  // -- Seam 8 (v3.0.0, PR#3): TURN_END forward declaration protocol -----------
-  // Positive stop declaration replaces the negative "no call = done" guess.
-  // shadow: register the protocol section, strip markers from committed
-  // history, and log clean-stop compliance (no steering — the instrument).
-  // active: additionally steer a bounded continuation when a turn stops
-  // without tool calls and without the marker. The declaration lint above is
-  // observe-only while v3 is non-off (one steer channel per turn). The
-  // TLG_DISABLE kill-switch above still wins over everything v3 does.
-  //
-  // v3.4.0 — this seam also owns the fallback continuation's premises: the
-  // continuation is an extension of THIS protocol, so it runs only while the
-  // mode is non-off, the section registered, and the marker stripper
-  // installed (see seam 9). The stripper itself is v3-mode INDEPENDENT: with
-  // the protocol off no model is taught the marker, but a residual marker
-  // (a session that ran while the protocol was on) must still never surface
-  // in a reply.
+  // -- Seam 6: TURN_END protocol (always on, single mode) --------------------
+  // Registers the <<<TURN_END>>> system-prompt section, strips the marker from
+  // committed output via the llm/stream waterfall, and logs clean-stop
+  // compliance on agent/turn-stopping (no user-role steering — incomplete stops
+  // are handled solely by the turn_continue fallback tool below).
   let v3SectionReady = false
   let v3StripperReady = false
   const v3StreamRecords = new Map() // sessionId -> { hadMarker, hadToolCall, at }
-  const v3SteerCounts = new Map() // "sessionId@turn" -> steers issued
-  // v3.6.0 — the protocol section registers ONCE (whenever the service
-  // exists, whatever the boot mode) with DYNAMIC text: DSH resolves
-  // section text per assembly and drops empty sections from the rendered
-  // prompt, so `off` renders nothing and a page flip to shadow/active
-  // teaches the marker from the very next request — no remount, and `off`
-  // leaves no residual agreement paragraph. The compliance seam below is
-  // likewise mounted ALWAYS and gates on the live mode inside, so a boot
-  // with v3Mode=off is not a permanently missing seam.
   try {
-    // Optional access can be unreachable from a plugin fiber's scope; the
-    // bundle patch declares inject:['systemPrompt'] so ctx.systemPrompt
-    // resolves through the declared hard dependency.
     const sp = ctx.systemPrompt ?? ctx.get?.('systemPrompt')
     if (sp && typeof sp.section === 'function') {
       sp.section({
         name: V3_SECTION_NAME,
         order: V3_SECTION_ORDER,
-        text: () => (liveV3Mode() === 'off' ? '' : V3_SECTION_TEXT),
+        text: () => V3_SECTION_TEXT,
         interpolate: false,
       })
       v3SectionReady = true
-      log('info', `v3: TURN_END protocol section registered (order=${V3_SECTION_ORDER}, text reads the live mode; off renders nothing)`)
+      log('info', `turn-end: protocol section registered (order=${V3_SECTION_ORDER})`)
     } else {
-      log('warn', 'v3: systemPrompt service unavailable — protocol section not registered')
+      log('warn', 'turn-end: systemPrompt service unavailable — protocol section not registered')
     }
   } catch (error) {
-    log('warn', `v3: section registration suppressed: ${error instanceof Error ? error.message : String(error)}`)
+    log('warn', `turn-end: section registration suppressed: ${error instanceof Error ? error.message : String(error)}`)
   }
   ctx.on('agent/turn-stopping', ({ agent, turn, signal }) => {
     if (signal?.aborted === true) return
     try {
-      // v3.5.0 — the mode reads live: switching off from the settings page
-      // stops compliance logging and steering on the next turn boundary.
-      const mode = liveV3Mode()
-      if (mode === 'off') return
       const sid = agent?.session?.id ? String(agent.session.id) : null
       const record = sid ? v3StreamRecords.get(sid) : undefined
-      if (!record) return // no wrapped final stream observed; nothing to judge
+      if (!record) return
       if (record.hadMarker && record.hadToolCall) {
-        log('info', `v3: marker emitted alongside tool call (turn=${turn}) — ignoring stop compliance`)
+        log('info', `turn-end: marker emitted alongside tool call (turn=${turn}) — ignoring stop compliance`)
         return
       }
       if (record.hadMarker) {
-        log('info', `v3: marker-compliant stop (turn=${turn})`)
+        log('info', `turn-end: marker-compliant stop (turn=${turn})`)
         return
       }
-      if (record.hadToolCall) return // plans to continue; not a stop candidate
-      const tag = agentTag(agent)
-      if (mode === 'shadow') {
-        log('info', `v3 shadow: clean stop WITHOUT marker (turn=${turn}; agent=${tag}) — compliance miss recorded`)
-        return
-      }
-      const key = `${sid}@${turn}`
-      const steered = v3SteerCounts.get(key) ?? 0
-      if (steered >= v3MaxSteers) {
-        log('warn', `v3: clean stop without marker, steer bound reached (${steered}/${v3MaxSteers}, turn=${turn}) — standing down`)
-        return
-      }
-      if (typeof agent?.steer !== 'function') {
-        log('warn', `v3: agent.steer unavailable (turn=${turn}) — observe-only`)
-        return
-      }
-      while (v3SteerCounts.size >= 512 && !v3SteerCounts.has(key)) {
-        v3SteerCounts.delete(v3SteerCounts.keys().next().value)
-      }
-      v3SteerCounts.delete(key)
-      v3SteerCounts.set(key, steered + 1)
-      agent.steer(buildTurnEndNudgeMessage(steered + 1, v3MaxSteers))
-      log('info', `v3: steered bounded continuation ${steered + 1}/${v3MaxSteers} (turn=${turn}; agent=${tag})`)
+      if (record.hadToolCall) return
+      log('info', `turn-end: clean stop WITHOUT marker (turn=${turn}; agent=${agentTag(agent)}) — compliance miss recorded`)
     } catch (error) {
-      log('warn', `v3 marker steer suppressed: ${error instanceof Error ? error.message : String(error)}`)
+      log('warn', `turn-end compliance log suppressed: ${error instanceof Error ? error.message : String(error)}`)
     }
   })
   try {
@@ -1785,10 +1481,8 @@ export function apply(ctx, config) {
     // Loop-built requests arrive deep-frozen and read-only; we only wrap the
     // outgoing chunk iterator, so frozen options are never mutated.
     ctx.on('llm/stream', (options, next) => {
-      // v3.6.1 — the clean-view watchdog's authoritative basis is the actual
-      // final request assembled by the loop; run it here, where options.messages
-      // is exactly what the adapter is about to receive. Reading only, no
-      // request mutation; the final watcher never blocks the model call.
+      // Authoritative clean-view watchdog basis: the actual final request
+      // assembled by the loop. Read-only, never blocks the model call.
       watchFinalRequest(options)
       const sid = isAgentLoopRequest(options) && options?.sessionId ? String(options.sessionId) : null
       const record = { hadMarker: false, hadToolCall: false, at: Date.now() }
@@ -1802,9 +1496,9 @@ export function apply(ctx, config) {
       return wrapStreamForMarker(next(), record)
     })
     v3StripperReady = true
-    log('info', `v3: llm/stream marker stripper installed (mode=${v3Mode})`)
+    log('info', 'turn-end: llm/stream marker stripper installed')
   } catch (error) {
-    log('warn', `v3: llm/stream install suppressed: ${error instanceof Error ? error.message : String(error)}`)
+    log('warn', `turn-end: llm/stream install suppressed: ${error instanceof Error ? error.message : String(error)}`)
   }
 
   // -- Seam 9 (v3.3.0): incomplete-output fallback continuation --------------
@@ -1833,7 +1527,7 @@ export function apply(ctx, config) {
   // protocol text (the guard isolation in seams 1-3 keeps every
   // tool-name-filtered guard away from it).
   // v3.6.0 — dynamic assembly: the recovery tool's registration follows the
-  // LIVE switch state (fallbackContinue × live v3Mode × structural
+  // LIVE switch state (fallbackContinue × structural
   // premises). A boot with the feature or the protocol off no longer means
   // the tool can never appear: a settings flip re-runs
   // ensureFallbackAssembly (via the loader/volatile-update listener above)
@@ -1855,7 +1549,7 @@ export function apply(ctx, config) {
    * warn line, the tool stays absent, nothing pretends to run.
    */
   function ensureFallbackAssembly(trigger) {
-    const desired = liveFallbackContinue() && liveV3Mode() !== 'off' && fallbackStructuralOk()
+    const desired = liveFallbackContinue() && fallbackStructuralOk()
     if (desired === fallbackEnabled) {
       fallbackAssemblyError = null
       fallbackAssemblyFailureLogged = null
@@ -1948,7 +1642,6 @@ export function apply(ctx, config) {
   if (!fallbackEnabled) {
     const reasons = [
       ...(liveFallbackContinue() ? [] : ['fallbackContinue=false']),
-      ...(liveV3Mode() !== 'off' ? [] : ['v3Mode=off']),
       ...(v3SectionReady ? [] : ['section=unavailable']),
       ...(v3StripperReady ? [] : ['stripper=unavailable']),
       ...(fallbackWrapperReady ? [] : ['wrapper=unavailable']),
@@ -1957,21 +1650,13 @@ export function apply(ctx, config) {
     if (!fallbackStructuralOk()) {
       log('warn', `fallback continuation disabled: TURN_END protocol premises unmet (${reasons.join(', ')}) — recovery tool not registered, no synthetic injection (needs remount/restart)`)
     } else if (fallbackAssemblyError !== null) {
-      // ensureFallbackAssembly('boot') already logged the warn; emit the boot summary at info level.
       log('info', `fallback continuation inactive: recovery tool not registered (${reasons.join(', ')}) — recovery tool unavailable; retrying on the next step`)
-    } else if (v3EnvLocked) {
-      const hint = v3Env === 'off'
-        ? (liveFallbackContinue()
-          ? 'TLG_V3=off is a startup-level lock: settings-page mode edits do not apply; unset TLG_V3 and restart DSH to assemble'
-          : 'TLG_V3=off is a startup-level lock and fallbackContinue is off: enable that switch, unset TLG_V3, and restart DSH to assemble')
-        : `TLG_V3=${v3Env} is a startup-level lock: settings-page mode edits do not apply; switching the switch on re-registers it without a remount`
-      log('info', `fallback continuation inactive: recovery tool not registered (${reasons.join(', ')}) — ${hint}`)
     } else {
-      log('info', `fallback continuation inactive: recovery tool not registered (${reasons.join(', ')}) — switching the switch/mode on re-registers it without a remount`)
+      log('info', `fallback continuation inactive: recovery tool not registered (${reasons.join(', ')}) — switching it on re-registers without a remount`)
     }
   }
 
-  log('info', `active: replayAfter=${replayAfter} mode=${replayMode} reanchorAfter=${reanchorAfter} destructiveGuard=${destructiveGuard} cardAnswerReplay=${cardAnswerReplay}@${cardAnswerSimilarity} labelMap=${cardLabelMapping}@${cardLabelMapSimilarity} staleWriteHint=${staleWriteHint} readReplay=${readReplayMode}@${readReplayWindowMs} receiptCheck=${receiptCheck}(basis=full-visible-view; operator-side watch; in-context repair removed — v3.2.0 P0) createGuard=${createGuard}@${createGuardSimilarity}@${createGuardWindowMs}ms sideEffect=${sideEffectPolicy}@${sideEffectFoldWindowMs}ms declarationLint=${declarationLintEnabled} autoNudge=${autoNudgeEnabled} observe=${observeEnabled} v3=${v3Mode}@${v3MaxSteers} lintNudge=${lintAutoNudge} fallback=${fallbackEnabled}@${fallbackMaxPerTurn}/turn(dynamic-assembly) settings=on(volatile; same-signature family hot) envV3=${v3EnvLocked ? v3Env : 'unset'} envDisable=${process.env.TLG_DISABLE === '1'}`)
+  log('info', `active: replayAfter=${replayAfter} mode=${replayMode} reanchorAfter=${reanchorAfter} destructiveGuard=${destructiveGuard} cardAnswerReplay=${cardAnswerReplay}@${cardAnswerSimilarity} labelMap=${cardLabelMapping}@${cardLabelMapSimilarity} staleWriteHint=${staleWriteHint} readReplay=${readReplayMode}@${readReplayWindowMs} receiptCheck=${receiptCheck}(operator-only) sideEffect=${sideEffectPolicy}@${sideEffectFoldWindowMs}ms turnEnd=on fallback=${fallbackEnabled}@${fallbackMaxPerTurn}/turn envDisable=${process.env.TLG_DISABLE === '1'}`)
 }
 
 /**
@@ -2023,29 +1708,19 @@ function PatternArray(value, fallback) {
 
 export { Config } from './lib/config.js'
 export {
-  sortJsonValue, canonicalizeArguments, signatureKey, wildcardToRegExp,
+  canonicalizeArguments, signatureKey, wildcardToRegExp,
   extractTargetPath, fingerprintFileSync, fingerprintLine,
 } from './lib/signature.js'
 export {
   commandSimilarity, normalizeCommand, cardIntentText, textSimilarity,
-  createIntentText, optionLabelsOf, LABEL_MAP_AMBIGUITY_MARGIN,
+  optionLabelsOf, LABEL_MAP_AMBIGUITY_MARGIN,
   mapSelectedLabel, mapAnsweredCard, parseAnsweredCard,
 } from './lib/card-similarity.js'
 export {
-  previewArguments, foldSessionLedger,
-  buildSettlementReceipt, tailPendingToolCallIds,
-  annexReceiptToMessages,
+  previewArguments, foldSessionLedger, detectSettlementGaps,
+  ESCALATION_AGING_LIMIT, receiptTimeIso,
 } from './lib/settlement.js'
 export { createGuardState } from './lib/guard-state.js'
-export {
-  DECLARATION_NOTICE_MARKER, DECLARATION_NOTICE_TEXT, DECLARATION_NUDGE_TEXT,
-  DECLARATION_NUDGE_WINDOW_MS, extractMessageText, isDeclarationNoticeMessage,
-  buildDeclarationNoticeMessage, buildDeclarationNudgeMessage,
-  DECLARATION_COLON_TAIL_RE, DECLARATION_FORWARD_VERB_RE, isDeclarationTail,
-  classifyStreamAttempt, defaultStreamLogPath, appendStreamLog,
-  observeAssistantStreamFrame, lintDeclarationTail, countAssistantToolCalls,
-  lastAssistantTail, lintDeclarationTailFromMessages,
-} from './lib/declaration-lint.js'
 export { V3_TURN_END_MARKER } from './lib/turn-end.js'
 export {
   RECOVERY_TOOL_NAME, RECOVERY_CALL_ID_PREFIX, RECOVERY_RESULT_MARKER,

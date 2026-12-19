@@ -1,15 +1,13 @@
-/* @local/tool-ledger-guard — 设置页客户端半侧（v3.6.1）。
+/* @local/tool-ledger-guard — 设置页客户端半侧（v3.7.0）。
  *
  * 手写、免构建、零新增运行时依赖的 DSH client 模块：lazy-CJS factory 格式
  * （注册进 window.__ModuleLoader__，页面按需物化），React 取自 DSH 共享模块
  * 表，不打包副本；配置读写只走 ctx.configForms（设置服务共享镜像，宿主
  * 校验完整 Config、volatile 字段热提交），不依赖 DSH 私有源码路径。
  *
- * 职责只有展示与提交：读当前 profile 的 volatile 字段、渲染 5 组控件、
- * 把编辑写回设置层；依赖关系（TURN_END off ⇒ 续走不可用等）与环境变量
- * 启动级优先（envLockV3 / envV3Mode / envLockDisable，由挂载行启动表达式
- * 维护）如实呈现，运行时联动仍由插件主逻辑强制。纯函数（deriveGroups 等）
- * 单独导出供离线测试驱动，不依赖 DOM。
+ * 职责只有展示与提交：读当前 profile 的 volatile 字段、渲染 3 组控件、
+ * 把编辑写回设置层；`envLockDisable` 由挂载行启动表达式维护。纯函数
+ * （deriveGroups 等）单独导出供离线测试驱动，不依赖 DOM。
  */
 window.__ModuleLoader__.load({ id: "@local/tool-ledger-guard", factory: (require) => {
 var module = { exports: {} }; var exports = module.exports;
@@ -21,18 +19,12 @@ const SECTION_SLOT = "settings.section";
 const SECTION_ORDER = 70;
 const SECTION_LABEL = "工具护栏";
 
-const V3_MODES = ["off", "shadow", "active"];
 const REPLAY_MODES = ["all", "mutating", "off"];
 const READ_REPLAY_MODES = ["replay", "annotate", "off"];
 const SIDE_EFFECT_MODES = ["fold", "off"];
 const RECEIPT_MODES = ["annotate", "off"];
 
 const OPTION_LABELS = {
-  v3Mode: {
-    off: "关闭",
-    shadow: "仅记录",
-    active: "主动续写",
-  },
   replayMode: {
     all: "全部工具",
     mutating: "仅写与命令",
@@ -61,7 +53,6 @@ const DEFAULT_EXCLUDE = [
 ];
 
 const DEFAULT_CFG = {
-  v3Mode: "shadow",
   fallbackContinue: true,
   fallbackMaxPerTurn: 3,
   replayMode: "all",
@@ -70,8 +61,6 @@ const DEFAULT_CFG = {
   sideEffectPolicy: "fold",
   replayExclude: DEFAULT_EXCLUDE,
   receiptCheck: "annotate",
-  declarationLint: true,
-  autoNudge: true,
 };
 
 const EDITABLE_FIELDS = Object.keys(DEFAULT_CFG);
@@ -168,26 +157,14 @@ function overriddenFields(value, userLayer) {
   });
 }
 
-function isDefaultValue(value, userLayer) {
-  return overriddenFields(value, userLayer).length === 0;
-}
-
 /**
- * Derive the 5 control groups from the volatile snapshot value. Dependency
- * and env facts are DISPLAY-only: the plugin's own seams enforce them at
- * runtime; this page only tells the truth about what is in charge.
+ * Derive the 3 control groups from the volatile snapshot value.
  */
 function deriveGroups(value) {
   const allOff = pick(value && value.envLockDisable, false) === true;
-  const envV3 = pick(value && value.envLockV3, false) === true;
-  const envMode = envV3 ? String(pick(value && value.envV3Mode, "")).trim().toLowerCase() : "";
-  const hasValidEnvMode = envV3 && V3_MODES.includes(envMode);
-  const effectiveV3 = hasValidEnvMode ? envMode : pick(value && value.v3Mode, "shadow");
-  const v3Off = effectiveV3 === "off";
   const fallbackOn = pick(value && value.fallbackContinue, true) === true;
   const replayMode = pick(value && value.replayMode, "all");
   const replayExclude = pick(value && value.replayExclude, DEFAULT_EXCLUDE);
-  const lintOn = pick(value && value.declarationLint, true) === true;
 
   return {
     allDisabled: allOff,
@@ -196,30 +173,10 @@ function deriveGroups(value) {
       : null,
     groups: [
       {
-        key: "turn-end",
-        title: "TURN_END 协议",
-        tag: null,
-        desc: null,
-        controls: [{
-          field: "v3Mode",
-          kind: "select",
-          options: V3_MODES,
-          value: effectiveV3,
-          label: "协议模式",
-          tag: envV3 ? "环境变量锁定" : null,
-          desc: envV3
-            ? hasValidEnvMode
-              ? `由环境变量 TLG_V3 决定，当前生效 ${effectiveV3}，此处修改不生效。`
-              : "由环境变量 TLG_V3 决定，当前未上报有效取值，此处修改不生效。"
-            : "控制回合收尾标记；关闭后残缺续走同步停用。",
-          disabled: allOff || envV3,
-        }],
-      },
-      {
         key: "fallback",
         title: "残缺续走",
-        tag: v3Off ? "依赖 TURN_END 协议" : null,
-        desc: v3Off ? "协议关闭时不注入。" : null,
+        tag: null,
+        desc: "TURN_END 协议常驻；未打收尾标记且未调用工具时自动注入 turn_continue。",
         controls: [
           {
             field: "fallbackContinue",
@@ -228,7 +185,7 @@ function deriveGroups(value) {
             label: "启用续走",
             tag: null,
             desc: "模型未正常收尾时自动注入 turn_continue，关闭后立即注销。",
-            disabled: allOff || v3Off,
+            disabled: allOff,
           },
           {
             field: "fallbackMaxPerTurn",
@@ -239,7 +196,7 @@ function deriveGroups(value) {
             label: "每回合上限",
             tag: null,
             desc: "单回合最多注入次数，超限后报错并交由人工处理。",
-            disabled: allOff || v3Off || !fallbackOn,
+            disabled: allOff || !fallbackOn,
           },
         ],
       },
@@ -317,34 +274,6 @@ function deriveGroups(value) {
           desc: "记录已结算但模型未收到的工具结果，不写入模型上下文。",
           disabled: allOff,
         }],
-      },
-      {
-        key: "declaration",
-        title: "宣告尾检查",
-        tag: null,
-        desc: null,
-        controls: [
-          {
-            field: "declarationLint",
-            kind: "switch",
-            value: lintOn,
-            label: "启用检查",
-            tag: null,
-            desc: "模型声称将操作却未调用工具时，注入一次性提醒。",
-            disabled: allOff,
-          },
-          {
-            field: "autoNudge",
-            kind: "switch",
-            value: pick(value && value.autoNudge, true),
-            label: "自动提醒",
-            tag: !allOff && !v3Off ? "暂不生效" : null,
-            desc: !allOff && !v3Off
-              ? "TURN_END 开启时由协议接管收尾，此项暂不生效。"
-              : "检出宣告未执行时限频发送提醒；关闭检查后同步停用。",
-            disabled: allOff || !v3Off || !lintOn,
-          },
-        ],
       },
     ],
   };
@@ -797,7 +726,7 @@ function SettingsSection(props) {
 
   children.push(react.createElement("div", { key: "footer", className: "tlg-footer" },
     react.createElement("p", { key: "note", className: "tlg-note" },
-      "改动立即生效；TLG_V3 与 TLG_DISABLE 环境变量优先于此页。"),
+      "改动立即生效；TLG_DISABLE=1 环境变量优先于此页。"),
     react.createElement("button", {
       key: "reset",
       type: "button",
@@ -852,7 +781,6 @@ exports.DEFAULT_CFG = DEFAULT_CFG;
 exports.OPTION_LABELS = OPTION_LABELS;
 exports.deriveGroups = deriveGroups;
 exports.overriddenFields = overriddenFields;
-exports.isDefaultValue = isDefaultValue;
 exports.parseToolList = parseToolList;
 exports.formatToolList = formatToolList;
 exports.textListEquals = textListEquals;

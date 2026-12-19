@@ -3,8 +3,6 @@ export function createGuardState() {
   return {
     /** Agent -> { key, count, replayStreak } — reminder-style chain + replay-only streak. */
     chains: new WeakMap(),
-    /** v2.1.13-B — Agent flag: full receipt header already delivered once this session. */
-    receiptHeaderShown: new WeakSet(),
     /** Agent -> Map(signatureKey -> ledger entry). */
     ledgers: new WeakMap(),
     /** Agent -> pending card { tool, key, callId, atIso } while a card awaits the user. */
@@ -47,28 +45,9 @@ export function createGuardState() {
     /** Feature B annotate mode — exec -> prior settlement for the post-execute stamp. */
     annotateReadReplay: new WeakMap(),
     /**
-     * Feature G component A — in-flight assistant-stream attempt records,
-     * keyed `${attemptId}#${revision}`; finalized (and removed) on the end
-     * frame, with the winner archived into lastAttemptByTurn.
-     */
-    streamAttempts: new Map(),
-    /** Feature G — `${agentTag(agent)}|${turn}` -> latest finalized attempt record. */
-    lastAttemptByTurn: new Map(),
-    /** Feature G component B — Agent -> ms timestamp of the last steered nudge (rate limit). */
-    declNudgeAt: new WeakMap(),
-    /**
-     * v2.1.0 create guard — exec -> { sim, settledAt, callId, text } for the
-     * post-execute stamp, when a near-identical earlier creation was found at
-     * dispatch time (annotate mode only).
-     */
-    annotateCreate: new WeakMap(),
-    /**
-     * v2.1.0 receipt visibility — true once the one-time "receipt check
-     * unavailable" warning has been logged (operator side), so a persistently
-     * broken seam surfaces once instead of staying silently dead (the
-     * 2026-12-07 lesson: fail-soft ATE the evidence — zero receipts looked
-     * exactly like zero gaps). Clean view: the warning never enters the
-     * model context.
+     * True once the one-time "settlement watch unavailable" warning has been
+     * logged (operator side), so a persistently broken seam surfaces once
+     * instead of staying silently dead.
      */
     receiptSeamReported: false,
     /**
@@ -110,4 +89,12 @@ export function modeAllowsReplay(mode, toolName, mutatingPatterns) {
   if (mode === 'off') return false
   if (mode === 'mutating') return matchAny(mutatingPatterns, toolName)
   return true
+}
+
+/** Short operator-log identifier for an Agent object. */
+export function agentTag(agent) {
+  if (agent === null || agent === undefined) return 'unknown'
+  if (typeof agent.id === 'string' && agent.id.length > 0) return agent.id
+  if (typeof agent.session?.id === 'string' && agent.session.id.length > 0) return agent.session.id
+  return 'unknown'
 }
