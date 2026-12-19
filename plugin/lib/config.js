@@ -6,9 +6,9 @@ import z from '@deepseek-ai/schemastery'
  */
 export const Config = z.object({
   /** Replay from the Nth consecutive same-signature call. Minimum 2. */
-  replayAfter: z.number().default(2).volatile(),
+  replayAfter: z.number().step(1).min(2).default(2).volatile(),
   /** 'all' replays every tracked tool; 'mutating' only shell/fs mutators; 'off' records only. */
-  replayMode: z.string().default('all').volatile(),
+  replayMode: z.union(['all', 'mutating', 'off']).default('all').volatile(),
   /** Wildcard tool-name patterns eligible for replay tracking. */
   replayInclude: z.array(z.string()).default(['*']),
   /**
@@ -134,7 +134,7 @@ export const Config = z.object({
    * v3.6.0 — settings-page switch (volatile): the seam reads it LIVE, so
    * off ⇔ replay/annotate flips apply to the next request without a remount.
    */
-  readReplayMode: z.string().default('replay').volatile(),
+  readReplayMode: z.union(['off', 'annotate', 'replay']).default('replay').volatile(),
   /**
    * Feature F (v2.2.0) — side-effect window fold. A same-signature call on a
    * side-effect tool (sideEffectTools + shell + fs mutators) whose FIRST
@@ -147,7 +147,7 @@ export const Config = z.object({
    * it LIVE (and only for tools that pass the include/exclude filters), so
    * off ⇔ fold flips apply to the next request without a remount.
    */
-  sideEffectPolicy: z.string().default('fold').volatile(),
+  sideEffectPolicy: z.union(['off', 'fold']).default('fold').volatile(),
   /**
    * Tool-name wildcards treated as side-effect tools beyond shell + fs
    * mutators: spawn/send/schedule/task-board mutations where one execution
@@ -191,7 +191,7 @@ export const Config = z.object({
    * residual marker must never surface in a reply), but 'off' also disables
    * the fallback continuation entirely (see fallbackContinue).
    */
-  v3Mode: z.string().default('shadow').volatile(),
+  v3Mode: z.union(['off', 'shadow', 'active']).default('shadow').volatile(),
   /**
    * v3.5.0 — settings-page env facts (read-only diagnostics, never a user
    * control). true when TLG_V3 named a valid mode at boot: the TURN_END mode
@@ -236,7 +236,7 @@ export const Config = z.object({
    * user messages; see lib/settlement.js). 'off' disables the check
    * entirely (no detection, no logging).
    */
-  receiptCheck: z.string().default('annotate').volatile(),
+  receiptCheck: z.union(['off', 'annotate']).default('annotate').volatile(),
   /** Lookback window (ms) for the receipt check; 0 covers the whole session (default). */
   receiptWindowMs: z.number().default(0),
   /** Maximum settled items named in ONE receipt message (context-bloat guard). */
@@ -244,9 +244,8 @@ export const Config = z.object({
   /**
    * v2.1.2 — bound for card-answer bodies annexed into receipts (chars).
    * The v2.1.1 unbounded capture leaked ~9.7KB through the receipt channel
-   * during the 13:31 wedge (WEDGE-CASE-20261207). 800 keeps a card answer
-   * intact (a handful of labels + prose) while capping worst-case bloat:
-   * 8 items × 800 ≈ 6.4KB ceiling per receipt.
+   * during the 13:31 wedge (WEDGE-CASE-20261207). 4096 keeps typical card
+   * answers and truncated previews intact while capping worst-case bloat.
    */
   receiptBodyChars: z.number().default(4096),
 /**
@@ -279,7 +278,7 @@ export const Config = z.object({
   createGuard: z.string().default('annotate'),
   /** Tools the create guard watches (stateful creators only). */
   createGuardTools: z.array(z.string()).default([
-    'create_goal', 'team_task_create', 'subagent', 'schedule_create', 'workflow',
+    'create_goal', 'team_task_create', 'subagent', 'schedule_create',
   ]),
   /** Character-bigram similarity threshold for the create guard (same calibration as cardAnswerSimilarity). */
   createGuardSimilarity: z.number().default(0.35),
@@ -309,5 +308,5 @@ export const Config = z.object({
    */
   fallbackContinue: z.boolean().default(true).volatile(),
   /** v3.3.0 — fallback injections allowed per turn before the error terminal. */
-  fallbackMaxPerTurn: z.number().default(3).volatile(),
+  fallbackMaxPerTurn: z.number().step(1).min(1).default(3).volatile(),
 })

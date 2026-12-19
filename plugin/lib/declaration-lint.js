@@ -1,14 +1,25 @@
 import { appendFileSync, mkdirSync } from 'node:fs'
-import { join as pathJoin } from 'node:path'
+import { dirname as pathDirname, join as pathJoin } from 'node:path'
 import { homedir as osHomedir } from 'node:os'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
+
+const anonymousAgentTags = new WeakMap()
+let nextAnonymousAgentTag = 0
 
 /**
  * Stable tag for an agent object in logs and activity records.
  * Shared by the stream/lint helpers below and the assembly in ../index.js.
  */
 export function agentTag(agent) {
-  return typeof agent?.id === 'string' ? agent.id : 'agent'
+  if (typeof agent?.id === 'string' && agent.id.length > 0) return agent.id
+  if (agent === null || (typeof agent !== 'object' && typeof agent !== 'function')) return 'agent'
+  let tag = anonymousAgentTags.get(agent)
+  if (tag === undefined) {
+    nextAnonymousAgentTag += 1
+    tag = `agent-${nextAnonymousAgentTag}`
+    anonymousAgentTags.set(agent, tag)
+  }
+  return tag
 }
 
 // ---------------------------------------------------------------------------
@@ -41,6 +52,22 @@ const STREAM_TAIL_CHARS = 4000
 
 /** Distinct tool-call id cap per attempt. */
 const STREAM_TOOLCALL_ID_CAP = 16
+
+/** LRU caps for in-flight stream attempts and finalized turn records. */
+const MAX_STREAM_ATTEMPTS = 512
+const MAX_LAST_ATTEMPTS = 512
+
+function setBounded(map, key, value, maxSize) {
+  if (map.has(key)) {
+    map.delete(key)
+  } else {
+    while (map.size >= maxSize) {
+      const oldestKey = map.keys().next().value
+      map.delete(oldestKey)
+    }
+  }
+  map.set(key, value)
+}
 
 /** Concatenate the text blocks of one message (defensive across shapes). */
 export function extractMessageText(message) {
@@ -132,7 +159,7 @@ export function defaultStreamLogPath() {
 
 export function appendStreamLog(record, log, logPath = defaultStreamLogPath()) {
   try {
-    mkdirSync(pathJoin(osHomedir(), '.dsh', 'logs'), { recursive: true })
+    mkdirSync(pathDirname(logPath), { recursive: true })
   } catch {
     /* the append below reports its own failure */
   }
@@ -154,7 +181,7 @@ export function observeAssistantStreamFrame(agent, frame, streamAttempts, lastAt
   if (frame === null || typeof frame !== 'object') return
   const attemptKey = `${String(frame.attemptId)}#${String(frame.revision)}`
   if (frame.type === 'start') {
-    streamAttempts.set(attemptKey, {
+    setBounded(streamAttempts, attemptKey, {
       agent: agentTag(agent),
       attemptId: String(frame.attemptId),
       revision: frame.revision,
@@ -170,7 +197,7 @@ export function observeAssistantStreamFrame(agent, frame, streamAttempts, lastAt
       end: null,
       tail: '',
       startedAt: Date.now(),
-    })
+    }, MAX_STREAM_ATTEMPTS)
     return
   }
   const record = streamAttempts.get(attemptKey)
@@ -197,6 +224,19 @@ export function observeAssistantStreamFrame(agent, frame, streamAttempts, lastAt
         break
       case 'block-end':
         record.blockEnds += 1
+        if (chunk.block !== null && typeof chunk.block === 'object') {
+          if (chunk.block.type === 'tool-call' || chunk.block.type === 'tool_use' || chunk.block.type === 'toolCall') {
+            if (record.toolCallChunks === 0) record.toolCallChunks += 1
+            if (chunk.block.id && record.toolCallIds.length < STREAM_TOOLCALL_ID_CAP && !record.toolCallIds.includes(chunk.block.id)) {
+              record.toolCallIds.push(chunk.block.id)
+            }
+          } else if (chunk.block.type === 'text' && typeof chunk.block.text === 'string' && chunk.block.text.length > 0) {
+            if (record.textChunks === 0) record.textChunks += 1
+            if (!record.tail.endsWith(chunk.block.text)) {
+              record.tail = chunk.block.text.slice(-STREAM_TAIL_CHARS)
+            }
+          }
+        }
         break
       case 'finish':
         record.finish = typeof chunk.reason === 'string' ? chunk.reason : (chunk.reason?.kind ?? null)
@@ -212,7 +252,7 @@ export function observeAssistantStreamFrame(agent, frame, streamAttempts, lastAt
       : 'abandoned'
     record.class = classifyStreamAttempt(record)
     record.durMs = Date.now() - record.startedAt
-    lastAttemptByTurn.set(`${record.agent}|${record.turn}`, record)
+    setBounded(lastAttemptByTurn, `${record.agent}|${record.turn}`, record, MAX_LAST_ATTEMPTS)
     streamAttempts.delete(attemptKey)
     appendStreamLog(record, log, logPath)
     log?.('info', `stream observed: ${record.agent} turn=${record.turn} step=${record.step} class=${record.class} text=${record.textChunks} reasoning=${record.reasoningChunks} toolCall=${record.toolCallChunks} blocks=${record.blockStarts}/${record.blockEnds} finish=${record.finish} end=${record.end} durMs=${record.durMs}`)
@@ -255,11 +295,23 @@ export function countAssistantToolCalls(message) {
 }
 
 /** Last assistant message text + tool-call count (defensive across shapes). */
-export function lastAssistantTail(messages) {
+export function lastAssistantTail(messages, options = {}) {
   if (!Array.isArray(messages)) return null
+  const hasTurnFilter = typeof options.turn === 'number'
+  const hasMinTurnFilter = typeof options.minTurn === 'number'
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const message = messages[i]
-    if (message?.role !== 'assistant') continue
+    if (message === null || typeof message !== 'object') continue
+    if (message.role === 'user') {
+      if (isDeclarationNoticeMessage(message)) continue
+      return null
+    }
+    if (message.role !== 'assistant') continue
+    const messageTurn = typeof message.turn === 'number'
+      ? message.turn
+      : (typeof message.source?.turn === 'number' ? message.source.turn : undefined)
+    if (hasTurnFilter && messageTurn !== undefined && messageTurn !== options.turn) return null
+    if (hasMinTurnFilter && messageTurn !== undefined && messageTurn < options.minTurn) return null
     return { text: extractMessageText(message), toolCalls: countAssistantToolCalls(message) }
   }
   return null
@@ -274,8 +326,8 @@ export function lastAssistantTail(messages) {
  * rate-limit timestamp is stamped only on the actual steer path.
  */
 export function lintDeclarationTailFromMessages(agent, messages, state, options = {}) {
-  const { autoNudge = true, now = Date.now() } = options
-  const tail = lastAssistantTail(messages)
+  const { autoNudge = true, now = Date.now(), turn, minTurn } = options
+  const tail = lastAssistantTail(messages, { turn, minTurn })
   if (tail === null) return { verdict: 'no-stream' }
   if (tail.toolCalls > 0) return { verdict: 'has-tool-calls' }
   if (!isDeclarationTail(tail.text)) return { verdict: 'not-declaration' }

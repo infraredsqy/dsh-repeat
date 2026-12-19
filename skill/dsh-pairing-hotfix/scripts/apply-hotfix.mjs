@@ -20,12 +20,24 @@ import crypto from "node:crypto";
 
 const MARKER = "dsh-pairing-hotfix";
 const target = process.argv[2];
-if (!target || !fs.existsSync(target)) {
+let targetStat;
+try {
+  targetStat = target ? fs.statSync(target) : undefined;
+} catch {
+  targetStat = undefined;
+}
+if (!target || !targetStat?.isFile()) {
   console.error("usage: node apply-hotfix.mjs <dsh-llm-deepseek/lib/index.js>");
   process.exit(2);
 }
 let src = fs.readFileSync(target, "utf8");
-const crlf = src.includes("\r\n");
+const hasCrlf = src.includes("\r\n");
+const hasBareLf = /(^|[^\r])\n/.test(src);
+if (hasCrlf && hasBareLf) {
+  console.error("ABORT: target file has mixed CRLF/LF line endings — normalize before patching.");
+  process.exit(1);
+}
+const crlf = hasCrlf;
 const fx = (s) => (crlf ? s.replace(/\n/g, "\r\n") : s);
 const md5 = (s) => crypto.createHash("md5").update(s).digest("hex");
 
@@ -118,16 +130,29 @@ const baselineRegion = fx(
 );
 const pristine = src.includes(baselineRegion);
 if (!pristine) {
+  const actualStart = src.indexOf(fx("\tlet pending = /* @__PURE__ */ new Set();\n"));
+  const actualEnd = src.indexOf(fx("\tif (pending.size > 0) throw new LlmError(\"DeepSeek Messages history ends with unresolved tools\", \"INVALID_REQUEST\");\n"));
+  const actualRegion = actualStart >= 0 && actualEnd > actualStart
+    ? src.slice(actualStart, actualEnd + fx("\tif (pending.size > 0) throw new LlmError(\"DeepSeek Messages history ends with unresolved tools\", \"INVALID_REQUEST\");\n").length)
+    : undefined;
   console.error("DRIFT-WARNING: 目标区域与 v0.2.2-rc.5 基线不一致，但锚点与上下文断言全部命中——判定为可安全打补丁的良性漂移。");
   console.error(`基线区域 md5: ${md5(baselineRegion)}`);
+  if (actualRegion !== undefined) console.error(`当前区域 md5: ${md5(actualRegion)}`);
 }
 
-// ---- 应用（先备份） ----
+// ---- 应用（先备份，再原子写回） ----
 const backup = `${target}.bak-hotfix-${new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14)}`;
 fs.copyFileSync(target, backup);
 const before = src.split(/\r?\n/).length;
 for (const e of edits) src = src.replace(fx(e.old), fx(e.new));
-fs.writeFileSync(target, src);
+const tmpTarget = `${target}.tmp-hotfix-${process.pid}`;
+try {
+  fs.writeFileSync(tmpTarget, src);
+  fs.renameSync(tmpTarget, target);
+} catch (err) {
+  try { fs.rmSync(tmpTarget, { force: true }); } catch {}
+  throw err;
+}
 
 // ---- 写后自检 ----
 const markerCount = src.split(MARKER).length - 1;

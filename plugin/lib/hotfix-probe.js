@@ -22,30 +22,60 @@ export function probeHotfixPresence() {
 }
 function probeHotfixPresenceUncached() {
   const marker = 'dsh-pairing-hotfix'
-  const candidates = []
+  let primaryCandidate
   try {
-    candidates.push(createRequire(import.meta.url).resolve('@deepseek-ai/dsh-llm-deepseek'))
+    primaryCandidate = createRequire(import.meta.url).resolve('@deepseek-ai/dsh-llm-deepseek')
   } catch {}
-  const roots = [
-    pathJoin(osHomedir(), 'AppData', 'Local', 'npm-cache', '_npx'),
-    pathJoin(osHomedir(), '.npm', '_npx'),
-  ]
+  if (primaryCandidate) {
+    try {
+      const text = readFileSync(primaryCandidate, 'utf8')
+      return { present: text.includes(marker), resolved: true, source: primaryCandidate }
+    } catch {}
+  }
+  const rootSet = new Set()
+  const addRoot = (rootDir) => {
+    if (typeof rootDir === 'string' && rootDir.length > 0) rootSet.add(rootDir)
+  }
+  if (process.env.npm_config_cache) addRoot(pathJoin(process.env.npm_config_cache, '_npx'))
+  if (process.env.NPM_CONFIG_CACHE) addRoot(pathJoin(process.env.NPM_CONFIG_CACHE, '_npx'))
+  if (process.env.LOCALAPPDATA) addRoot(pathJoin(process.env.LOCALAPPDATA, 'npm-cache', '_npx'))
+  addRoot(pathJoin(osHomedir(), 'AppData', 'Local', 'npm-cache', '_npx'))
+  addRoot(pathJoin(osHomedir(), '.npm', '_npx'))
+  const seenCandidates = new Set()
+  if (primaryCandidate) seenCandidates.add(primaryCandidate)
   const fallback = []
-  for (const rootDir of roots) {
+  for (const rootDir of rootSet) {
     let names = []
     try { names = readdirSync(rootDir) } catch { continue }
     for (const dirName of names) {
-      fallback.push(pathJoin(rootDir, dirName, 'node_modules', '@deepseek-ai', 'dsh-llm-deepseek', 'lib', 'index.js'))
+      const candidate = pathJoin(rootDir, dirName, 'node_modules', '@deepseek-ai', 'dsh-llm-deepseek', 'lib', 'index.js')
+      if (seenCandidates.has(candidate)) continue
+      seenCandidates.add(candidate)
+      let st
+      try { st = statSync(candidate) } catch { continue }
+      if (!st.isFile()) continue
+      fallback.push({ path: candidate, mtimeMs: st.mtimeMs })
     }
   }
-  fallback.sort((a, b) => {
-    try { return statSync(b).mtimeMs - statSync(a).mtimeMs } catch { return 0 }
-  })
-  candidates.push(...fallback)
-  for (const candidate of candidates) {
+  fallback.sort((a, b) => (b.mtimeMs - a.mtimeMs) || a.path.localeCompare(b.path))
+  let best
+  for (const item of fallback) {
     let text
-    try { text = readFileSync(candidate, 'utf8') } catch { continue }
-    return { present: text.includes(marker), resolved: true, source: candidate }
+    try { text = readFileSync(item.path, 'utf8') } catch { continue }
+    const present = text.includes(marker)
+    if (best === undefined) {
+      best = { present, resolved: true, source: item.path, mtimeMs: item.mtimeMs }
+      if (!present) break
+      continue
+    }
+    if (item.mtimeMs < best.mtimeMs) break
+    if (!present) {
+      best = { present: false, resolved: true, source: item.path, mtimeMs: item.mtimeMs }
+      break
+    }
+  }
+  if (best !== undefined) {
+    return { present: best.present, resolved: true, source: best.source }
   }
   return { present: false, resolved: false, source: '' }
 }

@@ -194,25 +194,54 @@ export function mapSelectedLabel(label, optionLabels, options = {}) {
  * replay banner.
  */
 export function mapAnsweredCard(oldArguments, answeredValue, newArguments, options = {}) {
-  const questionsOf = (args) => args !== null && typeof args === 'object'
+  const hasNonEmptyId = (item) => item !== null && typeof item === 'object'
+    && typeof item.id === 'string' && item.id.length > 0
+  const questionEntriesOf = (args) => args !== null && typeof args === 'object'
     && Array.isArray(args.questions)
-    ? [...args.questions].sort((a, b) => String(a?.id ?? '').localeCompare(String(b?.id ?? '')))
+    ? args.questions
+      .map((question, rawIndex) => ({ question, rawIndex }))
+      .sort((a, b) => String(a.question?.id ?? '').localeCompare(String(b.question?.id ?? '')))
     : []
   const answers = answeredValue !== null && typeof answeredValue === 'object'
     && Array.isArray(answeredValue.answers)
     ? answeredValue.answers
     : []
-  const oldQuestions = questionsOf(oldArguments)
-  const newQuestions = questionsOf(newArguments)
+  const oldEntries = questionEntriesOf(oldArguments)
+  const newEntries = questionEntriesOf(newArguments)
+  const oldQuestions = oldEntries.map(entry => entry.question)
+  const newQuestions = newEntries.map(entry => entry.question)
   if (oldQuestions.length === 0 || oldQuestions.length !== newQuestions.length) return undefined
   if (answers.length === 0) return undefined
   const mapping = []
   const rewrittenAnswers = []
-  for (const answer of answers) {
+  const usedOldIndices = new Set()
+  for (let answerIndex = 0; answerIndex < answers.length; answerIndex++) {
+    const answer = answers[answerIndex]
     if (answer === null || typeof answer !== 'object') return undefined
-    const oldIndex = oldQuestions.findIndex(q => q !== null && typeof q === 'object' && q.id === answer.id)
-    if (oldIndex < 0) return undefined
-    const pool = optionLabelsOf({ questions: [newQuestions[oldIndex]] })
+    let oldIndex = -1
+    if (hasNonEmptyId(answer)) {
+      const matches = []
+      for (let i = 0; i < oldQuestions.length; i++) {
+        const q = oldQuestions[i]
+        if (hasNonEmptyId(q) && q.id === answer.id) matches.push(i)
+      }
+      if (matches.length !== 1) return undefined
+      oldIndex = matches[0]
+    } else {
+      if (answers.length !== oldQuestions.length) return undefined
+      oldIndex = oldEntries.findIndex(entry => entry.rawIndex === answerIndex && !hasNonEmptyId(entry.question))
+    }
+    if (oldIndex < 0 || usedOldIndices.has(oldIndex)) return undefined
+    usedOldIndices.add(oldIndex)
+    const targetQuestion = newQuestions[oldIndex]
+    if (hasNonEmptyId(targetQuestion)) {
+      let targetIdMatches = 0
+      for (const q of newQuestions) {
+        if (hasNonEmptyId(q) && q.id === targetQuestion.id) targetIdMatches++
+      }
+      if (targetIdMatches !== 1) return undefined
+    }
+    const pool = optionLabelsOf({ questions: [targetQuestion] })
     const selected = Array.isArray(answer.selected) ? answer.selected : []
     const mappedSelected = []
     for (const label of selected) {
@@ -225,7 +254,9 @@ export function mapAnsweredCard(oldArguments, answeredValue, newArguments, optio
       if (!mapped.exact) mapping.push({ from: label, to: mapped.label, sim: mapped.sim })
       mappedSelected.push(mapped.label)
     }
-    rewrittenAnswers.push({ ...answer, selected: mappedSelected })
+    const rewrittenAnswer = { ...answer, selected: mappedSelected }
+    if (hasNonEmptyId(targetQuestion)) rewrittenAnswer.id = targetQuestion.id
+    rewrittenAnswers.push(rewrittenAnswer)
   }
   return { value: { ...answeredValue, answers: rewrittenAnswers }, mapping }
 }
@@ -237,7 +268,8 @@ export function mapAnsweredCard(oldArguments, answeredValue, newArguments, optio
  * an answer it cannot read.
  */
 export function parseAnsweredCard(entry) {
-  const fromAnswers = (answers) => {
+  const fromAnswers = (source) => {
+    const answers = source.answers
     if (!Array.isArray(answers)) return undefined
     const labels = []
     for (const answer of answers) {
@@ -248,12 +280,12 @@ export function parseAnsweredCard(entry) {
         }
       }
     }
-    return { labels, value: { answers } }
+    return { labels, value: { ...source, answers } }
   }
   if (entry !== null && typeof entry === 'object'
     && entry.value !== undefined && entry.value !== null
     && typeof entry.value === 'object' && Array.isArray(entry.value.answers)) {
-    const parsed = fromAnswers(entry.value.answers)
+    const parsed = fromAnswers(entry.value)
     if (parsed !== undefined) return parsed
   }
   const content = entry !== null && typeof entry === 'object' ? entry.content : undefined
@@ -264,7 +296,7 @@ export function parseAnsweredCard(entry) {
       try {
         const parsedText = JSON.parse(block.text)
         if (parsedText !== null && typeof parsedText === 'object' && Array.isArray(parsedText.answers)) {
-          const parsed = fromAnswers(parsedText.answers)
+          const parsed = fromAnswers(parsedText)
           if (parsed !== undefined) return parsed
         }
       } catch {

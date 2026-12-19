@@ -118,7 +118,11 @@ export function freshnessNote(entry) {
 // carry outcome content only. Bannerless text passes through unchanged.
 function stripReplayBanner(text) {
   const marker = '>> outcome: '
-  if (typeof text === 'string' && (text.startsWith('[tool-ledger-guard] replayed:') || text.startsWith('[tool-ledger-guard] answered-replay:'))) {
+  if (typeof text === 'string' && (
+    text.startsWith('[tool-ledger-guard] replayed:')
+    || text.startsWith('[tool-ledger-guard] answered-replay:')
+    || text.startsWith('[tool-ledger-guard] side-effect fold:')
+  )) {
     const at = text.indexOf(marker)
     if (at !== -1) return text.slice(at + marker.length)
   }
@@ -127,9 +131,10 @@ function stripReplayBanner(text) {
 function bodyPreviewOf(rawText, receiptBodyChars) {
   const body = stripReplayBanner(rawText)
   if (body.length === 0) return undefined
-  return body.length > receiptBodyChars
-    ? body.slice(0, receiptBodyChars - 70) + ' …[truncated: ' + (receiptBodyChars - 70) + '/' + body.length + ' chars — re-issue compressed or targeted]'
-    : body
+  if (body.length <= receiptBodyChars) return body
+  const keep = receiptBodyChars - 70
+  if (keep <= 0) return body.slice(0, Math.max(0, receiptBodyChars))
+  return body.slice(0, keep) + ' …[truncated: ' + keep + '/' + body.length + ' chars — re-issue compressed or targeted]'
 }
 
 // v2.1.8 — escalation aging exit: count how many PRIOR settlement receipts
@@ -179,7 +184,15 @@ function flattenResultContent(content) {
 }
 export function publishSessionToRecoverySlot(session) {
   const slot = globalThis.__dshWireResultRecovery
-  if (slot !== undefined && typeof slot === 'object') slot.session = session
+  if (slot === undefined || typeof slot !== 'object') return
+  // Hold a WeakRef when available so a finished session is never pinned by the
+  // process-global recovery slot. Callers that hold a session should prefer
+  // `slot.lookup(session, callId)` to avoid cross-session races.
+  if (typeof WeakRef === 'function' && session !== null && typeof session === 'object') {
+    slot._sessionRef = new WeakRef(session)
+  } else {
+    slot._sessionFallback = session
+  }
 }
 export function lookupRecoveredResult(session, callId) {
   const miss = { found: false }
@@ -212,7 +225,7 @@ export function lookupRecoveredResult(session, callId) {
 }
 export function foldSessionLedger(events, options = {}) {
   // v2.1.2 — receiptBodyChars bounds card-answer bodies carried in receipts
-  // (default 800; the fold stays a pure function — knob passed by the caller).
+  // (default 4096; the fold stays a pure function — knob passed by the caller).
   const receiptBodyChars = Number.isInteger(options.receiptBodyChars)
     ? options.receiptBodyChars
     : 4096
@@ -408,6 +421,7 @@ export function buildSettlementReceipt(prefix, events, options = {}) {
     !(windowMs > 0) || !Number.isFinite(time) || now - time <= windowMs
 
   const missing = []
+  let skippedEscalated = 0
   for (const [callId, call] of ledger.calls) {
     const settle = ledger.settled.get(callId)
     if (settle === undefined) continue // unsettled — native pairing owns it
@@ -422,11 +436,11 @@ export function buildSettlementReceipt(prefix, events, options = {}) {
     const wedgeEscalation = ledger.receiptedCallIds.has(callId)
     if (ledger.shadowedSeqs.has(settle.seq)) continue // compacted on purpose
     if (!wedgeEscalation && !withinWindow(settle.time)) continue
-    if (wedgeEscalation && settle.bodyPreview === undefined) continue // nothing useful to escalate with
+    if (wedgeEscalation && settle.bodyPreview === undefined) { skippedEscalated += 1; continue } // nothing useful to escalate with
     // v2.1.8 — aging exit: enough prior receipts have escalated this item;
     // stop re-rendering it into further receipts (ledger and covered-entry
     // semantics untouched; msg items never reach this path).
-    if (wedgeEscalation && countPriorEscalationRenders(prefix, callId) >= ESCALATION_AGING_LIMIT) continue
+    if (wedgeEscalation && countPriorEscalationRenders(prefix, callId) >= ESCALATION_AGING_LIMIT) { skippedEscalated += 1; continue }
     // v2.1.2 (P4): pull the subagent name out of the launch args for the hint.
     let subagentName
     if (call.name === 'subagent') {
@@ -444,7 +458,7 @@ export function buildSettlementReceipt(prefix, events, options = {}) {
     if (!withinWindow(entry.time)) continue
     missing.push({ kind: 'message', seq: entry.seq, id, time: entry.time, content: entry.content })
   }
-  if (missing.length === 0) return undefined
+  if (missing.length === 0) return skippedEscalated > 0 ? { items: [], allItems: [], skippedEscalated, text: '', summary: '', headerFull: false } : undefined
 
   missing.sort((a, b) => a.seq - b.seq)
   const items = missing.length > maxItems ? missing.slice(missing.length - maxItems) : missing
@@ -591,7 +605,7 @@ export function buildSettlementReceipt(prefix, events, options = {}) {
   // Instead we return the bare text + summary; the caller annexes it onto the
   // last tool-role message, or appends it standalone at the tail when the
   // pairing check proves that safe (v2.1.13 — no user-message merging).
-  return { message, items, allItems: missing, text, summary, headerFull: !headerShown && !allCovered }
+  return { message, items, allItems: missing, ...(skippedEscalated > 0 ? { skippedEscalated } : {}), text: coveredText, summary, headerFull: !headerShown && !allCovered }
 }
 
 // ---------------------------------------------------------------------------
@@ -633,7 +647,7 @@ export function tailPendingToolCallIds(messages) {
       pending.clear()
       const blocks = Array.isArray(message.content) ? message.content : []
       for (const block of blocks) {
-        if (block?.type === 'tool_use' && typeof block.id === 'string' && block.id.length > 0) {
+        if ((block?.type === 'tool_use' || block?.type === 'tool-call') && typeof block.id === 'string' && block.id.length > 0) {
           pending.add(block.id)
         }
       }
