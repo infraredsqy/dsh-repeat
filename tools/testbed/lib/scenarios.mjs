@@ -1032,9 +1032,9 @@ const SCENARIOS = {
   },
 
   'duplicate-calls-not-counted': {
-    description: '场景 10 · 重复业务调用不计数：重复执行后一次续走注入按 1/3 计数，随后健康收口不再触发',
+    description: '场景 10 · 重复业务调用不计数：重复调用记录后一次续走注入按 1/3 计数，随后健康收口不再触发',
     trigger: "fake-gateway --fault-seq 'duplicate-tool-call,drop-turn-end,none'：序数 1 把业务调用复制为 2 份；序数 2 丢完成标记（残缺收口→恰一次注入）；序数 3 透传完整收尾",
-    dshVisibility: '两份重复业务调用照常执行；恢复调用的 call-id 序号证明业务调用未计入 fallback 预算',
+    dshVisibility: '会话记录两份重复业务调用（第 2 份由插件去重回放而非重复执行）；恢复调用的 call-id 序号证明业务调用未计入 fallback 预算',
     arms: ['enabled'],
     gateway: { faultSeq: ['duplicate-tool-call', 'drop-turn-end', 'none'] },
     modelArgs: [],
@@ -1070,7 +1070,7 @@ const SCENARIOS = {
       {
         id: 'session-business-count-uncounted',
         scope: 'session',
-        expect: '会话：2 次业务 read 执行 + 恰 1 次恢复调用，其 call-id 序号为 -1（业务调用未计入预算）；3 个结果全部非空',
+        expect: '会话：2 次业务 read 调用记录（不区分实际执行与去重回放）+ 恰 1 次恢复调用，其 call-id 序号为 -1（业务调用未计入预算）；3 个结果全部非空',
         check: (ev) => {
           const ids = ev.session.recoveryCallIds ?? [];
           return {
