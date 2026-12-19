@@ -151,7 +151,8 @@ function textListEquals(names, current) {
 function valueEqualsDefault(field, value) {
   const def = DEFAULT_CFG[field];
   if (Array.isArray(def)) {
-    return Array.isArray(value) && textListEquals(value, def);
+    const effective = pick(value, def);
+    return Array.isArray(effective) && textListEquals(effective, def);
   }
   return pick(value, def) === def;
 }
@@ -180,10 +181,12 @@ function deriveGroups(value) {
   const allOff = pick(value && value.envLockDisable, false) === true;
   const envV3 = pick(value && value.envLockV3, false) === true;
   const envMode = envV3 ? String(pick(value && value.envV3Mode, "")).trim().toLowerCase() : "";
-  const effectiveV3 = envV3 && V3_MODES.includes(envMode) ? envMode : pick(value && value.v3Mode, "shadow");
+  const hasValidEnvMode = envV3 && V3_MODES.includes(envMode);
+  const effectiveV3 = hasValidEnvMode ? envMode : pick(value && value.v3Mode, "shadow");
   const v3Off = effectiveV3 === "off";
   const fallbackOn = pick(value && value.fallbackContinue, true) === true;
   const replayMode = pick(value && value.replayMode, "all");
+  const replayExclude = pick(value && value.replayExclude, DEFAULT_EXCLUDE);
   const lintOn = pick(value && value.declarationLint, true) === true;
 
   return {
@@ -205,7 +208,9 @@ function deriveGroups(value) {
           label: "协议模式",
           tag: envV3 ? "环境变量锁定" : null,
           desc: envV3
-            ? `由环境变量 TLG_V3 决定，当前生效 ${effectiveV3}，此处修改不生效。`
+            ? hasValidEnvMode
+              ? `由环境变量 TLG_V3 决定，当前生效 ${effectiveV3}，此处修改不生效。`
+              : "由环境变量 TLG_V3 决定，当前未上报有效取值，此处修改不生效。"
             : "控制回合收尾标记；关闭后残缺续走同步停用。",
           disabled: allOff || envV3,
         }],
@@ -288,8 +293,8 @@ function deriveGroups(value) {
           {
             field: "replayExclude",
             kind: "textlist",
-            value: formatToolList(pick(value && value.replayExclude, [])),
-            current: pick(value && value.replayExclude, []),
+            value: formatToolList(replayExclude),
+            current: replayExclude === DEFAULT_EXCLUDE ? DEFAULT_EXCLUDE.slice() : replayExclude,
             label: "排除名单",
             tag: null,
             desc: "名单内工具跳过重放与折叠；每行一个，失焦自动保存。",
@@ -428,28 +433,72 @@ function SwitchControl(props) {
   });
 }
 
+/** Invoke a control write callback and run `onFail` on sync false, throw, or rejection. */
+function runWrite(onWrite, value, onFail) {
+  if (typeof onWrite !== "function") return;
+  let result;
+  try {
+    result = onWrite(value);
+  } catch (error) {
+    onFail();
+    return;
+  }
+  if (result === false) {
+    onFail();
+    return;
+  }
+  if (result !== null && result !== undefined && typeof result.then === "function") {
+    result.then((accepted) => {
+      if (accepted === false) onFail();
+    }, () => onFail());
+  }
+}
+
 function NumberControl(props) {
   const [draft, setDraft] = react.useState(String(props.value));
   const [invalid, setInvalid] = react.useState(false);
-  react.useEffect(() => { setDraft(String(props.value)); setInvalid(false); }, [props.value]);
-  const currentVal = Number(props.value);
+  const [writeState] = react.useState(() => ({ seq: 0, latestValue: props.value }));
+  writeState.latestValue = props.value;
+  react.useEffect(() => {
+    writeState.seq += 1;
+    setDraft(String(props.value));
+    setInvalid(false);
+  }, [props.value, writeState]);
+  const currentValid = isIntAtLeast(props.value, props.min);
   const disabled = props.disabled === true;
+  const dispatchWrite = (next) => {
+    const seq = ++writeState.seq;
+    runWrite(props.onWrite, next, () => {
+      if (writeState.seq === seq) {
+        setDraft(String(writeState.latestValue));
+        setInvalid(false);
+      }
+    });
+  };
   const commit = () => {
     const trimmed = String(draft).trim();
     const raw = trimmed === "" ? NaN : Number(trimmed);
     if (isIntAtLeast(raw, props.min)) {
       setInvalid(false);
-      if (raw !== props.value) props.onWrite(raw);
+      if (raw !== props.value) dispatchWrite(raw);
     } else {
       setInvalid(true);
     }
   };
   const step = (delta) => {
     if (disabled) return;
-    const next = Math.max(props.min, currentVal + delta);
+    if (!isIntAtLeast(props.value, props.min)) {
+      setInvalid(true);
+      return;
+    }
+    const next = Math.max(props.min, props.value + delta);
+    if (!isIntAtLeast(next, props.min)) {
+      setInvalid(true);
+      return;
+    }
     setInvalid(false);
     setDraft(String(next));
-    if (next !== props.value) props.onWrite(next);
+    if (next !== props.value) dispatchWrite(next);
   };
   const stepper = react.createElement("div", {
     className: invalid ? "tlg-stepper is-invalid" : "tlg-stepper",
@@ -458,7 +507,7 @@ function NumberControl(props) {
     type: "button",
     className: "tlg-step-btn",
     "aria-label": `减少${props.label}`,
-    disabled: disabled || currentVal <= props.min,
+    disabled: disabled || !currentValid || props.value <= props.min,
     onClick: () => step(-1),
   }, "−"),
   react.createElement("input", {
@@ -470,14 +519,17 @@ function NumberControl(props) {
     "aria-invalid": invalid ? "true" : undefined,
     title: invalid ? `请输入不小于 ${props.min} 的整数` : undefined,
     disabled,
-    onChange: (event) => setDraft(event.target.value),
+    onChange: (event) => {
+      writeState.seq += 1;
+      setDraft(event.target.value);
+    },
     onBlur: commit,
     onKeyDown: (event) => {
       if (event.key === "Enter") commit();
       else if (event.key === "ArrowUp" && !disabled) {
         if (typeof event.preventDefault === "function") event.preventDefault();
         step(1);
-      } else if (event.key === "ArrowDown" && !disabled && currentVal > props.min) {
+      } else if (event.key === "ArrowDown" && !disabled && currentValid && props.value > props.min) {
         if (typeof event.preventDefault === "function") event.preventDefault();
         step(-1);
       }
@@ -503,12 +555,22 @@ function NumberControl(props) {
 
 function TextListControl(props) {
   const [draft, setDraft] = react.useState(props.value);
-  react.useEffect(() => { setDraft(props.value); }, [props.value]);
+  const [writeState] = react.useState(() => ({ seq: 0, latestValue: props.value }));
+  writeState.latestValue = props.value;
+  react.useEffect(() => {
+    writeState.seq += 1;
+    setDraft(props.value);
+  }, [props.value, writeState]);
   const commit = () => {
     const names = parseToolList(draft);
     // Compare against the snapshot ARRAY (`props.current`), never the
     // formatted string, so an unchanged blur never writes an override.
-    if (!textListEquals(names, props.current)) props.onWrite(names);
+    if (!textListEquals(names, props.current)) {
+      const seq = ++writeState.seq;
+      runWrite(props.onWrite, names, () => {
+        if (writeState.seq === seq) setDraft(writeState.latestValue);
+      });
+    }
   };
   return react.createElement("textarea", {
     className: "tlg-textlist",
@@ -517,7 +579,10 @@ function TextListControl(props) {
     spellCheck: false,
     disabled: props.disabled === true,
     placeholder: "wait_agent\njob_output",
-    onChange: (event) => setDraft(event.target.value),
+    onChange: (event) => {
+      writeState.seq += 1;
+      setDraft(event.target.value);
+    },
     onBlur: commit,
   });
 }
@@ -538,50 +603,136 @@ function SelectControl(props) {
 // The section component (slot content) — reads the shared settings mirror.
 // ---------------------------------------------------------------------------
 
-/** Auto-hide handle for the reset toast (one toast at a time, like the mock). */
-let toastTimer = null;
+const NOOP_SUBSCRIBE = () => () => undefined;
+const NULL_GET = () => null;
+const UNDEF_GET = () => undefined;
+
+function createFormRef() {
+  const listeners = new Set();
+  const ref = {
+    current: undefined,
+    subscribe(listener) {
+      if (typeof listener !== "function") return () => undefined;
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    set(next) {
+      if (ref.current === next) return;
+      ref.current = next;
+      for (const listener of Array.from(listeners)) {
+        try { listener(); } catch (error) { report("表单订阅通知失败", error); }
+      }
+    },
+  };
+  return ref;
+}
 
 function SettingsSection(props) {
   ensureStyle();
   const holder = props.formRef;
-  const form = holder === undefined || holder === null ? undefined : holder.current;
+  const holderSubscribe = react.useCallback(
+    (listener) => (holder !== null && holder !== undefined && typeof holder.subscribe === "function"
+      ? holder.subscribe(listener)
+      : NOOP_SUBSCRIBE(listener)),
+    [holder],
+  );
+  const holderGet = react.useCallback(
+    () => (holder === undefined || holder === null ? UNDEF_GET() : holder.current),
+    [holder],
+  );
+  const form = react.useSyncExternalStore(holderSubscribe, holderGet, holderGet);
   const binds = react.useMemo(() => (form === undefined || form === null ? null : {
     subscribe: (listener) => form.subscribe(listener),
     get: () => form.getSnapshot(),
   }), [form]);
   const snapshot = react.useSyncExternalStore(
-    binds === null ? () => () => undefined : binds.subscribe,
-    binds === null ? () => null : binds.get,
-    binds === null ? () => null : binds.get,
+    binds === null ? NOOP_SUBSCRIBE : binds.subscribe,
+    binds === null ? NULL_GET : binds.get,
+    binds === null ? NULL_GET : binds.get,
   );
   const [refused, setRefused] = react.useState(false);
   const [toast, setToast] = react.useState(null);
+  const [toastState] = react.useState(() => ({ timer: null, mounted: true }));
+
+  react.useEffect(() => {
+    toastState.mounted = true;
+    return () => {
+      toastState.mounted = false;
+      if (toastState.timer !== null) {
+        clearTimeout(toastState.timer);
+        toastState.timer = null;
+      }
+    };
+  }, [toastState]);
+
+  const clearToast = react.useCallback(() => {
+    if (toastState.timer !== null) {
+      clearTimeout(toastState.timer);
+      toastState.timer = null;
+    }
+    if (toastState.mounted) setToast(null);
+  }, [toastState]);
+
+  const failWrite = react.useCallback(() => {
+    clearToast();
+    if (toastState.mounted) setRefused(true);
+  }, [clearToast, toastState]);
 
   const write = react.useCallback((field, value) => {
-    if (form === undefined || form === null) return;
-    setRefused(false);
-    form.set(field, value).then((accepted) => {
-      if (accepted === false) setRefused(true);
-    }, () => setRefused(true));
-  }, [form]);
+    if (form === undefined || form === null) return Promise.resolve(false);
+    if (toastState.mounted) setRefused(false);
+    let request;
+    try {
+      request = Promise.resolve(form.set(field, value));
+    } catch (error) {
+      failWrite();
+      return Promise.resolve(false);
+    }
+    return request.then((accepted) => {
+      if (accepted === false) {
+        failWrite();
+        return false;
+      }
+      return true;
+    }, () => {
+      failWrite();
+      return false;
+    });
+  }, [form, failWrite, toastState]);
 
   const resetAll = react.useCallback((fields) => {
-    if (form === undefined || form === null || fields.length === 0) return;
-    setRefused(false);
-    const request = typeof form.mutate === "function"
-      ? form.mutate(fields.map(field => ({ op: "unset", path: [field] })))
-      : Promise.all(fields.map(field => form.unset(field))).then(results => results.every(r => r !== false));
-    request.then((accepted) => {
-      if (accepted === false) setRefused(true);
-      else {
-        // Success feedback per the design mock: one toast, auto-hidden after
-        // 1200 ms; refusal keeps the error paragraph below.
-        setToast("已恢复默认配置");
-        if (toastTimer !== null) clearTimeout(toastTimer);
-        toastTimer = setTimeout(() => { toastTimer = null; setToast(null); }, 1200);
+    if (form === undefined || form === null || fields.length === 0) return Promise.resolve(false);
+    if (toastState.mounted) setRefused(false);
+    let request;
+    try {
+      request = typeof form.mutate === "function"
+        ? Promise.resolve(form.mutate(fields.map(field => ({ op: "unset", path: [field] }))))
+        : Promise.all(fields.map(field => form.unset(field))).then(results => results.every(r => r !== false));
+    } catch (error) {
+      failWrite();
+      return Promise.resolve(false);
+    }
+    return request.then((accepted) => {
+      if (accepted === false) {
+        failWrite();
+        return false;
       }
-    }, () => setRefused(true));
-  }, [form]);
+      // Success feedback per the design mock: one toast, auto-hidden after
+      // 1200 ms; refusal keeps the error paragraph below.
+      if (toastState.mounted) {
+        setToast("已恢复默认配置");
+        if (toastState.timer !== null) clearTimeout(toastState.timer);
+        toastState.timer = setTimeout(() => {
+          toastState.timer = null;
+          if (toastState.mounted) setToast(null);
+        }, 1200);
+      }
+      return true;
+    }, () => {
+      failWrite();
+      return false;
+    });
+  }, [form, failWrite, toastState]);
 
   if (binds === null || snapshot === null || snapshot.status === "loading") {
     return react.createElement("div", { className: "tlg-settings" },
@@ -668,11 +819,18 @@ function SettingsSection(props) {
 // ---------------------------------------------------------------------------
 
 function apply(ctx) {
-  const formRef = { current: undefined };
+  const formRef = createFormRef();
   injectAt(ctx, ["configForms"], "设置镜像未挂载", (owner) => {
     const forms = serviceAt(owner, "configForms");
     if (forms === undefined || typeof forms.get !== "function") return;
-    try { formRef.current = forms.get(NS) ?? undefined; } catch (error) { report("配置表单读取失败", error); }
+    serveOn(owner, () => {
+      let next;
+      try { next = forms.get(NS) ?? undefined; } catch (error) { report("配置表单读取失败", error); }
+      formRef.set(next);
+      return () => {
+        if (formRef.current === next) formRef.set(undefined);
+      };
+    }, "tool-ledger-guard 配置镜像");
   });
   injectAt(ctx, ["slots"], "设置分区未挂载", (owner) => {
     const slots = serviceAt(owner, "slots");
