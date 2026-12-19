@@ -79,26 +79,35 @@ const HOP_BY_HOP = new Set(['host', 'connection', 'keep-alive', 'transfer-encodi
 const argv = process.argv.slice(2);
 function flag(name, fallback) {
   const i = argv.indexOf(name);
-  return i >= 0 && argv[i + 1] !== undefined ? argv[i + 1] : fallback;
+  if (i < 0) return fallback;
+  const value = argv[i + 1];
+  if (value === undefined || value.startsWith('--')) {
+    process.stderr.write(`fake-gateway: ${name} requires a value\n`);
+    process.exit(2);
+  }
+  return value;
+}
+
+function parseStrictInt(name, raw, min, max) {
+  if (!/^\d+$/.test(String(raw))) {
+    process.stderr.write(`fake-gateway: ${name} must be a non-negative integer (got ${JSON.stringify(raw)})\n`);
+    process.exit(2);
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < min || (max !== undefined && value > max)) {
+    const range = max !== undefined ? `[${min}, ${max}]` : `>= ${min}`;
+    process.stderr.write(`fake-gateway: ${name} must be an integer in ${range} (got ${JSON.stringify(raw)})\n`);
+    process.exit(2);
+  }
+  return value;
 }
 
 const OUT_DIR = path.resolve(flag('--out', '.'));
 const UPSTREAM = flag('--upstream', '');
 const FAULT = flag('--fault', '');
-const TRUNCATE_CHARS_RAW = flag('--truncate-chars', '16');
-// 严格整数：只接受纯十进制数字串（拒绝空串、负号、小数、空白、+/- 前缀与
-// 任何尾缀）。parseInt 的「16abc → 16」宽口径会让坏参数静默生效。
-const TRUNCATE_CHARS = /^\d+$/.test(String(TRUNCATE_CHARS_RAW)) ? Number.parseInt(TRUNCATE_CHARS_RAW, 10) : NaN;
-if (!Number.isInteger(TRUNCATE_CHARS) || TRUNCATE_CHARS < 0) {
-  process.stderr.write(`fake-gateway: --truncate-chars must be a non-negative integer (got ${JSON.stringify(TRUNCATE_CHARS_RAW)})\n`);
-  process.exit(2);
-}
-const DUPLICATE_TIMES_RAW = flag('--duplicate-times', '2');
-const DUPLICATE_TIMES = /^\d+$/.test(String(DUPLICATE_TIMES_RAW)) ? Number.parseInt(DUPLICATE_TIMES_RAW, 10) : NaN;
-if (!Number.isInteger(DUPLICATE_TIMES) || DUPLICATE_TIMES < 2) {
-  process.stderr.write(`fake-gateway: --duplicate-times must be an integer >= 2 (got ${JSON.stringify(DUPLICATE_TIMES_RAW)})\n`);
-  process.exit(2);
-}
+const PORT = parseStrictInt('--port', flag('--port', '0'), 0, 65535);
+const TRUNCATE_CHARS = parseStrictInt('--truncate-chars', flag('--truncate-chars', '16'), 0);
+const DUPLICATE_TIMES = parseStrictInt('--duplicate-times', flag('--duplicate-times', '2'), 2);
 const KNOWN_FAULTS = new Set([
   'drop-tool-calls', 'drop-content', 'truncate-content', 'drop-turn-end',
   'max-tokens-truncate',
@@ -194,7 +203,6 @@ function transformRequest(kind, body) {
     return { forwarded: null, diff: { fault: FAULT, applied: true, identical: false, removed: [], emptied: [], counts, note: 'agent request never forwarded; 503 every attempt' } };
   }
   if (FAULT === 'filter-history-tool-calls' && !state.applied[FAULT] && hasToolMessages) {
-    state.applied[FAULT] = true;
     const kept = [];
     const removed = [];
     messages.forEach((m, i) => {
@@ -204,6 +212,10 @@ function transformRequest(kind, body) {
         kept.push(m);
       }
     });
+    if (removed.length === 0) {
+      return { forwarded: body, diff: { ...transparent, note: 'role=tool present but no assistant tool_calls message to remove; pass-through' } };
+    }
+    state.applied[FAULT] = true;
     return {
       forwarded: { ...body, messages: kept },
       diff: {
@@ -219,14 +231,18 @@ function transformRequest(kind, body) {
     };
   }
   if (FAULT === 'empty-tool-result-body' && !state.applied[FAULT] && hasToolMessages) {
-    state.applied[FAULT] = true;
     const emptied = [];
     const msgs = messages.map((m, i) => {
       if (m?.role !== 'tool') return m;
       const prevText = messageTextOf(m);
+      if (prevText.length === 0 && m.content === '') return m;
       emptied.push({ index: i, toolCallId: m.tool_call_id ?? m.toolCallId ?? null, prevChars: prevText.length, prevShape: Array.isArray(m.content) ? 'array' : typeof m.content });
       return { ...m, content: '' };
     });
+    if (emptied.length === 0) {
+      return { forwarded: body, diff: { ...transparent, note: 'role=tool messages were already empty; pass-through' } };
+    }
+    state.applied[FAULT] = true;
     return {
       forwarded: { ...body, messages: msgs },
       diff: {
@@ -288,50 +304,187 @@ function framesInfo(frames) {
   return { contentChars, fullContent, hasToolCalls, finish, hasDone, frameCount: frames.length };
 }
 
+function cloneFrameObj(obj) {
+  return JSON.parse(JSON.stringify(obj));
+}
+
+function serializeFrame(obj) {
+  return `data: ${JSON.stringify(obj)}`;
+}
+
+/** 写响应头 + 部分字节并等待 write 回调刷出后再 destroy socket（断流故障）。 */
+function writePartialAndDestroy(res, status, headers, outText) {
+  res.once('error', () => {});
+  res.writeHead(status, headers);
+  res.flushHeaders?.();
+  const destroySoon = () => {
+    setImmediate(() => {
+      if (!res.destroyed) res.socket?.destroy();
+    });
+  };
+  if (outText.length > 0) {
+    res.write(outText, 'utf8', destroySoon);
+  } else {
+    destroySoon();
+  }
+}
+
 /**
- * 工具调用复制：找到最后一个工具调用帧，把它之前的整段工具调用块（含参数
- * 分片帧）按序克隆 times-1 份插在其后、finish 帧之前。每份克隆的 delta.index
- * 整体 +k（客户端按 index 装配成独立调用），id 加 -dupk 后缀；工具名与参数
- * 字节不变。模型原始流不动，复制只发生在交付流。
+ * 工具调用复制：按 raw 最大 delta.index 计算 stride = maxIndex + 1，第 k 份
+ * 克隆的 index 偏移 stride * k（≥2 个原始工具调用时不碰撞），id 加 -dupk 后缀；
+ * 避免克隆 finish_reason；若原始 tool_call 帧自身携带 finish_reason，则把
+ * finish_reason/usage 移到克隆之后的独立收尾帧，防止提前收口。
  */
 function duplicateToolCallFrames(frames, times) {
   let lastToolIdx = -1;
+  let maxIndex = -1;
   const parsed = frames.map((text, i) => {
     const data = frameData(text);
-    if (Array.isArray(data.delta?.tool_calls) && data.delta.tool_calls.length > 0) lastToolIdx = i;
+    const tcs = Array.isArray(data.delta?.tool_calls) ? data.delta.tool_calls : [];
+    if (tcs.length > 0) {
+      lastToolIdx = i;
+      for (const tc of tcs) {
+        const idx = typeof tc.index === 'number' ? tc.index : 0;
+        if (idx > maxIndex) maxIndex = idx;
+      }
+    }
     return { text, data };
   });
   if (lastToolIdx < 0) return frames;
+  const stride = maxIndex + 1;
+  const head = [];
+  const deferredFinishFrames = [];
+  for (let i = 0; i <= lastToolIdx; i++) {
+    const { text, data } = parsed[i];
+    if (data.finish && data.obj?.choices?.[0] && Array.isArray(data.delta?.tool_calls) && data.delta.tool_calls.length > 0) {
+      const stripped = cloneFrameObj(data.obj);
+      const savedFinish = stripped.choices[0].finish_reason;
+      const savedUsage = stripped.usage;
+      stripped.choices[0].finish_reason = null;
+      delete stripped.usage;
+      head.push(serializeFrame(stripped));
+      const fin = cloneFrameObj(data.obj);
+      fin.choices[0].delta = {};
+      fin.choices[0].finish_reason = savedFinish;
+      if (savedUsage !== undefined) fin.usage = savedUsage;
+      deferredFinishFrames.push(serializeFrame(fin));
+    } else {
+      head.push(text);
+    }
+  }
   const clones = [];
   for (let k = 1; k <= times - 1; k++) {
     for (let i = 0; i <= lastToolIdx; i++) {
       const { data } = parsed[i];
       if (!Array.isArray(data.delta?.tool_calls) || data.delta.tool_calls.length === 0 || !data.obj) continue;
-      const obj = JSON.parse(JSON.stringify(data.obj));
-      for (const tc of obj?.choices?.[0]?.delta?.tool_calls ?? []) {
-        tc.index = (typeof tc.index === 'number' ? tc.index : 0) + k;
-        if (typeof tc.id === 'string' && tc.id.length > 0) tc.id = `${tc.id}-dup${k}`;
+      const obj = cloneFrameObj(data.obj);
+      if (obj?.choices?.[0]) {
+        obj.choices[0].finish_reason = null;
+        delete obj.usage;
+        for (const tc of obj.choices[0].delta?.tool_calls ?? []) {
+          tc.index = (typeof tc.index === 'number' ? tc.index : 0) + stride * k;
+          if (typeof tc.id === 'string' && tc.id.length > 0) tc.id = `${tc.id}-dup${k}`;
+        }
       }
-      clones.push(`data: ${JSON.stringify(obj)}`);
+      clones.push(serializeFrame(obj));
     }
   }
-  return [...frames.slice(0, lastToolIdx + 1), ...clones, ...frames.slice(lastToolIdx + 1)];
+  return [...head, ...clones, ...deferredFinishFrames, ...frames.slice(lastToolIdx + 1)];
 }
 
 /**
- * max_tokens 收口改写：正文按 budget 保留无空隙前缀（确定性切点），含
- * <<<TURN_END>>> 的正文帧整帧丢弃（截断先于标记发生，模型不可能在超预算前
- * 打出标记），finish 帧的 finish_reason 改写为 length。其余帧（[DONE]、非
- * 正文帧）原样保留。触发条件只判「有正文且 finish=stop」，无 hasToolCalls 闸门：
- * 带调用增量的正常收尾因 finish 非 stop 天然不命中触发；若出现「正文+stop 同时
- * 带调用增量」的畸形形态（本测试台假模型不会产出），动作仍会改写——调用帧原样
- * 保留、finish 帧改写 length，zeroToolCallDeltas 如实记 false，由两端留痕与场景断言兜住。
+ * 跨帧剔除 marker（支持 <<<TURN_END>>> 被切分在多个 SSE 帧里，以及与
+ * finish_reason / tool_calls 合帧的情况）。仅在纯正文帧被删空时整帧丢弃。
  */
-function maxTokensCutFrames(frames, budget) {
+function stripMarkerAcrossFrames(frames, marker) {
+  const spansByFrame = new Map();
+  let fullContent = '';
+  for (let i = 0; i < frames.length; i++) {
+    const data = frameData(frames[i]);
+    if (data.done) continue;
+    const text = typeof data.delta?.content === 'string' ? data.delta.content : '';
+    if (!text) continue;
+    const start = fullContent.length;
+    fullContent += text;
+    spansByFrame.set(i, { start, end: fullContent.length, text, data });
+  }
+  const matches = [];
+  let from = 0;
+  while (from <= fullContent.length - marker.length) {
+    const at = fullContent.indexOf(marker, from);
+    if (at < 0) break;
+    matches.push([at, at + marker.length]);
+    from = at + marker.length;
+  }
+  if (matches.length === 0) {
+    return { frames, droppedMarkerFrames: 0, rewrittenFrames: 0, strippedOccurrences: 0, removedChars: 0, changed: false };
+  }
   const out = [];
-  let keptChars = 0;
   let droppedMarkerFrames = 0;
-  let finishRewritten = false;
+  let rewrittenFrames = 0;
+  let removedChars = 0;
+  for (let i = 0; i < frames.length; i++) {
+    const span = spansByFrame.get(i);
+    if (!span) {
+      out.push(frames[i]);
+      continue;
+    }
+    let cursor = span.start;
+    let remaining = '';
+    let frameRemoved = 0;
+    for (const [mStart, mEnd] of matches) {
+      if (mEnd <= span.start) continue;
+      if (mStart >= span.end) break;
+      const cutStart = Math.max(mStart, span.start);
+      const cutEnd = Math.min(mEnd, span.end);
+      if (cutStart > cursor) remaining += span.text.slice(cursor - span.start, cutStart - span.start);
+      frameRemoved += cutEnd - cutStart;
+      cursor = cutEnd;
+    }
+    if (frameRemoved === 0) {
+      out.push(frames[i]);
+      continue;
+    }
+    if (cursor < span.end) remaining += span.text.slice(cursor - span.start);
+    removedChars += frameRemoved;
+    const hasFinish = Boolean(span.data.finish);
+    const hasToolCalls = Array.isArray(span.data.delta?.tool_calls) && span.data.delta.tool_calls.length > 0;
+    if (remaining.length > 0) {
+      const obj = cloneFrameObj(span.data.obj);
+      obj.choices[0].delta = { ...(obj.choices[0].delta ?? {}), content: remaining };
+      out.push(serializeFrame(obj));
+      rewrittenFrames += 1;
+    } else if (hasFinish || hasToolCalls) {
+      const obj = cloneFrameObj(span.data.obj);
+      if (obj.choices[0].delta && typeof obj.choices[0].delta === 'object') {
+        delete obj.choices[0].delta.content;
+      }
+      out.push(serializeFrame(obj));
+      rewrittenFrames += 1;
+    } else {
+      droppedMarkerFrames += 1;
+    }
+  }
+  return {
+    frames: out,
+    droppedMarkerFrames,
+    rewrittenFrames,
+    strippedOccurrences: matches.length,
+    removedChars,
+    changed: removedChars > 0,
+  };
+}
+
+/**
+ * drop-content / truncate-content 共用实现：JSON parse → mutate → JSON.stringify，
+ * Unicode 码点安全切分（Array.from），并保留合帧的 finish_reason / tool_calls。
+ */
+function truncateContentFrames(frames, budget) {
+  const out = [];
+  let keptPoints = 0;
+  let droppedFrames = 0;
+  let rewrittenFrames = 0;
+  let removedPoints = 0;
   for (const f of frames) {
     const data = frameData(f);
     if (data.done) {
@@ -339,102 +492,199 @@ function maxTokensCutFrames(frames, budget) {
       continue;
     }
     const text = typeof data.delta?.content === 'string' ? data.delta.content : '';
-    if (text) {
-      if (text.includes(V3_MARKER)) {
-        droppedMarkerFrames += 1;
-        continue;
-      }
-      const room = Math.max(0, budget - keptChars);
-      if (room === 0) continue; // 截断点之后的正文帧整帧丢弃
-      if (text.length <= room) {
-        keptChars += text.length;
-        out.push(f);
+    if (!text) {
+      out.push(f);
+      continue;
+    }
+    const points = Array.from(text);
+    const room = Math.max(0, budget - keptPoints);
+    const hasFinish = Boolean(data.finish);
+    const hasToolCalls = Array.isArray(data.delta?.tool_calls) && data.delta.tool_calls.length > 0;
+    if (room === 0) {
+      removedPoints += points.length;
+      if (hasFinish || hasToolCalls) {
+        const obj = cloneFrameObj(data.obj);
+        if (obj.choices[0].delta && typeof obj.choices[0].delta === 'object') {
+          delete obj.choices[0].delta.content;
+        }
+        out.push(serializeFrame(obj));
+        rewrittenFrames += 1;
       } else {
-        const cut = text.slice(0, room);
-        keptChars += cut.length;
-        out.push(f.replace(JSON.stringify(text), JSON.stringify(cut)));
+        droppedFrames += 1;
       }
       continue;
     }
-    if (data.finish && data.obj?.choices?.[0]) {
-      const obj = JSON.parse(JSON.stringify(data.obj));
-      obj.choices[0].finish_reason = 'length';
-      out.push(`data: ${JSON.stringify(obj)}`);
-      finishRewritten = true;
+    if (points.length <= room) {
+      keptPoints += points.length;
+      out.push(f);
       continue;
     }
-    out.push(f);
+    const obj = cloneFrameObj(data.obj);
+    obj.choices[0].delta = { ...(obj.choices[0].delta ?? {}), content: points.slice(0, room).join('') };
+    out.push(serializeFrame(obj));
+    keptPoints += room;
+    removedPoints += points.length - room;
+    rewrittenFrames += 1;
   }
-  return { frames: out, keptChars, droppedMarkerFrames, finishRewritten };
+  return {
+    frames: out,
+    keptPoints,
+    droppedFrames,
+    rewrittenFrames,
+    removedPoints,
+    changed: droppedFrames > 0 || rewrittenFrames > 0 || removedPoints > 0,
+  };
 }
 
-/** 序列模式的帧级动作（none 透传）；返回 { outFrames, decision, applied }。 */
-function applySeqFrameAction(action, frames, info) {
+/**
+ * max_tokens 收口改写：先跨帧剔除 <<<TURN_END>>>，再按 Unicode 码点 budget
+ * 保留无空隙前缀（JSON parse → mutate → stringify），并兼容合帧的
+ * delta.content + finish_reason（同一帧内同时截断并改写 finish_reason=length）。
+ */
+function maxTokensCutFrames(frames, budget) {
+  const markerRes = stripMarkerAcrossFrames(frames, V3_MARKER);
+  const out = [];
+  let keptPoints = 0;
+  let droppedContentFrames = 0;
+  let truncatedPoints = 0;
+  let finishRewritten = false;
+  for (const f of markerRes.frames) {
+    const data = frameData(f);
+    if (data.done) {
+      out.push(f);
+      continue;
+    }
+    const text = typeof data.delta?.content === 'string' ? data.delta.content : '';
+    const hasContent = text.length > 0;
+    const hasFinish = Boolean(data.finish && data.obj?.choices?.[0]);
+    const hasToolCalls = Array.isArray(data.delta?.tool_calls) && data.delta.tool_calls.length > 0;
+    if (!hasContent && !hasFinish) {
+      out.push(f);
+      continue;
+    }
+    const obj = cloneFrameObj(data.obj);
+    let mutated = false;
+    if (hasContent) {
+      const points = Array.from(text);
+      const room = Math.max(0, budget - keptPoints);
+      if (room === 0) {
+        truncatedPoints += points.length;
+        if (hasFinish || hasToolCalls) {
+          if (obj.choices[0].delta && typeof obj.choices[0].delta === 'object') {
+            delete obj.choices[0].delta.content;
+          }
+          mutated = true;
+        } else {
+          droppedContentFrames += 1;
+          continue;
+        }
+      } else if (points.length <= room) {
+        keptPoints += points.length;
+      } else {
+        obj.choices[0].delta = { ...(obj.choices[0].delta ?? {}), content: points.slice(0, room).join('') };
+        keptPoints += room;
+        truncatedPoints += points.length - room;
+        mutated = true;
+      }
+    }
+    if (hasFinish && obj.choices[0].finish_reason !== 'length') {
+      obj.choices[0].finish_reason = 'length';
+      finishRewritten = true;
+      mutated = true;
+    }
+    out.push(mutated ? serializeFrame(obj) : f);
+  }
+  const outInfo = framesInfo(out);
+  const changed = markerRes.changed || droppedContentFrames > 0 || truncatedPoints > 0 || finishRewritten;
+  return {
+    frames: out,
+    keptChars: outInfo.contentChars,
+    keptPoints,
+    droppedMarkerFrames: markerRes.droppedMarkerFrames,
+    strippedMarkerOccurrences: markerRes.strippedOccurrences,
+    droppedContentFrames,
+    truncatedPoints,
+    finishRewritten,
+    deliveredFinish: outInfo.finish,
+    changed,
+  };
+}
+
+/** 帧级动作执行（单故障与序列模式共用）：只有实际发生改写/丢帧/复制时 applied 才为 true。 */
+function applyFrameAction(action, frames, info, { extraDecision = {} } = {}) {
   if (action === 'drop-tool-calls') {
     if (!info.hasToolCalls) return { outFrames: frames, applied: false, decision: { mode: action, note: 'no tool-call frames in this response; pass-through' } };
-    const outFrames = frames.filter((f) => {
+    const outFrames = [];
+    let droppedToolCallFrames = 0;
+    let rewrittenToolCallFrames = 0;
+    for (const f of frames) {
       const data = frameData(f);
-      return !(Array.isArray(data.delta?.tool_calls) && data.delta.tool_calls.length > 0);
-    });
-    return { outFrames, applied: true, decision: { mode: action, rawFrames: frames.length, outFrames: outFrames.length, droppedToolCallFrames: frames.length - outFrames.length, finishFrameKept: true, finishReason: info.finish } };
+      const hasTcs = Array.isArray(data.delta?.tool_calls) && data.delta.tool_calls.length > 0;
+      if (!hasTcs) {
+        outFrames.push(f);
+        continue;
+      }
+      const hasContent = typeof data.delta?.content === 'string' && data.delta.content.length > 0;
+      const hasFinish = Boolean(data.finish);
+      if (hasContent || hasFinish) {
+        const obj = cloneFrameObj(data.obj);
+        if (obj.choices?.[0]?.delta) delete obj.choices[0].delta.tool_calls;
+        outFrames.push(serializeFrame(obj));
+        rewrittenToolCallFrames += 1;
+      } else {
+        droppedToolCallFrames += 1;
+      }
+    }
+    const changed = droppedToolCallFrames > 0 || rewrittenToolCallFrames > 0;
+    if (!changed) return { outFrames: frames, applied: false, decision: { mode: action, note: 'no tool-call frames removed; pass-through' } };
+    const outInfo = framesInfo(outFrames);
+    return {
+      outFrames,
+      applied: true,
+      decision: { mode: action, ...extraDecision, rawFrames: frames.length, outFrames: outFrames.length, droppedToolCallFrames, rewrittenToolCallFrames, finishFrameKept: outInfo.finish !== null, finishReason: outInfo.finish },
+    };
   }
   if (action === 'drop-content' || action === 'truncate-content') {
-    // 触发条件与单故障模式对齐：有正文且 finish=stop 才改写；否则透传
-    //（非 stop 带正文属工具调用等协议形态，不属于本动作管辖）。
+    // 触发条件：有正文且 finish=stop 才改写；否则透传。
     if (info.contentChars === 0 || info.finish !== 'stop') {
       const note = info.contentChars === 0
         ? 'no content frames in this response; pass-through'
         : 'has content but finish is not stop; pass-through (same trigger as single-fault mode)';
       return { outFrames: frames, applied: false, decision: { mode: action, note } };
     }
-    let kept = 0;
-    const keptFrames = [];
-    let droppedFrames = 0;
-    for (const f of frames) {
-      const data = frameData(f);
-      const text = typeof data.delta?.content === 'string' ? data.delta.content : '';
-      if (!text) {
-        // finish 帧 / [DONE] / 其他非正文帧一律保留。
-        keptFrames.push(f);
-        continue;
-      }
-      const budgetLeft = action === 'drop-content' ? 0 : Math.max(0, TRUNCATE_CHARS - kept);
-      if (budgetLeft === 0) {
-        droppedFrames += 1;
-        continue;
-      }
-      if (text.length <= budgetLeft) {
-        kept += text.length;
-        keptFrames.push(f);
-      } else {
-        const truncated = text.slice(0, budgetLeft);
-        kept += truncated.length;
-        keptFrames.push(f.replace(JSON.stringify(text), JSON.stringify(truncated)));
-      }
+    const budget = action === 'drop-content' ? 0 : TRUNCATE_CHARS;
+    const res = truncateContentFrames(frames, budget);
+    if (!res.changed) {
+      return { outFrames: frames, applied: false, decision: { mode: action, note: `content within budget (${budget}); nothing dropped or truncated` } };
     }
+    const outInfo = framesInfo(res.frames);
     const decision = action === 'drop-content'
-      ? { mode: action, rawFrames: frames.length, outFrames: keptFrames.length, rawContentChars: info.contentChars, deliveredContentChars: 0, droppedContentFrames: droppedFrames, finishReason: info.finish }
-      : { mode: action, rawFrames: frames.length, outFrames: keptFrames.length, rawContentChars: info.contentChars, deliveredContentChars: kept, truncateChars: TRUNCATE_CHARS, finishReason: info.finish };
-    return { outFrames: keptFrames, applied: true, decision };
+      ? { mode: action, ...extraDecision, rawFrames: frames.length, outFrames: res.frames.length, rawContentChars: info.contentChars, deliveredContentChars: outInfo.contentChars, droppedContentFrames: res.droppedFrames, rewrittenFrames: res.rewrittenFrames, finishReason: outInfo.finish }
+      : { mode: action, ...extraDecision, rawFrames: frames.length, outFrames: res.frames.length, rawContentChars: info.contentChars, deliveredContentChars: outInfo.contentChars, deliveredCodePoints: res.keptPoints, truncateChars: TRUNCATE_CHARS, finishReason: outInfo.finish };
+    return { outFrames: res.frames, applied: true, decision };
   }
-  if (action === 'drop-turn-end') {
+  if (action === 'drop-turn-end' || action === 'drop-turn-end-every') {
     if (!info.fullContent.includes(V3_MARKER)) return { outFrames: frames, applied: false, decision: { mode: action, note: 'no completion marker in this response; pass-through' } };
-    const outFrames = frames.filter((f) => {
-      const data = frameData(f);
-      return !(typeof data.delta?.content === 'string' && data.delta.content.includes(V3_MARKER));
-    });
-    return { outFrames, applied: true, decision: { mode: action, rawFrames: frames.length, outFrames: outFrames.length, droppedMarkerFrames: frames.length - outFrames.length, rawContentChars: info.contentChars, deliveredContentChars: info.contentChars - V3_MARKER.length } };
-  }
-  if (action === 'drop-turn-end-every') {
-    if (!info.fullContent.includes(V3_MARKER)) return { outFrames: frames, applied: false, decision: { mode: action, note: 'no completion marker in this response; pass-through' } };
-    const outFrames = frames.filter((f) => {
-      const data = frameData(f);
-      return !(typeof data.delta?.content === 'string' && data.delta.content.includes(V3_MARKER));
-    });
-    return { outFrames, applied: true, decision: { mode: action, latch: 'none (applies at every ordinal)', rawFrames: frames.length, outFrames: outFrames.length, droppedMarkerFrames: frames.length - outFrames.length, rawContentChars: info.contentChars, deliveredContentChars: info.contentChars - V3_MARKER.length } };
+    const res = stripMarkerAcrossFrames(frames, V3_MARKER);
+    if (!res.changed) return { outFrames: frames, applied: false, decision: { mode: action, note: 'no completion marker removed; pass-through' } };
+    const outInfo = framesInfo(res.frames);
+    return {
+      outFrames: res.frames,
+      applied: true,
+      decision: {
+        mode: action,
+        ...extraDecision,
+        rawFrames: frames.length,
+        outFrames: res.frames.length,
+        droppedMarkerFrames: res.droppedMarkerFrames,
+        rewrittenFrames: res.rewrittenFrames,
+        strippedOccurrences: res.strippedOccurrences,
+        rawContentChars: info.contentChars,
+        deliveredContentChars: outInfo.contentChars,
+      },
+    };
   }
   if (action === 'max-tokens-truncate') {
-    // 触发条件与单故障模式对齐：有正文且 finish=stop 才改写；否则透传。
     if (info.contentChars === 0 || info.finish !== 'stop') {
       const note = info.contentChars === 0
         ? 'no content frames in this response; pass-through'
@@ -442,18 +692,42 @@ function applySeqFrameAction(action, frames, info) {
       return { outFrames: frames, applied: false, decision: { mode: action, note } };
     }
     const cut = maxTokensCutFrames(frames, TRUNCATE_CHARS);
+    if (!cut.changed) {
+      return { outFrames: frames, applied: false, decision: { mode: action, note: 'no content truncated, marker stripped, or finish rewritten; pass-through' } };
+    }
     return {
       outFrames: cut.frames,
       applied: true,
-      decision: { mode: action, rawFrames: frames.length, outFrames: cut.frames.length, rawContentChars: info.contentChars, deliveredContentChars: cut.keptChars, truncateChars: TRUNCATE_CHARS, droppedMarkerFrames: cut.droppedMarkerFrames, finishRewritten: cut.finishRewritten ? 'stop→length' : 'finish frame not rewritten', deliveredFinish: 'length', zeroToolCallDeltas: !info.hasToolCalls },
+      decision: {
+        mode: action,
+        ...extraDecision,
+        rawFrames: frames.length,
+        outFrames: cut.frames.length,
+        rawContentChars: info.contentChars,
+        deliveredContentChars: cut.keptChars,
+        deliveredCodePoints: cut.keptPoints,
+        truncateChars: TRUNCATE_CHARS,
+        droppedMarkerFrames: cut.droppedMarkerFrames,
+        strippedMarkerOccurrences: cut.strippedMarkerOccurrences,
+        finishRewritten: cut.finishRewritten ? 'stop→length' : 'finish frame not rewritten',
+        deliveredFinish: cut.deliveredFinish,
+        zeroToolCallDeltas: !info.hasToolCalls,
+      },
     };
   }
   if (action === 'duplicate-tool-call') {
     if (!info.hasToolCalls) return { outFrames: frames, applied: false, decision: { mode: action, note: 'no tool-call frames in this response; pass-through' } };
     const outFrames = duplicateToolCallFrames(frames, DUPLICATE_TIMES);
-    return { outFrames, applied: true, decision: { mode: action, duplicateTimes: DUPLICATE_TIMES, rawFrames: frames.length, outFrames: outFrames.length, finishReason: info.finish } };
+    if (outFrames.length === frames.length) return { outFrames: frames, applied: false, decision: { mode: action, note: 'no tool-call frames duplicated; pass-through' } };
+    return { outFrames, applied: true, decision: { mode: action, ...extraDecision, duplicateTimes: DUPLICATE_TIMES, rawFrames: frames.length, outFrames: outFrames.length, finishReason: framesInfo(outFrames).finish } };
   }
   return { outFrames: frames, applied: false, decision: null };
+}
+
+/** 序列模式的帧级动作（none 透传）；返回 { outFrames, decision, applied }。 */
+function applySeqFrameAction(action, frames, info) {
+  const extraDecision = action === 'drop-turn-end-every' ? { latch: 'none (applies at every ordinal)' } : {};
+  return applyFrameAction(action, frames, info, { extraDecision });
 }
 
 /**
@@ -481,12 +755,12 @@ async function handleSeqRequest(req, res, { body, kind, n, agentAttempt }) {
   const writeOutAndRespond = (outStatus, outText, headers, { upstream = { called: false, status: null }, destroy = false } = {}) => {
     fs.writeFileSync(path.join(OUT_DIR, `gw-resp-${pad(n)}-dsh-out.txt`), outText);
     fs.appendFileSync(path.join(OUT_DIR, 'gw-requests.jsonl'), JSON.stringify({ ...indexEntry, upstream, outStatus, outFrames: splitFrames(outText).length }) + '\n');
-    res.writeHead(outStatus, { ...headers, 'X-Testbed-Fault': 'fault-seq', 'X-Testbed-Fault-Applied': String(indexEntry.applied) });
+    const respHeaders = { ...headers, 'X-Testbed-Fault': 'fault-seq', 'X-Testbed-Fault-Applied': String(indexEntry.applied) };
     if (destroy) {
-      res.write(outText);
-      res.socket?.destroy();
+      writePartialAndDestroy(res, outStatus, respHeaders, outText);
       return;
     }
+    res.writeHead(outStatus, respHeaders);
     res.end(outText);
   };
 
@@ -521,9 +795,13 @@ async function handleSeqRequest(req, res, { body, kind, n, agentAttempt }) {
           kept.push(m);
         }
       });
-      forwarded = { ...body, messages: kept };
-      indexEntry.applied = true;
-      diff = { fault: 'fault-seq', seqAction: action, seqOrdinal: agentAttempt, applied: true, identical: false, removed, emptied: [], danglingToolMessages: kept.filter((m) => m?.role === 'tool').length, counts: { ...counts, forwardedMessages: kept.length }, boundary: 'request-path fault: DSH-sent copy archived byte-exact; DSH has no signal that the forwarded copy differs' };
+      if (removed.length > 0) {
+        forwarded = { ...body, messages: kept };
+        indexEntry.applied = true;
+        diff = { fault: 'fault-seq', seqAction: action, seqOrdinal: agentAttempt, applied: true, identical: false, removed, emptied: [], danglingToolMessages: kept.filter((m) => m?.role === 'tool').length, counts: { ...counts, forwardedMessages: kept.length }, boundary: 'request-path fault: DSH-sent copy archived byte-exact; DSH has no signal that the forwarded copy differs' };
+      } else {
+        diff.note = 'role=tool present but no assistant tool_calls message to remove; pass-through';
+      }
     } else {
       diff.note = 'action has no target (no role=tool message); pass-through';
     }
@@ -534,12 +812,17 @@ async function handleSeqRequest(req, res, { body, kind, n, agentAttempt }) {
       const msgs = messages.map((m, i) => {
         if (m?.role !== 'tool') return m;
         const prevText = messageTextOf(m);
+        if (prevText.length === 0 && m.content === '') return m;
         emptied.push({ index: i, toolCallId: m.tool_call_id ?? m.toolCallId ?? null, prevChars: prevText.length, prevShape: Array.isArray(m.content) ? 'array' : typeof m.content });
         return { ...m, content: '' };
       });
-      forwarded = { ...body, messages: msgs };
-      indexEntry.applied = true;
-      diff = { fault: 'fault-seq', seqAction: action, seqOrdinal: agentAttempt, applied: true, identical: false, removed: [], emptied, counts: { ...counts, forwardedMessages: msgs.length }, boundary: 'request-path fault: the call stays but its result body is emptied only in the forwarded copy' };
+      if (emptied.length > 0) {
+        forwarded = { ...body, messages: msgs };
+        indexEntry.applied = true;
+        diff = { fault: 'fault-seq', seqAction: action, seqOrdinal: agentAttempt, applied: true, identical: false, removed: [], emptied, counts: { ...counts, forwardedMessages: msgs.length }, boundary: 'request-path fault: the call stays but its result body is emptied only in the forwarded copy' };
+      } else {
+        diff.note = 'role=tool messages were already empty; pass-through';
+      }
     } else {
       diff.note = 'action has no target (no role=tool message); pass-through';
     }
@@ -560,8 +843,12 @@ async function handleSeqRequest(req, res, { body, kind, n, agentAttempt }) {
     const info = framesInfo(frames);
     if (action === 'empty-stream') {
       outText = '';
-      indexEntry.applied = true;
-      indexEntry.decision = { mode: action, seqOrdinal: agentAttempt, rawFrames: frames.length, outFrames: 0, note: 'upstream answered; DSH got headers then a clean end with zero frames' };
+      if (frames.length > 0) {
+        indexEntry.applied = true;
+        indexEntry.decision = { mode: action, seqOrdinal: agentAttempt, rawFrames: frames.length, outFrames: 0, note: 'upstream answered; DSH got headers then a clean end with zero frames' };
+      } else {
+        indexEntry.decision = { mode: action, seqOrdinal: agentAttempt, rawFrames: 0, outFrames: 0, note: 'upstream already returned zero frames; nothing dropped' };
+      }
     } else if (action === 'connection-drop') {
       const keep = frames.slice(0, 2);
       outText = keep.length > 0 ? keep.join('\n\n') + '\n\n' : '';
@@ -586,84 +873,21 @@ async function handleSeqRequest(req, res, { body, kind, n, agentAttempt }) {
 function transformResponse(kind, rawText) {
   const frames = splitFrames(rawText);
   const info = framesInfo(frames);
-  let outFrames = frames;
-  let applied = false;
-  let decision = { mode: 'pass-through', rawFrames: frames.length, outFrames: frames.length };
-
-  if (kind === 'agent') {
-    if (FAULT === 'drop-tool-calls' && !state.applied[FAULT] && info.hasToolCalls) {
-      state.applied[FAULT] = true;
-      applied = true;
-      outFrames = frames.filter((f) => {
-        const data = frameData(f);
-        return !(Array.isArray(data.delta?.tool_calls) && data.delta.tool_calls.length > 0);
-      });
-      decision = { mode: FAULT, rawFrames: frames.length, outFrames: outFrames.length, droppedToolCallFrames: frames.length - outFrames.length, finishFrameKept: true, finishReason: info.finish };
-    } else if ((FAULT === 'drop-content' || FAULT === 'truncate-content') && !state.applied[FAULT] && info.contentChars > 0 && info.finish === 'stop') {
-      state.applied[FAULT] = true;
-      applied = true;
-      let kept = 0;
-      const keptFrames = [];
-      let droppedFrames = 0;
-      for (const f of frames) {
-        const data = frameData(f);
-        const text = typeof data.delta?.content === 'string' ? data.delta.content : '';
-        if (!text) {
-          // finish 帧 / [DONE] / 其他非正文帧一律保留。
-          keptFrames.push(f);
-          continue;
-        }
-        const budgetLeft = FAULT === 'drop-content' ? 0 : Math.max(0, TRUNCATE_CHARS - kept);
-        if (budgetLeft === 0) {
-          // 正文帧丢帧：drop-content 全丢；truncate 预算耗尽后丢余下正文。
-          droppedFrames += 1;
-          continue;
-        }
-        if (text.length <= budgetLeft) {
-          kept += text.length;
-          keptFrames.push(f);
-        } else {
-          // 帧内截断：保留前 budgetLeft 字符（确定性切点）。
-          const truncated = text.slice(0, budgetLeft);
-          kept += truncated.length;
-          keptFrames.push(f.replace(JSON.stringify(text), JSON.stringify(truncated)));
-        }
-      }
-      outFrames = keptFrames;
-      decision = FAULT === 'drop-content'
-        ? { mode: FAULT, rawFrames: frames.length, outFrames: outFrames.length, rawContentChars: info.contentChars, deliveredContentChars: 0, droppedContentFrames: droppedFrames, finishReason: info.finish }
-        : { mode: FAULT, rawFrames: frames.length, outFrames: outFrames.length, rawContentChars: info.contentChars, deliveredContentChars: kept, truncateChars: TRUNCATE_CHARS, finishReason: info.finish };
-    } else if (FAULT === 'drop-turn-end' && !state.applied[FAULT] && info.fullContent.includes(V3_MARKER)) {
-      state.applied[FAULT] = true;
-      applied = true;
-      outFrames = frames.filter((f) => {
-        const data = frameData(f);
-        return !(typeof data.delta?.content === 'string' && data.delta.content.includes(V3_MARKER));
-      });
-      decision = { mode: FAULT, rawFrames: frames.length, outFrames: outFrames.length, droppedMarkerFrames: frames.length - outFrames.length, rawContentChars: info.contentChars, deliveredContentChars: info.contentChars - V3_MARKER.length };
-    } else if (FAULT === 'drop-turn-end-every' && info.fullContent.includes(V3_MARKER)) {
-      applied = true;
-      outFrames = frames.filter((f) => {
-        const data = frameData(f);
-        return !(typeof data.delta?.content === 'string' && data.delta.content.includes(V3_MARKER));
-      });
-      decision = { mode: FAULT, latch: 'none (every marker-bearing response)', rawFrames: frames.length, outFrames: outFrames.length, droppedMarkerFrames: frames.length - outFrames.length, rawContentChars: info.contentChars, deliveredContentChars: info.contentChars - V3_MARKER.length };
-    } else if (FAULT === 'max-tokens-truncate' && !state.applied[FAULT] && info.contentChars > 0 && info.finish === 'stop') {
-      // 与 drop-content/truncate-content 同一触发族（首个「有正文且 finish=stop」
-      // 的响应）；改写为 max_tokens 收口形态，工具调用增量恒为零（触发条件排除）。
-      state.applied[FAULT] = true;
-      applied = true;
-      const cut = maxTokensCutFrames(frames, TRUNCATE_CHARS);
-      outFrames = cut.frames;
-      decision = { mode: FAULT, rawFrames: frames.length, outFrames: outFrames.length, rawContentChars: info.contentChars, deliveredContentChars: cut.keptChars, truncateChars: TRUNCATE_CHARS, droppedMarkerFrames: cut.droppedMarkerFrames, finishRewritten: cut.finishRewritten ? 'stop→length' : 'finish frame not rewritten', deliveredFinish: 'length', zeroToolCallDeltas: !info.hasToolCalls };
-    } else if (FAULT === 'duplicate-tool-call' && !state.applied[FAULT] && info.hasToolCalls) {
-      state.applied[FAULT] = true;
-      applied = true;
-      outFrames = duplicateToolCallFrames(frames, DUPLICATE_TIMES);
-      decision = { mode: FAULT, duplicateTimes: DUPLICATE_TIMES, rawFrames: frames.length, outFrames: outFrames.length, finishReason: info.finish };
-    }
+  if (kind !== 'agent') {
+    return { outFrames: frames, decision: { mode: 'pass-through', rawFrames: frames.length, outFrames: frames.length }, applied: false };
   }
-  return { outFrames, decision, applied };
+  const hasLatch = FAULT !== 'drop-turn-end-every';
+  if (hasLatch && state.applied[FAULT]) {
+    return { outFrames: frames, decision: { mode: 'pass-through', rawFrames: frames.length, outFrames: frames.length }, applied: false };
+  }
+  const extraDecision = FAULT === 'drop-turn-end-every' ? { latch: 'none (every marker-bearing response)' } : {};
+  const result = applyFrameAction(FAULT, frames, info, { extraDecision });
+  if (result.applied && hasLatch && Object.prototype.hasOwnProperty.call(state.applied, FAULT)) {
+    state.applied[FAULT] = true;
+  }
+  return result.applied
+    ? result
+    : { outFrames: frames, decision: { mode: 'pass-through', rawFrames: frames.length, outFrames: frames.length, note: result.decision?.note }, applied: false };
 }
 
 // ---------------------------------------------------------------- 上游调用
@@ -741,7 +965,7 @@ const server = http.createServer(async (req, res) => {
       fs.writeFileSync(path.join(OUT_DIR, `gw-diff-${pad(n)}.json`), JSON.stringify(diff, null, 2));
       fs.writeFileSync(path.join(OUT_DIR, `gw-resp-${pad(n)}-dsh-out.txt`), payload);
       fs.appendFileSync(path.join(OUT_DIR, 'gw-requests.jsonl'), JSON.stringify({ ...indexEntry, applied: true, upstream: { called: false, status: null }, outStatus: status, outFrames: 0, decision: { mode: FAULT, agentAttempt, status } }) + '\n');
-      res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'X-Testbed-Fault': FAULT });
+      res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'X-Testbed-Fault': FAULT, 'X-Testbed-Fault-Applied': 'true' });
       res.end(payload);
       return;
     }
@@ -755,6 +979,12 @@ const server = http.createServer(async (req, res) => {
       fs.writeFileSync(path.join(OUT_DIR, `gw-diff-${pad(n)}.json`), JSON.stringify(diff, null, 2));
     }
 
+    // 在 await 上游之前同步锁定 per-request 故障归属，避免并发请求竞态。
+    const latchedEmptyStream = kind === 'agent' && FAULT === 'empty-stream' && !state.applied[FAULT];
+    if (latchedEmptyStream) state.applied[FAULT] = true;
+    const latchedConnectionDrop = kind === 'agent' && FAULT === 'connection-drop' && !state.applied[FAULT];
+    if (latchedConnectionDrop) state.applied[FAULT] = true;
+
     // 上游照常请求（空流/断流也先取到模型产出再决定交付什么）。
     const upstream = await callUpstream('POST', req.url ?? '/', req.headers, Buffer.from(JSON.stringify(forwarded)));
     const rawText = upstream.body.toString('utf8');
@@ -765,14 +995,16 @@ const server = http.createServer(async (req, res) => {
     let outText = rawText;
 
     if (kind === 'agent') {
-      if (FAULT === 'empty-stream' && !state.applied[FAULT]) {
-        state.applied[FAULT] = true;
+      if (latchedEmptyStream) {
         const frames = splitFrames(rawText);
         outText = '';
-        indexEntry.applied = true;
-        indexEntry.decision = { mode: FAULT, rawFrames: frames.length, outFrames: 0, note: 'upstream answered; DSH got headers then a clean end with zero frames' };
-      } else if (FAULT === 'connection-drop' && !state.applied[FAULT]) {
-        state.applied[FAULT] = true;
+        if (frames.length > 0) {
+          indexEntry.applied = true;
+          indexEntry.decision = { mode: FAULT, rawFrames: frames.length, outFrames: 0, note: 'upstream answered; DSH got headers then a clean end with zero frames' };
+        } else {
+          indexEntry.decision = { mode: FAULT, rawFrames: 0, outFrames: 0, note: 'upstream already returned zero frames; nothing dropped' };
+        }
+      } else if (latchedConnectionDrop) {
         const frames = splitFrames(rawText);
         const keep = frames.slice(0, 2);
         outText = keep.length > 0 ? keep.join('\n\n') + '\n\n' : '';
@@ -794,14 +1026,13 @@ const server = http.createServer(async (req, res) => {
       JSON.stringify({ ...indexEntry, upstream: { called: true, status: upstream.status }, outStatus, outFrames: splitFrames(outText).length }) + '\n',
     );
 
+    const respHeaders = { ...outHeaders, 'X-Testbed-Fault': FAULT, 'X-Testbed-Fault-Applied': String(indexEntry.applied) };
     if (indexEntry.decision?.mode === 'connection-drop') {
-      // 先按普通响应写出头部与前几帧，再暴力断开——DSH 侧看到流中断。
-      res.writeHead(outStatus, { ...outHeaders, 'X-Testbed-Fault': FAULT });
-      res.write(outText);
-      res.socket?.destroy();
+      // 先按普通响应刷出头部与前几帧，再暴力断开——DSH 侧看到流中断。
+      writePartialAndDestroy(res, outStatus, respHeaders, outText);
       return;
     }
-    res.writeHead(outStatus, { ...outHeaders, 'X-Testbed-Fault': FAULT, 'X-Testbed-Fault-Applied': String(indexEntry.applied) });
+    res.writeHead(outStatus, respHeaders);
     res.end(outText);
   } catch (error) {
     if (!res.headersSent) {
@@ -828,7 +1059,7 @@ server.headersTimeout = 60_000;
 server.keepAliveTimeout = 0;
 server.timeout = 0;
 
-server.listen(Number.parseInt(flag('--port', '0'), 10), '127.0.0.1', () => {
+server.listen(PORT, '127.0.0.1', () => {
   const { port } = server.address();
   process.stdout.write(`${JSON.stringify({ event: 'listen', pid: process.pid, port, url: `http://127.0.0.1:${port}/v1`, upstream: UPSTREAM, mode: SEQ_MODE ? 'fault-seq' : 'fault', fault: SEQ_MODE ? null : FAULT, seq: SEQ_MODE ? SEQ : null })}\n`);
 });

@@ -7,12 +7,18 @@ import { parseJsonLine } from './capture.mjs';
 import { RECOVERY_CALL_PREFIX } from './constants.mjs';
 // ---------------------------------------------------------------- 会话三路径
 
-/** 解码捕获的会话 JSONL：首行 header + 其余事件（重排 seq）。 */
+/** 解码捕获的会话 JSONL：首行 header + 其余事件（重排 seq，并保留原始 rawSeq）。 */
 function parseSessionLogLines(sessionFile) {
   const lines = fs.readFileSync(sessionFile, 'utf8').split(/\r?\n/).filter((l) => l.trim().length > 0);
   const parsed = lines.map((l) => parseJsonLine(l)).filter(Boolean);
   if (parsed.length === 0 || parsed[0]?.type !== 'session') return null;
-  return { header: parsed[0], events: parsed.slice(1).map((e, i) => ({ ...e, seq: i })) };
+  const seqRenumbered = [];
+  const events = parsed.slice(1).map((e, i) => {
+    const rawSeq = e.seq ?? null;
+    if (rawSeq !== i) seqRenumbered.push({ index: i, rawSeq, type: e.type ?? null });
+    return { ...e, rawSeq, seq: i };
+  });
+  return { header: parsed[0], events, seqRenumbered };
 }
 
 /**
@@ -25,7 +31,7 @@ function parseSessionLogLines(sessionFile) {
  * （节点 1 停用静默补回后必须恒为 0——tool 角色消息进用户通道即旧病灶）。
  */
 function analyzeSessionLegality(sessionFile) {
-  const out = { checked: false, restart: null, resume: null, fork: null, poisonedUserChannel: null, cutIndex: null, closerTypes: [], forkSeedEvents: null, error: null };
+  const out = { checked: false, restart: null, resume: null, fork: null, poisonedUserChannel: null, cutIndex: null, closerTypes: [], forkSeedEvents: null, seqRenumbered: [], error: null };
   if (!sessionFile || !fs.existsSync(sessionFile)) return out;
   try {
     const parsed = parseSessionLogLines(sessionFile);
@@ -33,23 +39,25 @@ function analyzeSessionLegality(sessionFile) {
       out.error = 'first line is not a session header';
       return out;
     }
-    const { header, events } = parsed;
+    const { header, events, seqRenumbered } = parsed;
+    const sessionEvents = events.map(({ rawSeq: _rawSeq, ...rest }) => rest);
+    out.seqRenumbered = seqRenumbered;
     out.checked = true;
     try {
-      dshSession.checkSessionLog(header.id, header, events, undefined, 'snapshot');
+      dshSession.checkSessionLog(header.id, header, sessionEvents, undefined, 'snapshot');
       out.restart = 'ok';
     } catch (error) {
       out.restart = `threw: ${String(error?.message ?? error).slice(0, 200)}`;
     }
-    const bad = events.filter((e) => e.type === 'user/message' && e.data?.role !== 'user');
+    const bad = sessionEvents.filter((e) => e.type === 'user/message' && e.data?.role !== 'user');
     out.poisonedUserChannel = bad.length === 0 ? 'clean' : bad.map((e) => String(e.data?.role)).join(',');
     let lastResultIdx = -1;
-    events.forEach((e, i) => {
+    sessionEvents.forEach((e, i) => {
       if (e.type === 'tool/result') lastResultIdx = i;
     });
-    const cut = lastResultIdx >= 0 ? lastResultIdx + 1 : events.length;
+    const cut = lastResultIdx >= 0 ? lastResultIdx + 1 : sessionEvents.length;
     out.cutIndex = cut;
-    const tail = events.slice(0, cut);
+    const tail = sessionEvents.slice(0, cut);
     const closers = dshSession.interruptedTurnClosers(tail);
     out.closerTypes = closers.map((c) => c.type);
     try {
@@ -59,7 +67,7 @@ function analyzeSessionLegality(sessionFile) {
       out.resume = `threw: ${String(error?.message ?? error).slice(0, 200)}`;
     }
     const forkCut = cut - 1;
-    const seed = dshSession.buildForkSeed(events, forkCut);
+    const seed = dshSession.buildForkSeed(sessionEvents, forkCut);
     out.forkSeedEvents = seed.length;
     try {
       const childHeader = dshSession.buildSessionHeader('testbed-fork-child', { isSeeded: true });
@@ -172,9 +180,17 @@ function messageTextOf(message) {
   return '';
 }
 
+const MARKER_PATTERNS = {
+  'receipt-marker': /\[tlg-receipt:(call|msg):/,
+  'receipt-header': /\[tool-ledger-guard\] settlement receipt/,
+  'declaration-notice': /\[tlg-declaration-notice\]/,
+  'replay-banner': /\[tool-ledger-guard\] replayed:/,
+};
+
 function excerptAround(text, markers) {
-  const marker = markers[0];
-  const re = marker === 'declaration-notice' ? /\[tlg-declaration-notice\]/ : RECEIPT_MARKERS.find((m) => m.id === marker).pattern;
+  const marker = markers?.[0];
+  const re = MARKER_PATTERNS[marker] ?? RECEIPT_MARKERS.find((m) => m.id === marker)?.pattern ?? null;
+  if (!re) return text.slice(0, 200);
   const at = text.search(re);
   if (at < 0) return text.slice(0, 200);
   return text.slice(Math.max(0, at - 120), at + 240);
@@ -184,13 +200,12 @@ function excerptAround(text, markers) {
 function analyzeArm(result, fixturePath) {
   const finalScan = result.finalRequest?.final?.body ? scanMessages(result.finalRequest.final.body, 'final-request') : null;
   const allRequestsScan = [];
-  if (result.finalRequest) {
-    const modelDir = path.dirname(result.finalRequest.final?.file ?? '');
-    if (modelDir) {
-      for (const file of fs.readdirSync(modelDir).filter((f) => /^req-\d+-request\.json$/.test(f)).sort()) {
-        const body = readJsonSafe(path.join(modelDir, file));
-        if (body) allRequestsScan.push(scanMessages(body, path.basename(file)));
-      }
+  const finalFile = result.finalRequest?.final?.file ?? null;
+  const modelDir = finalFile ? path.dirname(finalFile) : (result.dirs?.modelDir ?? null);
+  if (result.finalRequest && modelDir && fs.existsSync(modelDir)) {
+    for (const file of fs.readdirSync(modelDir).filter((f) => /^req-\d+-request\.json$/.test(f)).sort()) {
+      const body = readJsonSafe(path.join(modelDir, file));
+      if (body) allRequestsScan.push(scanMessages(body, path.basename(file)));
     }
   }
   const receiptHits = (finalScan?.hits ?? []).filter((hit) => hit.markers.some((m) => m.startsWith('receipt-')));
@@ -247,9 +262,14 @@ function proofReceiptItemsVisible(finalBody, receiptHits) {
       if (at >= 0) {
         const body = line.slice(at + 8).replace(/ ⏎ /g, '\n').trim();
         const probe = body.slice(0, Math.min(60, body.length));
-        const idx = messages.findIndex((m, i) => !receiptIndexes.has(i) && messageTextOf(m).includes(probe));
-        visible = idx >= 0;
-        how = visible ? `receipt-quoted body found verbatim in final request message #${idx}` : null;
+        if (probe.length > 0) {
+          const idx = messages.findIndex((m, i) => !receiptIndexes.has(i) && messageTextOf(m).includes(probe));
+          visible = idx >= 0;
+          how = visible ? `receipt-quoted body found verbatim in final request message #${idx}` : null;
+        } else {
+          visible = false;
+          how = 'empty receipt-quoted body; cannot match verbatim';
+        }
       }
     }
     out.push({ kind: item.kind, id, visible, how });
@@ -308,10 +328,11 @@ function analyzeSessionLog(sessionFile, finalBody, fixturePath) {
     proof.visibleInFinalRequest.push({ callId, visible: Boolean(hit), role: hit?.role ?? null });
   }
   const allVisible = proof.settledCallIds.length > 0 && proof.visibleInFinalRequest.every((v) => v.visible);
-  const fixtureArgSeen = [...calls.values()].some((call) => typeof call.arguments === 'string' && call.arguments.includes(path.basename(fixturePath)));
+  const fixtureName = fixturePath ? path.basename(fixturePath) : '';
+  const fixtureArgSeen = fixtureName.length > 0 && [...calls.values()].some((call) => typeof call.arguments === 'string' && call.arguments.includes(fixtureName));
   proof.fixtureRead = fixtureArgSeen;
   proof.verdict = proof.roundTripped && allVisible ? 'settled-and-visible — any missing-result receipt here is a false alarm' : proof.roundTripped ? 'settled but final request lacks the result (real gap?)' : 'no settled round in session log';
   return proof;
 }
 
-export { messageTextOf, analyzeSessionLegality, settledCallIdsOf, visibleToolResultsIn, countRecoveryCalls, countGuardFallbackLines, analyzeRequests, analyzeArm };
+export { messageTextOf, parseSessionLogLines, analyzeSessionLegality, settledCallIdsOf, visibleToolResultsIn, countRecoveryCalls, countGuardFallbackLines, analyzeRequests, analyzeArm, scanMessages };

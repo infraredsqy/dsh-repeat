@@ -1,9 +1,137 @@
-// fakes.mjs — 假模型与假网关生命周期：windowsHide 起停、listen 握手、日志接管。
+// fakes.mjs — 假模型与假网关生命周期：windowsHide 起停、listen 行缓冲握手、定时器清理与日志关闭。
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import { parseJsonLine } from './capture.mjs';
 import { TESTBED_DIR } from './constants.mjs';
+
+function waitForListen(child, { name, logPath, logStream, timeoutMs }) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const decoders = { stdout: new StringDecoder('utf8'), stderr: new StringDecoder('utf8') };
+    const buffers = { stdout: '', stderr: '' };
+
+    const checkLine = (line) => {
+      const event = parseJsonLine(line);
+      if (event?.event === 'listen') {
+        finish(resolve, event);
+        return true;
+      }
+      return false;
+    };
+
+    const feed = (streamKey, chunk) => {
+      if (settled) return;
+      buffers[streamKey] += decoders[streamKey].write(chunk);
+      let idx;
+      while ((idx = buffers[streamKey].indexOf('\n')) >= 0) {
+        const line = buffers[streamKey].slice(0, idx);
+        buffers[streamKey] = buffers[streamKey].slice(idx + 1);
+        if (checkLine(line)) return;
+      }
+    };
+
+    const flush = (streamKey) => {
+      if (settled) return;
+      buffers[streamKey] += decoders[streamKey].end();
+      if (buffers[streamKey].length > 0) {
+        const tail = buffers[streamKey];
+        buffers[streamKey] = '';
+        checkLine(tail);
+      }
+    };
+
+    const onStdout = (d) => feed('stdout', d);
+    const onStderr = (d) => feed('stderr', d);
+    const onExit = (code) => {
+      flush('stdout');
+      flush('stderr');
+      if (!settled) finish(reject, new Error(`${name} exited early (code=${code}); log: ${logPath}`));
+    };
+    const onError = (error) => {
+      finish(reject, error);
+    };
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      child.stdout.off('data', onStdout);
+      child.stderr.off('data', onStderr);
+      child.off('close', onExit);
+      child.off('error', onError);
+    };
+
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      fn(value);
+    };
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      try {
+        child.kill();
+      } catch {
+        /* already gone */
+      }
+      finish(reject, new Error(`${name} did not report listen within ${timeoutMs}ms`));
+    }, timeoutMs);
+
+    child.stdout.on('data', onStdout);
+    child.stderr.on('data', onStderr);
+    child.on('close', onExit);
+    child.on('error', onError);
+  }).catch(async (error) => {
+    try {
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+    } catch {
+      /* already gone */
+    }
+    if (logStream && !logStream.destroyed) {
+      await new Promise((resolve) => logStream.end(() => resolve()));
+    }
+    throw error;
+  });
+}
+
+async function stopChild(entry) {
+  if (!entry) return;
+  const { child, logStream } = entry;
+  if (child && child.exitCode === null && child.signalCode === null) {
+    await new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(killTimer);
+        child.off('close', finish);
+        resolve();
+      };
+      const killTimer = setTimeout(() => {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          /* already gone */
+        }
+        finish();
+      }, 3000);
+      killTimer.unref?.();
+      child.once('close', finish);
+      try {
+        child.kill();
+      } catch {
+        finish();
+      }
+    });
+  }
+  if (logStream && !logStream.destroyed) {
+    await new Promise((resolve) => {
+      logStream.end(() => resolve());
+    });
+  }
+}
+
 // ---------------------------------------------------------------- 假模型管理
 
 async function startFakeModel({ outDir, fixturePath, timeoutMs, extraArgs }) {
@@ -16,63 +144,12 @@ async function startFakeModel({ outDir, fixturePath, timeoutMs, extraArgs }) {
   });
   child.stdout.pipe(logStream, { end: false });
   child.stderr.pipe(logStream, { end: false });
-  const startedAt = Date.now();
-  const info = await new Promise((resolve, reject) => {
-    const onData = (d) => {
-      for (const line of d.toString().split(/\r?\n/)) {
-        const event = parseJsonLine(line);
-        if (event?.event === 'listen') {
-          cleanup();
-          resolve(event);
-          return;
-        }
-      }
-    };
-    const onExit = (code) => {
-      cleanup();
-      reject(new Error(`fake-model exited early (code=${code}); log: ${logPath}`));
-    };
-    const cleanup = () => {
-      clearTimeout(timer);
-      child.stdout.off('data', onData);
-      child.stderr.off('data', onData);
-      child.off('close', onExit);
-    };
-    const timer = setTimeout(() => {
-      cleanup();
-      child.kill();
-      reject(new Error(`fake-model did not report listen within ${timeoutMs}ms`));
-    }, timeoutMs);
-    child.stdout.on('data', onData);
-    child.stderr.on('data', onData);
-    child.on('close', onExit);
-    child.on('error', (error) => {
-      cleanup();
-      reject(error);
-    });
-    if (Date.now() - startedAt > timeoutMs) {
-      cleanup();
-      reject(new Error('fake-model start timeout'));
-    }
-  });
-  return { child, pid: child.pid, port: info.port, url: info.url, logPath };
+  const info = await waitForListen(child, { name: 'fake-model', logPath, logStream, timeoutMs });
+  return { child, pid: child.pid, port: info.port, url: info.url, logPath, logStream };
 }
 
 async function stopFakeModel(model) {
-  if (!model?.child) return;
-  const child = model.child;
-  await new Promise((resolve) => {
-    child.once('close', resolve);
-    child.kill();
-    setTimeout(() => {
-      try {
-        child.kill('SIGKILL');
-      } catch {
-        /* already gone */
-      }
-      resolve();
-    }, 3000);
-  });
+  await stopChild(model);
 }
 
 /** 假网关启动：listen 握手与假模型同构（windowsHide、回环随机口）。 */
@@ -91,58 +168,12 @@ async function startFakeGateway({ outDir, upstreamUrl, fault, faultSeq, duplicat
   });
   child.stdout.pipe(logStream, { end: false });
   child.stderr.pipe(logStream, { end: false });
-  const info = await new Promise((resolve, reject) => {
-    const onData = (d) => {
-      for (const line of d.toString().split(/\r?\n/)) {
-        const event = parseJsonLine(line);
-        if (event?.event === 'listen') {
-          cleanup();
-          resolve(event);
-          return;
-        }
-      }
-    };
-    const onExit = (code) => {
-      cleanup();
-      reject(new Error(`fake-gateway exited early (code=${code}); log: ${logPath}`));
-    };
-    const cleanup = () => {
-      clearTimeout(timer);
-      child.stdout.off('data', onData);
-      child.stderr.off('data', onData);
-      child.off('close', onExit);
-    };
-    const timer = setTimeout(() => {
-      cleanup();
-      child.kill();
-      reject(new Error(`fake-gateway did not report listen within ${timeoutMs}ms`));
-    }, timeoutMs);
-    child.stdout.on('data', onData);
-    child.stderr.on('data', onData);
-    child.on('close', onExit);
-    child.on('error', (error) => {
-      cleanup();
-      reject(error);
-    });
-  });
-  return { child, pid: child.pid, port: info.port, url: info.url, outDir, logPath };
+  const info = await waitForListen(child, { name: 'fake-gateway', logPath, logStream, timeoutMs });
+  return { child, pid: child.pid, port: info.port, url: info.url, outDir, logPath, logStream };
 }
 
 async function stopFakeGateway(gateway) {
-  if (!gateway?.child) return;
-  const child = gateway.child;
-  await new Promise((resolve) => {
-    child.once('close', resolve);
-    child.kill();
-    setTimeout(() => {
-      try {
-        child.kill('SIGKILL');
-      } catch {
-        /* already gone */
-      }
-      resolve();
-    }, 3000);
-  });
+  await stopChild(gateway);
 }
 
 export { startFakeModel, stopFakeModel, startFakeGateway, stopFakeGateway };

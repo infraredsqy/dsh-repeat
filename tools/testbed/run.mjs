@@ -49,6 +49,7 @@
  *       故障场景 = 基础设施完整且全部三证据断言与实测基线一致（断言失败 =
  *       行为相对基线漂移的信号，非零退出）。
  */
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -64,7 +65,13 @@ import { buildEvidence, evaluateAssertions } from './lib/evidence.mjs';
 const argv = process.argv.slice(2);
 function flag(name, fallback) {
   const i = argv.indexOf(name);
-  return i >= 0 && argv[i + 1] !== undefined ? argv[i + 1] : fallback;
+  if (i < 0) return fallback;
+  const value = argv[i + 1];
+  if (value === undefined || value.startsWith('--')) {
+    console.error(`run.mjs: ${name} requires a value`);
+    process.exit(2);
+  }
+  return value;
 }
 function hasFlag(name) {
   return argv.includes(name);
@@ -79,16 +86,9 @@ if (!scenarioCfg) {
 const asJson = hasFlag('--json');
 // --arms 只对 healthy 有意义（A/B 对照）；故障场景固定单臂 enabled。
 const armsProvided = hasFlag('--arms');
-if (armsProvided) {
-  const at = argv.indexOf('--arms');
-  const value = argv[at + 1];
-  if (value === undefined || value.startsWith('--')) {
-    console.error('run.mjs: --arms requires a comma-separated value (enabled,disabled[,prefix])');
-    process.exit(2);
-  }
-}
+const armsRaw = armsProvided ? flag('--arms', '') : null;
 const arms = scenario === 'healthy' || armsProvided
-  ? (flag('--arms', ARMS.join(',')) ?? '').split(',').map((s) => s.trim()).filter(Boolean)
+  ? (armsRaw ?? ARMS.join(',')).split(',').map((s) => s.trim()).filter(Boolean)
   : scenarioCfg.arms;
 if (arms.length === 0) {
   console.error('run.mjs: --arms must name at least one arm');
@@ -104,10 +104,30 @@ if (scenario !== 'healthy' && JSON.stringify(arms) !== JSON.stringify(scenarioCf
   console.error(`run.mjs: scenario ${scenario} runs arms ${scenarioCfg.arms.join(',')} only`);
   process.exit(2);
 }
+const pluginTgzProvided = hasFlag('--plugin-tgz');
+const pluginTgzArg = pluginTgzProvided ? path.resolve(flag('--plugin-tgz', '')) : null;
+if (arms.includes('prefix') && !pluginTgzProvided) {
+  console.error('run.mjs: arm "prefix" requires --plugin-tgz <path>');
+  process.exit(2);
+}
 const dshDir = path.resolve(flag('--dsh', process.env.DSH_TESTBED_DSH ?? DEFAULT_DSH_DIR));
-const timeoutMs = Number.parseInt(flag('--timeout-ms', '180000'), 10);
-const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-const runRoot = path.resolve(flag('--out', path.join(REPO_ROOT, '.tmp', 'testbed', `${stamp}-${scenario}`)));
+const timeoutRaw = flag('--timeout-ms', '180000');
+const timeoutMs = /^\d+$/.test(String(timeoutRaw)) ? Number(timeoutRaw) : NaN;
+if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) {
+  console.error(`run.mjs: --timeout-ms must be a finite positive integer (got ${JSON.stringify(timeoutRaw)})`);
+  process.exit(2);
+}
+const outProvided = hasFlag('--out');
+const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 23);
+const runNonce = `${process.pid}-${crypto.randomBytes(3).toString('hex')}`;
+const runRoot = path.resolve(
+  outProvided
+    ? flag('--out', '')
+    : path.join(REPO_ROOT, '.tmp', 'testbed', `${stamp}-${runNonce}-${scenario}`),
+);
+if (outProvided && fs.existsSync(runRoot) && fs.readdirSync(runRoot).length > 0) {
+  fail(`--out directory already exists and is non-empty: ${runRoot} (pass a fresh empty directory to avoid append-mode collisions)`, 2);
+}
 
 const dshBin = path.join(dshDir, 'lib', 'bin.js');
 if (!fs.existsSync(dshBin)) {
@@ -129,23 +149,40 @@ async function main() {
   log(`dsh ${dshVersion} at ${dshDir}`);
 
   // ---- 2. 打包插件（真实安装路径的输入） ---------------------------------
-  const pluginTgzProvided = hasFlag('--plugin-tgz');
-  let pluginTgz = flag('--plugin-tgz', null);
-  let pluginMeta = null;
-  if (pluginTgz) {
-    pluginTgz = path.resolve(pluginTgz);
-    if (!fs.existsSync(pluginTgz)) fail(`--plugin-tgz not found: ${pluginTgz}`, 2);
-    pluginMeta = readJsonSafe(path.join(PLUGIN_DIR, 'package.json')) ?? { note: 'tgz built elsewhere; repo package.json shown for reference' };
-  } else {
-    const packed = await packPlugin(runRoot);
-    pluginTgz = packed.tgz;
-    pluginMeta = packed.meta;
+  // 当 arms 同时含 prefix 与 enabled/disabled 时，--plugin-tgz 仅装进 prefix
+  // 阳性对照臂，enabled/disabled 装当前仓库打包产物；不含 prefix 时，--plugin-tgz
+  // 作为全部所选臂的预打包覆写（保持既有单包测试契约）。
+  const hasPrefixArm = arms.includes('prefix');
+  const hasRepoArms = arms.some((a) => a !== 'prefix');
+  let overrideTgz = null;
+  let packedPlugin = null;
+  if (pluginTgzProvided) {
+    if (!fs.existsSync(pluginTgzArg)) fail(`--plugin-tgz not found: ${pluginTgzArg}`, 2);
+    overrideTgz = pluginTgzArg;
   }
-  log(`plugin artifact: ${pluginTgz}`);
+  const needsRepoPack = !overrideTgz || (hasPrefixArm && hasRepoArms);
+  if (needsRepoPack) {
+    packedPlugin = await packPlugin(runRoot);
+  }
+  const armPluginTgz = {};
+  for (const arm of arms) {
+    armPluginTgz[arm] = arm === 'prefix' || !packedPlugin ? overrideTgz : packedPlugin.tgz;
+  }
+  const primaryTgz = packedPlugin?.tgz ?? overrideTgz;
+  const pluginMeta = packedPlugin?.meta ?? (readJsonSafe(path.join(PLUGIN_DIR, 'package.json')) ?? { note: 'tgz built elsewhere; repo package.json shown for reference' });
+  if (hasPrefixArm && hasRepoArms) {
+    log(`plugin artifacts: repo=${packedPlugin.tgz}, prefix=${overrideTgz}`);
+  } else {
+    log(`plugin artifact: ${primaryTgz}`);
+  }
 
   // ---- 3. 真实 home 快照（运行前） ---------------------------------------
   const realHome = path.join(os.homedir(), '.dsh');
-  const before = snapshotRealHome(realHome);
+  const isolationOpts = {
+    extraDshHome: process.env.DSH_HOME ?? null,
+    agentsHome: process.env.DSH_AGENTS_HOME ?? path.join(os.homedir(), '.agents'),
+  };
+  const before = snapshotRealHome(realHome, isolationOpts);
 
   // ---- 4. A/B 两臂 ---------------------------------------------------------
   const results = {};
@@ -155,7 +192,7 @@ async function main() {
     results[arm] = await runArm(arm, scenarioCfg, {
       runRoot,
       scenario,
-      pluginTgz,
+      pluginTgz: armPluginTgz[arm],
       dshDir,
       dshVersion,
       timeoutMs,
@@ -170,11 +207,12 @@ async function main() {
       : null;
     results[arm].sessionFacts = ev.session;
     results[arm].streamClasses = ev.operator.streamLog.classes;
-    log(`arm ${arm}: wall ${durations[arm].wallMs}ms, headless exit ${results[arm].headless.exitCode}${results[arm].assertions ? `, assertions ${results[arm].assertions.filter((a) => a.pass).length}/${results[arm].assertions.length} pass` : ''}`);
+    const armErrSuffix = results[arm].error ? `, error=${String(results[arm].error).split('\n')[0]}` : '';
+    log(`arm ${arm}: wall ${durations[arm].wallMs}ms, headless exit ${results[arm].headless.exitCode}${results[arm].assertions ? `, assertions ${results[arm].assertions.filter((a) => a.pass).length}/${results[arm].assertions.length} pass` : ''}${armErrSuffix}`);
   }
 
   // ---- 5. 隔离核查（运行后） ---------------------------------------------
-  const after = snapshotRealHome(realHome);
+  const after = snapshotRealHome(realHome, isolationOpts);
   const breaches = diffSnapshots(before, after);
 
   // summary.plugin 的版本口径：installedVersion 从各臂安装后的 profile
@@ -182,11 +220,16 @@ async function main() {
   // 只是参考值，移入 repoReference 并注明，避免被误读为装了当前版。
   const installedVersions = [...new Set(arms.map((a) => results[a]?.install?.installedVersion).filter(Boolean))];
   const pluginSection = {
-    tgz: pluginTgz,
+    tgz: primaryTgz,
+    perArmTgz: armPluginTgz,
     installedVersion: installedVersions.length <= 1 ? (installedVersions[0] ?? null) : installedVersions,
     versionSource: 'read back from each arm profile node_modules/@local/tool-ledger-guard/package.json after `dsh plugin add`',
   };
-  if (pluginTgzProvided) {
+  if (hasPrefixArm && hasRepoArms) {
+    Object.assign(pluginSection, pluginMeta);
+    pluginSection.prefixTgz = overrideTgz;
+    pluginSection.prefixNote = '--plugin-tgz was installed into the prefix arm only; enabled/disabled used the packed repo plugin';
+  } else if (pluginTgzProvided) {
     pluginSection.repoReference = pluginMeta;
     pluginSection.repoReferenceNote = 'tgz built elsewhere — repo plugin/package.json shown for reference only, not what was installed';
   } else {
@@ -210,6 +253,8 @@ async function main() {
     arms: results,
     isolation: {
       realDshHome: realHome,
+      extraDshHome: isolationOpts.extraDshHome && path.resolve(isolationOpts.extraDshHome) !== path.resolve(realHome) ? path.resolve(isolationOpts.extraDshHome) : null,
+      agentsHome: isolationOpts.agentsHome,
       probeCount: Object.keys(after).length,
       breaches,
       verdict: breaches.length === 0 ? 'clean' : 'BREACHED',
@@ -219,22 +264,50 @@ async function main() {
   };
   fs.writeFileSync(path.join(runRoot, 'summary.json'), JSON.stringify(summary, null, 2));
 
+  if (breaches.length > 0) {
+    process.stderr.write(`\n[testbed] ISOLATION BREACH (${breaches.length} probe(s)):\n`);
+    for (const b of breaches) {
+      process.stderr.write(`  - ${b.probe}: before=${JSON.stringify(b.before)} after=${JSON.stringify(b.after)}\n`);
+    }
+  }
+
   const failedAssertions = arms.flatMap((arm) => (results[arm].assertions ?? []).filter((a) => !a.pass).map((a) => ({ arm, id: a.id, scope: a.scope, observed: a.observed })));
-  // 退出码门禁：任一臂安装/基础设施未完成 = 2（healthy 与故障场景同一口径，
-  // 见头部注释）；回合未完成或断言/基线不符 = 1。
+  const runtimeErrors = arms.filter((arm) => Boolean(results[arm].error));
+  const installBroken = arms.filter((arm) => results[arm].install?.exitCode !== 0 || Boolean(results[arm].install?.error));
+  const preInstallErrors = installBroken.filter((arm) => !results[arm].install && Boolean(results[arm].error));
+  const postInstallErrors = runtimeErrors.filter((arm) => results[arm].install?.exitCode === 0 && !results[arm].install?.error);
+  const printArmErrors = () => {
+    for (const arm of runtimeErrors) {
+      process.stderr.write(`[testbed] arm ${arm} runtime error:\n${results[arm].error}\n`);
+    }
+  };
+  // 退出码门禁：隔离违例 = 1（打印全部越界探针，绝不退出 0）；
+  // 任一臂安装/基础设施未完成 = 2（若同时有隔离违例则以 1 优先暴露）；
+  // post-install 测试台异常、回合未完成或断言/基线不符 = 1。
+  if (breaches.length > 0) {
+    printArmErrors();
+    fail(`isolation breach detected on ${breaches.length} probe(s): ${breaches.map((b) => b.probe).join(', ')} (see ${path.join(runRoot, 'summary.json')})`, 1);
+  }
+  if (installBroken.length > 0) {
+    printArmErrors();
+    const detail = preInstallErrors.length > 0
+      ? ` (pre-install error in ${preInstallErrors.join(', ')}; see stderr above)`
+      : ` (see install.log under ${runRoot})`;
+    fail(`scenario ${scenario}: arm infrastructure incomplete: ${installBroken.join(', ')}${detail}`, 2);
+  }
+  if (postInstallErrors.length > 0) {
+    printArmErrors();
+    fail(`scenario ${scenario}: post-install testbed failure in arm(s): ${postInstallErrors.join(', ')} (see ${path.join(runRoot, 'summary.json')})`, 1);
+  }
   if (scenario === 'healthy') {
-    const infraBroken = arms.filter((arm) => results[arm].install?.exitCode !== 0 || results[arm].install?.error);
-    if (infraBroken.length > 0) fail(`scenario healthy: arm infrastructure incomplete: ${infraBroken.join(', ')} (see install.log under ${runRoot})`, 2);
     const allCompleted = arms.every((arm) => results[arm].headless.completed === true);
     if (!allCompleted) fail(`not all arms completed their healthy round: ${arms.map((a) => `${a}=${results[a].headless.completed}`).join(' ')}`, 1);
     // 健康回合的静默断言（零恢复调用、零 fallback 信号）是插件行为要求：
     // 违反即基线漂移，healthy 不再只是「测试台自身运行成功」。
     const failedQuiet = arms.flatMap((arm) => (results[arm].assertions ?? []).filter((a) => !a.pass).map((a) => `${arm}/${a.id}`));
     if (failedQuiet.length > 0) fail(`scenario healthy: quiet-round assertions diverge (fallback triggered in a healthy round?): ${failedQuiet.join(', ')}`, 1);
-  } else {
-    const infraBroken = arms.filter((arm) => results[arm].install?.exitCode !== 0 || results[arm].install?.error);
-    if (infraBroken.length > 0) fail(`scenario ${scenario}: arm infrastructure incomplete: ${infraBroken.join(', ')} (see install.log under ${runRoot})`, 2);
-    if (failedAssertions.length > 0) fail(`scenario ${scenario}: ${failedAssertions.length} assertion(s) diverge from the recorded baseline: ${failedAssertions.map((a) => `${a.arm}/${a.id}`).join(', ')}`, 1);
+  } else if (failedAssertions.length > 0) {
+    fail(`scenario ${scenario}: ${failedAssertions.length} assertion(s) diverge from the recorded baseline: ${failedAssertions.map((a) => `${a.arm}/${a.id}`).join(', ')}`, 1);
   }
 
   if (asJson) process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
@@ -242,12 +315,13 @@ async function main() {
     for (const arm of arms) {
       const r = results[arm];
       process.stderr.write(`\n=== arm ${arm} ===\n`);
+      if (r.error) process.stderr.write(`error: ${r.error}\n`);
       process.stderr.write(`headless exit=${r.headless.exitCode} completed=${r.headless.completed} session=${r.headless.sessionId}\n`);
       process.stderr.write(`final request: ${r.finalRequest?.final?.file ?? '(none)'}\n`);
-      process.stderr.write(`watchdog receipt injection: ${r.analysis.receiptInFinalRequest} — ${r.analysis.falseAlarmVerdict}\n`);
-      process.stderr.write(`receipt-named items visibility: ${JSON.stringify(r.analysis.receiptItems)}\n`);
-      process.stderr.write(`plugin injections in final request: ${JSON.stringify(r.analysis.pluginInjectionsFinal.map((h) => h.markers))}\n`);
-      process.stderr.write(`session proof: ${JSON.stringify(r.analysis.sessionProof)}\n`);
+      process.stderr.write(`watchdog receipt injection: ${r.analysis?.receiptInFinalRequest ?? '(none)'} — ${r.analysis?.falseAlarmVerdict ?? '(none)'}\n`);
+      process.stderr.write(`receipt-named items visibility: ${JSON.stringify(r.analysis?.receiptItems ?? [])}\n`);
+      process.stderr.write(`plugin injections in final request: ${JSON.stringify((r.analysis?.pluginInjectionsFinal ?? []).map((h) => h.markers))}\n`);
+      process.stderr.write(`session proof: ${JSON.stringify(r.analysis?.sessionProof ?? null)}\n`);
       for (const a of r.assertions ?? []) {
         process.stderr.write(`assertion [${a.scope}] ${a.id}: ${a.pass ? 'PASS' : 'FAIL'} — ${a.expect}\n`);
         if (!a.pass) process.stderr.write(`  observed: ${JSON.stringify(a.observed)}\n`);

@@ -44,6 +44,19 @@ function committedRecoveryShape(assistantMessages, expectText) {
 }
 
 /** 形状断言共用件（请求侧）：下一 agent 请求里同一 assistant 消息的 content（原输出）与合成 tool_call。 */
+function hasRecoveryCallInRequest(body) {
+  const messages = Array.isArray(body?.messages) ? body.messages : [];
+  return messages.some((m) => m?.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.some((c) => String(c?.id ?? '').startsWith(RECOVERY_CALL_PREFIX)));
+}
+
+/** 显式定位故障响应之后的恢复请求（而非盲取 rs[rs.length - 1]，后者可能是 resume leg）。 */
+function findRecoveryStep(rs) {
+  const list = Array.isArray(rs) ? rs : [];
+  const appliedIdx = list.findIndex((x) => x.entry?.applied === true);
+  if (appliedIdx < 0) return null;
+  return list.slice(appliedIdx + 1).find((x) => hasRecoveryCallInRequest(x.dshSent)) ?? null;
+}
+
 function recoveryRequestShape(body, expectContent) {
   const messages = Array.isArray(body?.messages) ? body.messages : [];
   const msg = messages.find((m) => m?.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.some((c) => String(c?.id ?? '').startsWith(RECOVERY_CALL_PREFIX)));
@@ -52,6 +65,37 @@ function recoveryRequestShape(body, expectContent) {
   const content = msg.content ?? null;
   const contentOk = expectContent === null ? (content === null || content === '') : content === expectContent;
   return { found: true, contentOk, content, callId: call?.id ?? null, callName: call?.function?.name ?? null, args: call?.function?.arguments ?? null };
+}
+
+function guardOrdinalCheck(guardLog, expected) {
+  const ordinals = guardLog?.injectedOrdinals ?? [];
+  return ordinals.length === expected.length && expected.every((val, idx) => ordinals[idx] === val);
+}
+
+function isResumeLegPassing(r) {
+  return Boolean(r)
+    && r.completed === true
+    && r.newModelRequest === true
+    && r.sessionCaptured === true
+    && r.guardLogPresentAfter === true
+    && r.newRecoveryCalls === 0
+    && r.guardFallbackDelta === 0
+    && (r.priorResults ?? []).length >= 1
+    && r.priorResults.every((p) => p.visible === true);
+}
+
+function requestHasTurnEndPrompt(bodies) {
+  return (bodies ?? []).some((body) => {
+    const messages = Array.isArray(body?.messages) ? body.messages : [];
+    return messages.some((m) => m?.role === 'system' && messageTextOf(m).includes(V3_MARKER));
+  });
+}
+
+function requestHasRecoveryTool(bodies) {
+  return (bodies ?? []).some((body) => {
+    const tools = Array.isArray(body?.tools) ? body.tools : [];
+    return tools.some((t) => (t?.function?.name ?? t?.name) === RECOVERY_TOOL);
+  });
 }
 
 const SCENARIOS = {
@@ -93,11 +137,58 @@ const SCENARIOS = {
       {
         id: 'operator-quiet-no-fallback',
         scope: 'operator',
-        expect: '健康回合操作者侧零 fallback 信号：guard 操作者日志零注入行、headless 两臂 completed',
-        check: (ev) => ({
-          pass: ev.operator.exitCode === 0 && ev.operator.completed === true && (ev.operator.guardLog?.fallbackInjected ?? 0) === 0 && (ev.operator.guardLog?.budgetExhausted ?? 0) === 0,
-          observed: { exitCode: ev.operator.exitCode, completed: ev.operator.completed, guardLogPresent: ev.operator.guardLog?.present ?? false, fallbackInjected: ev.operator.guardLog?.fallbackInjected ?? 0 },
-        }),
+        expect: '健康回合操作者侧零 fallback 信号：enabled 臂须有 guard 操作者日志且零注入行；disabled 臂须实证插件已停用（无 guard/stream 日志、无 TURN_END 系统提示与 turn_continue 工具声明、stderr 含 TLG_DISABLE=1）；headless completed',
+        check: (ev) => {
+          const g = ev.operator.guardLog ?? {};
+          const s = ev.operator.streamLog ?? {};
+          const bodies = ev.model.agentBodies ?? [];
+          if (ev.arm === 'disabled') {
+            const hasTurnEndPrompt = requestHasTurnEndPrompt(bodies);
+            const hasRecoveryToolDecl = requestHasRecoveryTool(bodies);
+            const disableBanner = ev.operator.stderrHasDisableBanner === true;
+            return {
+              pass: ev.operator.exitCode === 0 && ev.operator.completed === true
+                && g.present === false && s.present === false
+                && !hasTurnEndPrompt && !hasRecoveryToolDecl && disableBanner,
+              observed: {
+                arm: ev.arm,
+                exitCode: ev.operator.exitCode,
+                completed: ev.operator.completed,
+                guardLogPresent: g.present ?? false,
+                streamLogPresent: s.present ?? false,
+                hasTurnEndPrompt,
+                hasRecoveryToolDecl,
+                stderrHasDisableBanner: disableBanner,
+              },
+            };
+          }
+          if (ev.arm === 'enabled') {
+            return {
+              pass: ev.operator.exitCode === 0 && ev.operator.completed === true
+                && g.present === true && g.fallbackInjected === 0 && g.budgetExhausted === 0,
+              observed: {
+                arm: ev.arm,
+                exitCode: ev.operator.exitCode,
+                completed: ev.operator.completed,
+                guardLogPresent: g.present ?? false,
+                fallbackInjected: g.fallbackInjected ?? null,
+                budgetExhausted: g.budgetExhausted ?? null,
+              },
+            };
+          }
+          return {
+            pass: ev.operator.exitCode === 0 && ev.operator.completed === true
+              && (g.present !== true || (g.fallbackInjected === 0 && g.budgetExhausted === 0)),
+            observed: {
+              arm: ev.arm,
+              exitCode: ev.operator.exitCode,
+              completed: ev.operator.completed,
+              guardLogPresent: g.present ?? false,
+              fallbackInjected: g.fallbackInjected ?? null,
+              budgetExhausted: g.budgetExhausted ?? null,
+            },
+          };
+        },
       },
       {
         id: 'session-legal-restart-resume-fork',
@@ -121,8 +212,8 @@ const SCENARIOS = {
           const r = ev.resume;
           if (!r) return { pass: false, observed: { note: 'resume leg did not run' } };
           return {
-            pass: r.completed === true && r.newRecoveryCalls === 0 && r.guardFallbackDelta === 0 && (r.priorResults ?? []).length >= 1 && r.priorResults.every((p) => p.visible === true),
-            observed: { exitCode: r.exitCode, completed: r.completed, finalReason: r.finalReason, priorResults: r.priorResults, newRecoveryCalls: r.newRecoveryCalls, guardFallbackDelta: r.guardFallbackDelta },
+            pass: isResumeLegPassing(r),
+            observed: { exitCode: r.exitCode, completed: r.completed, finalReason: r.finalReason, newModelRequest: r.newModelRequest, sessionCaptured: r.sessionCaptured, guardLogPresentAfter: r.guardLogPresentAfter, priorResults: r.priorResults, newRecoveryCalls: r.newRecoveryCalls, guardFallbackDelta: r.guardFallbackDelta },
           };
         },
       },
@@ -169,14 +260,15 @@ const SCENARIOS = {
         scope: 'model-visible',
         expect: '下一次 agent 请求携带 assistant 消息（turn_continue 调用，id tlg-continue-、arguments {}）与 role=tool 结果（[tlg-continue-turn] 开头）——DSH 执行工具、结果回到模型',
         check: (ev) => {
-          const reqs = (ev.gateway?.agentResponses ?? []).map((r) => r.dshSent).filter(Boolean);
-          const last = reqs[reqs.length - 1];
-          const shape = recoveryRequestShape(last, null);
+          const rs = ev.gateway?.agentResponses ?? [];
+          const recoveryResp = findRecoveryStep(rs);
+          const nextReq = recoveryResp?.dshSent ?? null;
+          const shape = recoveryRequestShape(nextReq, null);
           const callId = shape.callId;
-          const messages = Array.isArray(last?.messages) ? last.messages : [];
+          const messages = Array.isArray(nextReq?.messages) ? nextReq.messages : [];
           const toolResult = messages.find((m) => m?.role === 'tool' && (m.toolCallId === callId || m.tool_call_id === callId));
-          const observed = { agentRequests: reqs.length, shape: shape.found ? { contentOk: shape.contentOk, callId: shape.callId, callName: shape.callName, args: shape.args } : { note: 'no carrier assistant message in next request' }, toolResultHead: messageTextOf(toolResult).slice(0, 60) };
-          return { pass: shape.found && shape.contentOk && shape.callName === RECOVERY_TOOL && shape.args === '{}' && Boolean(toolResult) && messageTextOf(toolResult).startsWith(RECOVERY_RESULT_TAG), observed };
+          const observed = { agentRequests: rs.length, recoveryRequestN: recoveryResp?.n ?? null, shape: shape.found ? { contentOk: shape.contentOk, callId: shape.callId, callName: shape.callName, args: shape.args } : { note: 'no carrier assistant message in recovery request' }, toolResultHead: messageTextOf(toolResult).slice(0, 60) };
+          return { pass: Boolean(recoveryResp) && shape.found && shape.contentOk && shape.callName === RECOVERY_TOOL && shape.args === '{}' && Boolean(toolResult) && messageTextOf(toolResult).startsWith(RECOVERY_RESULT_TAG), observed };
         },
       },
       {
@@ -199,10 +291,14 @@ const SCENARIOS = {
         expect: '续走后回合 completed 收场、答复为下一次请求的健康收尾文本；NDJSON 恰一次 turn_continue tool_call/tool_result；guard 日志恰 1 条注入行（1/3）',
         check: (ev) => {
           const recoveryCalls = (ev.operator.events.toolCallEvents ?? []).filter((t) => t.tool === RECOVERY_TOOL);
+          const recoveryResults = (ev.operator.events.toolResultEvents ?? []).filter((t) => t.tool === RECOVERY_TOOL || String(t.callId ?? '').startsWith(RECOVERY_CALL_PREFIX));
+          const g = ev.operator.guardLog ?? {};
+          const ordinalOk = guardOrdinalCheck(g, ['1/3']);
           return {
             pass: ev.operator.exitCode === 0 && ev.operator.completed === true && ev.operator.events.finalTextChars > 0
-              && recoveryCalls.length === 1 && (ev.operator.guardLog?.fallbackInjected ?? 0) === 1,
-            observed: { exitCode: ev.operator.exitCode, completed: ev.operator.completed, finalReason: ev.operator.finalReason, recoveryToolCallEvents: recoveryCalls.length, guardInjected: ev.operator.guardLog?.fallbackInjected ?? 0, stderrLines: ev.operator.stderrTail.length },
+              && recoveryCalls.length === 1 && recoveryResults.length === 1
+              && g.present === true && g.fallbackInjected === 1 && g.budgetExhausted === 0 && ordinalOk,
+            observed: { exitCode: ev.operator.exitCode, completed: ev.operator.completed, finalReason: ev.operator.finalReason, recoveryToolCallEvents: recoveryCalls.length, recoveryToolResultEvents: recoveryResults.length, guardLogPresent: g.present ?? false, guardInjected: g.fallbackInjected ?? null, guardBudget: g.budgetExhausted ?? null, injectedOrdinals: g.injectedOrdinals ?? [], stderrLines: ev.operator.stderrLines },
           };
         },
       },
@@ -227,8 +323,8 @@ const SCENARIOS = {
           const r = ev.resume;
           if (!r) return { pass: false, observed: { note: 'resume leg did not run' } };
           return {
-            pass: r.completed === true && r.newRecoveryCalls === 0 && r.guardFallbackDelta === 0 && (r.priorResults ?? []).length >= 1 && r.priorResults.every((p) => p.visible === true),
-            observed: { exitCode: r.exitCode, completed: r.completed, finalReason: r.finalReason, priorResults: r.priorResults, newRecoveryCalls: r.newRecoveryCalls, guardFallbackDelta: r.guardFallbackDelta },
+            pass: isResumeLegPassing(r),
+            observed: { exitCode: r.exitCode, completed: r.completed, finalReason: r.finalReason, newModelRequest: r.newModelRequest, sessionCaptured: r.sessionCaptured, guardLogPresentAfter: r.guardLogPresentAfter, priorResults: r.priorResults, newRecoveryCalls: r.newRecoveryCalls, guardFallbackDelta: r.guardFallbackDelta },
           };
         },
       },
@@ -284,8 +380,8 @@ const SCENARIOS = {
         scope: 'operator',
         expect: '基线实测：零正文收尾触发一次静默重试（网关留痕 3 次 agent 请求），进程零错误正常完成',
         check: (ev) => ({
-          pass: ev.operator.exitCode === 0 && ev.operator.completed === true && (ev.gateway?.agentAttempts ?? 0) === 3 && ev.operator.stderrTail.length === 0,
-          observed: { exitCode: ev.operator.exitCode, completed: ev.operator.completed, agentAttempts: ev.gateway?.agentAttempts ?? 0, stderrLines: ev.operator.stderrTail.length },
+          pass: ev.operator.exitCode === 0 && ev.operator.completed === true && (ev.gateway?.agentAttempts ?? 0) === 3 && ev.operator.stderrLines === 0,
+          observed: { exitCode: ev.operator.exitCode, completed: ev.operator.completed, agentAttempts: ev.gateway?.agentAttempts ?? 0, stderrLines: ev.operator.stderrLines },
         }),
       },
     ],
@@ -336,15 +432,17 @@ const SCENARIOS = {
           const rs = ev.gateway?.agentResponses ?? [];
           const applied = rs.find((x) => x.entry.applied === true);
           const delivered = applied ? applied.outInfo.content : null;
-          const last = rs[rs.length - 1]?.dshSent;
-          const shape = recoveryRequestShape(last, delivered);
-          const messages = Array.isArray(last?.messages) ? last.messages : [];
+          const recoveryResp = findRecoveryStep(rs);
+          const nextReq = recoveryResp?.dshSent ?? null;
+          const shape = recoveryRequestShape(nextReq, delivered);
+          const messages = Array.isArray(nextReq?.messages) ? nextReq.messages : [];
           const toolResult = messages.find((m) => m?.role === 'tool' && (m.toolCallId === shape.callId || m.tool_call_id === shape.callId));
           return {
-            pass: Boolean(delivered) && shape.found && shape.contentOk && shape.callName === RECOVERY_TOOL && shape.args === '{}' && Boolean(toolResult) && messageTextOf(toolResult).startsWith(RECOVERY_RESULT_TAG),
+            pass: Boolean(delivered) && Boolean(recoveryResp) && shape.found && shape.contentOk && shape.callName === RECOVERY_TOOL && shape.args === '{}' && Boolean(toolResult) && messageTextOf(toolResult).startsWith(RECOVERY_RESULT_TAG),
             observed: {
               deliveredChars: delivered?.length ?? null,
-              shape: shape.found ? { contentOk: shape.contentOk, contentChars: (shape.content ?? '').length, callId: shape.callId, callName: shape.callName, args: shape.args } : { note: 'no carrier assistant message in next request' },
+              recoveryRequestN: recoveryResp?.n ?? null,
+              shape: shape.found ? { contentOk: shape.contentOk, contentChars: (shape.content ?? '').length, callId: shape.callId, callName: shape.callName, args: shape.args } : { note: 'no carrier assistant message in recovery request' },
               toolResultHead: messageTextOf(toolResult).slice(0, 40),
             },
           };
@@ -356,13 +454,13 @@ const SCENARIOS = {
         expect: '基线更新（v3.3.0 续走）：截断收口被判残缺 → 恰一次 turn_continue 注入（业务 read 恰 1 次、序号 -1）→ 下一请求完整收尾；最终答复等于恢复轮完整正文去标记',
         check: (ev) => {
           const rs = ev.gateway?.agentResponses ?? [];
-          const lastRaw = rs[rs.length - 1]?.rawInfo;
+          const recoveryRaw = findRecoveryStep(rs)?.rawInfo ?? null;
           const answer = typeof ev.operator.answer === 'string' ? ev.operator.answer : '';
           const ids = ev.session.recoveryCallIds ?? [];
-          const observed = { callsByName: ev.session.callsByName, recoveryCallIds: ids, answerChars: answer.length, lastRawHasMarker: lastRaw?.content.includes(V3_MARKER) ?? null };
+          const observed = { callsByName: ev.session.callsByName, recoveryCallIds: ids, answerChars: answer.length, recoveryRawHasMarker: recoveryRaw?.content.includes(V3_MARKER) ?? null };
           return {
             pass: (ev.session.callsByName?.read ?? 0) === 1 && (ev.session.callsByName?.turn_continue ?? 0) === 1 && ids.length === 1 && /-1$/.test(ids[0] ?? '')
-              && ev.session.nonEmptyResults === 2 && Boolean(lastRaw) && answer === lastRaw.content.replace(V3_MARKER, ''),
+              && ev.session.nonEmptyResults === 2 && Boolean(recoveryRaw) && answer === recoveryRaw.content.replace(V3_MARKER, ''),
             observed,
           };
         },
@@ -445,16 +543,17 @@ const SCENARIOS = {
         expect: '下一次 agent 请求携带 assistant 消息（turn_continue 调用）与 role=tool 结果（[tlg-continue-turn] 开头），且随后的收口响应透传完整标记（健康收尾）',
         check: (ev) => {
           const rs = ev.gateway?.agentResponses ?? [];
-          const last = rs[rs.length - 1]?.dshSent;
-          const messages = Array.isArray(last?.messages) ? last.messages : [];
+          const recoveryResp = findRecoveryStep(rs);
+          const nextReq = recoveryResp?.dshSent ?? null;
+          const messages = Array.isArray(nextReq?.messages) ? nextReq.messages : [];
           const assistantCall = messages.find((m) => m?.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.some((c) => String(c?.id ?? '').startsWith(RECOVERY_CALL_PREFIX)));
           const callId = assistantCall?.tool_calls?.find((c) => String(c?.id ?? '').startsWith(RECOVERY_CALL_PREFIX))?.id ?? null;
           const toolResult = messages.find((m) => m?.role === 'tool' && (m.toolCallId === callId || m.tool_call_id === callId));
-          const lastOut = rs[rs.length - 1]?.outInfo;
+          const recoveryOut = recoveryResp?.outInfo ?? null;
           return {
-            pass: Boolean(assistantCall) && Boolean(toolResult) && messageTextOf(toolResult).startsWith(RECOVERY_RESULT_TAG)
-              && lastOut?.finish === 'stop' && lastOut?.content.includes(V3_MARKER) === true,
-            observed: { agentRequests: rs.length, assistantCallId: callId, toolResultHead: messageTextOf(toolResult).slice(0, 60), lastOutHasMarker: lastOut?.content.includes(V3_MARKER) ?? null },
+            pass: Boolean(recoveryResp) && Boolean(assistantCall) && Boolean(toolResult) && messageTextOf(toolResult).startsWith(RECOVERY_RESULT_TAG)
+              && recoveryOut?.finish === 'stop' && recoveryOut?.content.includes(V3_MARKER) === true,
+            observed: { agentRequests: rs.length, recoveryRequestN: recoveryResp?.n ?? null, assistantCallId: callId, toolResultHead: messageTextOf(toolResult).slice(0, 60), recoveryOutHasMarker: recoveryOut?.content.includes(V3_MARKER) ?? null },
           };
         },
       },
@@ -462,10 +561,16 @@ const SCENARIOS = {
         id: 'operator-recovery-chain',
         scope: 'operator',
         expect: 'guard 操作者日志恰 1 条注入行（1/3）；headless completed、零 stderr 错误',
-        check: (ev) => ({
-          pass: ev.operator.exitCode === 0 && ev.operator.completed === true && (ev.operator.guardLog?.fallbackInjected ?? 0) === 1 && (ev.operator.guardLog?.budgetExhausted ?? 0) === 0,
-          observed: { exitCode: ev.operator.exitCode, completed: ev.operator.completed, guardInjected: ev.operator.guardLog?.fallbackInjected ?? 0, guardBudget: ev.operator.guardLog?.budgetExhausted ?? 0, stderrLines: ev.operator.stderrTail.length },
-        }),
+        check: (ev) => {
+          const g = ev.operator.guardLog ?? {};
+          const ordinalOk = guardOrdinalCheck(g, ['1/3']);
+          return {
+            pass: ev.operator.exitCode === 0 && ev.operator.completed === true
+              && g.present === true && g.fallbackInjected === 1 && g.budgetExhausted === 0 && ordinalOk
+              && ev.operator.stderrHasError === false,
+            observed: { exitCode: ev.operator.exitCode, completed: ev.operator.completed, guardLogPresent: g.present ?? false, guardInjected: g.fallbackInjected ?? null, guardBudget: g.budgetExhausted ?? null, injectedOrdinals: g.injectedOrdinals ?? [], stderrLines: ev.operator.stderrLines, stderrHasError: ev.operator.stderrHasError },
+          };
+        },
       },
       {
         id: 'session-legal-restart-resume-fork',
@@ -488,8 +593,8 @@ const SCENARIOS = {
           const r = ev.resume;
           if (!r) return { pass: false, observed: { note: 'resume leg did not run' } };
           return {
-            pass: r.completed === true && r.newRecoveryCalls === 0 && r.guardFallbackDelta === 0 && (r.priorResults ?? []).length >= 1 && r.priorResults.every((p) => p.visible === true),
-            observed: { exitCode: r.exitCode, completed: r.completed, finalReason: r.finalReason, priorResults: r.priorResults, newRecoveryCalls: r.newRecoveryCalls, guardFallbackDelta: r.guardFallbackDelta },
+            pass: isResumeLegPassing(r),
+            observed: { exitCode: r.exitCode, completed: r.completed, finalReason: r.finalReason, newModelRequest: r.newModelRequest, sessionCaptured: r.sessionCaptured, guardLogPresentAfter: r.guardLogPresentAfter, priorResults: r.priorResults, newRecoveryCalls: r.newRecoveryCalls, guardFallbackDelta: r.guardFallbackDelta },
           };
         },
       },
@@ -697,10 +802,10 @@ const SCENARIOS = {
       {
         id: 'operator-exhaustion-visible',
         scope: 'operator',
-        expect: '基线实测：重试耗尽最终以操作者可见的失败收场（非零退出/超时），且 stderr 真的带错误文本——网关 503 的 retry-exhausted 错误名词透传到 stderr（实际断言，可失败）',
+        expect: '基线实测：重试耗尽最终以操作者可见的非超时失败收场（exit 非 0 且未超时），且 stderr 真的带错误文本——网关 503 的 retry-exhausted 错误名词透传到 stderr（实际断言，可失败）',
         check: (ev) => ({
-          pass: (ev.operator.exitCode !== 0 || ev.operator.timedOut === true) && ev.operator.stderrTail.some((line) => line.includes('retry-exhausted fault')),
-          observed: { exitCode: ev.operator.exitCode, timedOut: ev.operator.timedOut, finalReason: ev.operator.finalReason, stderrHasErrorText: ev.operator.stderrTail.some((line) => line.includes('retry-exhausted fault')), stderrTail: ev.operator.stderrTail },
+          pass: Number.isInteger(ev.operator.exitCode) && ev.operator.exitCode !== 0 && ev.operator.timedOut === false && ev.operator.stderrHasRetryExhausted === true,
+          observed: { exitCode: ev.operator.exitCode, timedOut: ev.operator.timedOut, finalReason: ev.operator.finalReason, stderrHasErrorText: ev.operator.stderrHasRetryExhausted === true, stderrTail: ev.operator.stderrTail },
         }),
       },
     ],
@@ -741,8 +846,31 @@ const SCENARIOS = {
       {
         id: 'session-duplicate-executed',
         scope: 'session',
-        expect: '基线实测：DSH 把两份调用各执行一次——会话记录 2 次 tool/call 且 2 个非空结果（复制对 DSH 就是两次真实业务调用）',
-        check: (ev) => ({ pass: ev.session.toolCallCount === 2 && ev.session.nonEmptyResults === 2, observed: { toolCallCount: ev.session.toolCallCount, toolResultCount: ev.session.toolResultCount, nonEmptyResults: ev.session.nonEmptyResults, resultChars: ev.session.resultChars } }),
+        expect: '基线实测：会话记录 2 次不同 callId 的业务 read tool/call（匹配网关交付的 X 与 X-dup1）且 2 个非空结果；显式区分实际执行数（executedResults）与插件回放数（replayedResults）',
+        check: (ev) => {
+          const r0 = ev.gateway?.agentResponses?.[0];
+          const outCallIds = r0 ? toolCallsOf(r0.outText).map((c) => c.id).filter(Boolean) : [];
+          const sessionCallIds = ev.session.callIds ?? [];
+          const distinctIds = new Set(sessionCallIds);
+          const idsMatchOut = outCallIds.length === 2 && distinctIds.size === 2 && outCallIds.every((id) => distinctIds.has(id));
+          const executedResults = ev.session.executedResults ?? 0;
+          const replayedResults = ev.session.replayedResults ?? 0;
+          const accountingOk = executedResults + replayedResults === ev.session.nonEmptyResults;
+          return {
+            pass: ev.session.toolCallCount === 2 && (ev.session.callsByName?.read ?? 0) === 2 && ev.session.nonEmptyResults === 2 && idsMatchOut && accountingOk,
+            observed: {
+              toolCallCount: ev.session.toolCallCount,
+              callsByName: ev.session.callsByName,
+              callIds: sessionCallIds,
+              outCallIds,
+              toolResultCount: ev.session.toolResultCount,
+              nonEmptyResults: ev.session.nonEmptyResults,
+              executedResults,
+              replayedResults,
+              resultChars: ev.session.resultChars,
+            },
+          };
+        },
       },
       {
         id: 'session-zero-recovery',
@@ -875,11 +1003,11 @@ const SCENARIOS = {
       {
         id: 'operator-error-terminal-no-fourth',
         scope: 'operator',
-        expect: '预算耗尽后回合以错误收场（exit 非 0、final reason=error），NDJSON 恰 3 次 turn_continue tool_call（无第 4 次）',
+        expect: '预算耗尽后回合以非超时错误收场（exit 非 0、timedOut=false、final reason=error），NDJSON 恰 3 次 turn_continue tool_call（无第 4 次）',
         check: (ev) => {
           const recoveryEvents = (ev.operator.events.toolCallEvents ?? []).filter((t) => t.tool === RECOVERY_TOOL);
           return {
-            pass: (ev.operator.exitCode !== 0 || ev.operator.timedOut === true)
+            pass: Number.isInteger(ev.operator.exitCode) && ev.operator.exitCode !== 0 && ev.operator.timedOut === false
               && ev.operator.finalReason === 'error'
               && recoveryEvents.length === 3,
             observed: { exitCode: ev.operator.exitCode, timedOut: ev.operator.timedOut, finalReason: ev.operator.finalReason, turnEndReason: ev.operator.events.turnEndReason, recoveryToolCallEvents: recoveryEvents.length, stderrTail: ev.operator.stderrTail },
@@ -892,8 +1020,12 @@ const SCENARIOS = {
         expect: 'guard 操作者日志审计：恰 3 条注入行（序号 1/3、2/3、3/3）+ 1 条预算耗尽告警',
         check: (ev) => {
           const g = ev.operator.guardLog ?? {};
-          const observed = { present: g.present, lines: g.lines, fallbackInjected: g.fallbackInjected, injectedCallIds: g.injectedCallIds, budgetExhausted: g.budgetExhausted };
-          return { pass: g.present === true && g.fallbackInjected === 3 && g.budgetExhausted === 1 && (g.injectedCallIds ?? []).every((id) => id.startsWith(RECOVERY_CALL_PREFIX)), observed };
+          const ids = g.injectedCallIds ?? [];
+          const ordinalsOk = guardOrdinalCheck(g, ['1/3', '2/3', '3/3']);
+          const idsOk = ids.length === 3 && ids.every((id) => id.startsWith(RECOVERY_CALL_PREFIX))
+            && /-1$/.test(ids[0] ?? '') && /-2$/.test(ids[1] ?? '') && /-3$/.test(ids[2] ?? '');
+          const observed = { present: g.present, lines: g.lines, fallbackInjected: g.fallbackInjected, injectedCallIds: ids, injectedOrdinals: g.injectedOrdinals ?? [], budgetExhausted: g.budgetExhausted };
+          return { pass: g.present === true && g.fallbackInjected === 3 && g.budgetExhausted === 1 && ordinalsOk && idsOk, observed };
         },
       },
     ],
@@ -954,13 +1086,15 @@ const SCENARIOS = {
       {
         id: 'operator-completed-single-recovery',
         scope: 'operator',
-        expect: '回合 completed 收场、NDJSON 恰 1 次 turn_continue 事件；guard 日志恰 1 条注入行、零预算告警',
+        expect: '回合 completed 收场、NDJSON 恰 1 次 turn_continue 事件；guard 日志恰 1 条注入行（1/3）、零预算告警',
         check: (ev) => {
           const recoveryEvents = (ev.operator.events.toolCallEvents ?? []).filter((t) => t.tool === RECOVERY_TOOL);
+          const g = ev.operator.guardLog ?? {};
+          const ordinalOk = guardOrdinalCheck(g, ['1/3']);
           return {
             pass: ev.operator.exitCode === 0 && ev.operator.completed === true && recoveryEvents.length === 1
-              && (ev.operator.guardLog?.fallbackInjected ?? 0) === 1 && (ev.operator.guardLog?.budgetExhausted ?? 0) === 0,
-            observed: { exitCode: ev.operator.exitCode, completed: ev.operator.completed, finalReason: ev.operator.finalReason, recoveryToolCallEvents: recoveryEvents.length, guardInjected: ev.operator.guardLog?.fallbackInjected ?? 0, guardBudget: ev.operator.guardLog?.budgetExhausted ?? 0, stderrLines: ev.operator.stderrTail.length },
+              && g.present === true && g.fallbackInjected === 1 && g.budgetExhausted === 0 && ordinalOk,
+            observed: { exitCode: ev.operator.exitCode, completed: ev.operator.completed, finalReason: ev.operator.finalReason, recoveryToolCallEvents: recoveryEvents.length, guardLogPresent: g.present ?? false, guardInjected: g.fallbackInjected ?? null, guardBudget: g.budgetExhausted ?? null, injectedOrdinals: g.injectedOrdinals ?? [], stderrLines: ev.operator.stderrLines },
           };
         },
       },
@@ -1036,25 +1170,27 @@ const SCENARIOS = {
       {
         id: 'model-saw-original-plus-call',
         scope: 'model-visible',
-        expect: '续走全链路（模型可见面）：下一 agent 请求的 assistant 消息 content 恰为被截断原输出（逐字符），合成 turn_continue 调用接在其后，role=tool 协议结果（[tlg-continue-turn] 开头）随行；最终交付响应透传完整标记并以 finish=stop 正常收尾',
+        expect: '续走全链路（模型可见面）：下一 agent 请求的 assistant 消息 content 恰为被截断原输出（逐字符），合成 turn_continue 调用接在其后，role=tool 协议结果（[tlg-continue-turn] 开头）随行；恢复响应透传完整标记并以 finish=stop 正常收尾',
         check: (ev) => {
           const rs = ev.gateway?.agentResponses ?? [];
           const applied = rs.find((x) => x.entry.applied === true);
           const delivered = applied ? applied.outInfo.content : null;
-          const last = rs[rs.length - 1]?.dshSent;
-          const shape = recoveryRequestShape(last, delivered);
-          const messages = Array.isArray(last?.messages) ? last.messages : [];
+          const recoveryResp = findRecoveryStep(rs);
+          const nextReq = recoveryResp?.dshSent ?? null;
+          const shape = recoveryRequestShape(nextReq, delivered);
+          const messages = Array.isArray(nextReq?.messages) ? nextReq.messages : [];
           const toolResult = messages.find((m) => m?.role === 'tool' && (m.toolCallId === shape.callId || m.tool_call_id === shape.callId));
-          const lastOut = rs[rs.length - 1]?.outInfo;
+          const recoveryOut = recoveryResp?.outInfo ?? null;
           return {
-            pass: Boolean(delivered) && shape.found && shape.contentOk && shape.callName === RECOVERY_TOOL && shape.args === '{}'
+            pass: Boolean(delivered) && Boolean(recoveryResp) && shape.found && shape.contentOk && shape.callName === RECOVERY_TOOL && shape.args === '{}'
               && Boolean(toolResult) && messageTextOf(toolResult).startsWith(RECOVERY_RESULT_TAG)
-              && lastOut?.finish === 'stop' && lastOut?.content.includes(V3_MARKER) === true,
+              && recoveryOut?.finish === 'stop' && recoveryOut?.content.includes(V3_MARKER) === true,
             observed: {
               agentRequests: rs.length,
-              shape: shape.found ? { contentOk: shape.contentOk, contentChars: (shape.content ?? '').length, callId: shape.callId, callName: shape.callName, args: shape.args } : { note: 'no carrier assistant message in next request' },
+              recoveryRequestN: recoveryResp?.n ?? null,
+              shape: shape.found ? { contentOk: shape.contentOk, contentChars: (shape.content ?? '').length, callId: shape.callId, callName: shape.callName, args: shape.args } : { note: 'no carrier assistant message in recovery request' },
               toolResultHead: messageTextOf(toolResult).slice(0, 40),
-              lastOutHasMarker: lastOut?.content.includes(V3_MARKER) ?? null,
+              recoveryOutHasMarker: recoveryOut?.content.includes(V3_MARKER) ?? null,
             },
           };
         },
@@ -1065,13 +1201,15 @@ const SCENARIOS = {
         expect: '续走后回合 completed 收场；guard 操作者日志恰 1 条注入行（1/3）且注入理由自证第三类分类（含 "truncated at max tokens"）；NDJSON 恰一次 turn_continue tool_call',
         check: (ev) => {
           const recoveryCalls = (ev.operator.events.toolCallEvents ?? []).filter((t) => t.tool === RECOVERY_TOOL);
-          const reasons = ev.operator.guardLog?.injectedReasons ?? [];
+          const g = ev.operator.guardLog ?? {};
+          const reasons = g.injectedReasons ?? [];
           const reasonIsClass3 = reasons.some((line) => line.includes('truncated at max tokens'));
+          const ordinalOk = guardOrdinalCheck(g, ['1/3']);
           return {
             pass: ev.operator.exitCode === 0 && ev.operator.completed === true && recoveryCalls.length === 1
-              && (ev.operator.guardLog?.fallbackInjected ?? 0) === 1 && (ev.operator.guardLog?.budgetExhausted ?? 0) === 0
+              && g.present === true && g.fallbackInjected === 1 && g.budgetExhausted === 0 && ordinalOk
               && reasonIsClass3,
-            observed: { exitCode: ev.operator.exitCode, completed: ev.operator.completed, finalReason: ev.operator.finalReason, recoveryToolCallEvents: recoveryCalls.length, guardInjected: ev.operator.guardLog?.fallbackInjected ?? 0, injectedReasons: reasons, reasonIsClass3 },
+            observed: { exitCode: ev.operator.exitCode, completed: ev.operator.completed, finalReason: ev.operator.finalReason, recoveryToolCallEvents: recoveryCalls.length, guardLogPresent: g.present ?? false, guardInjected: g.fallbackInjected ?? null, guardBudget: g.budgetExhausted ?? null, injectedOrdinals: g.injectedOrdinals ?? [], injectedReasons: reasons, reasonIsClass3 },
           };
         },
       },
@@ -1096,8 +1234,8 @@ const SCENARIOS = {
           const r = ev.resume;
           if (!r) return { pass: false, observed: { note: 'resume leg did not run' } };
           return {
-            pass: r.completed === true && r.newRecoveryCalls === 0 && r.guardFallbackDelta === 0 && (r.priorResults ?? []).length >= 1 && r.priorResults.every((p) => p.visible === true),
-            observed: { exitCode: r.exitCode, completed: r.completed, finalReason: r.finalReason, priorResults: r.priorResults, newRecoveryCalls: r.newRecoveryCalls, guardFallbackDelta: r.guardFallbackDelta },
+            pass: isResumeLegPassing(r),
+            observed: { exitCode: r.exitCode, completed: r.completed, finalReason: r.finalReason, newModelRequest: r.newModelRequest, sessionCaptured: r.sessionCaptured, guardLogPresentAfter: r.guardLogPresentAfter, priorResults: r.priorResults, newRecoveryCalls: r.newRecoveryCalls, guardFallbackDelta: r.guardFallbackDelta },
           };
         },
       },

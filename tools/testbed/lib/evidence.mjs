@@ -81,10 +81,23 @@ function toolCallsOf(text) {
   return [...calls.entries()].map(([index, c]) => ({ index, ...c }));
 }
 
-/** 会话记录事实：tool/call 与 tool/result 事件计数、非空结果数与总字符。 */
+/** 会话记录事实：tool/call 与 tool/result 事件计数、非空结果数、回放 vs 实际执行计数与总字符。 */
 function sessionFacts(result) {
   const file = result.sessionLog?.copied;
-  const facts = { sessionFile: file ?? null, sessionLogPresent: Boolean(result.sessionLog?.present), toolCallCount: 0, toolResultCount: 0, nonEmptyResults: 0, resultChars: 0, callsByName: {}, recoveryCallIds: [], assistantMessages: [] };
+  const facts = {
+    sessionFile: file ?? null,
+    sessionLogPresent: Boolean(result.sessionLog?.present),
+    toolCallCount: 0,
+    toolResultCount: 0,
+    nonEmptyResults: 0,
+    replayedResults: 0,
+    executedResults: 0,
+    resultChars: 0,
+    callIds: [],
+    callsByName: {},
+    recoveryCallIds: [],
+    assistantMessages: [],
+  };
   if (!file || !fs.existsSync(file)) return facts;
   for (const line of fs.readFileSync(file, 'utf8').split(/\r?\n/)) {
     const event = parseJsonLine(line);
@@ -93,13 +106,20 @@ function sessionFacts(result) {
       facts.toolCallCount += 1;
       const name = typeof event.data?.name === 'string' ? event.data.name : '(unknown)';
       facts.callsByName[name] = (facts.callsByName[name] ?? 0) + 1;
-      if (typeof event.data?.callId === 'string' && event.data.callId.startsWith(RECOVERY_CALL_PREFIX)) facts.recoveryCallIds.push(event.data.callId);
+      if (typeof event.data?.callId === 'string') {
+        facts.callIds.push(event.data.callId);
+        if (event.data.callId.startsWith(RECOVERY_CALL_PREFIX)) facts.recoveryCallIds.push(event.data.callId);
+      }
     } else if (event.type === 'tool/result') {
       const message = event.data?.message;
       const text = messageTextOf(message);
       facts.toolResultCount += 1;
       facts.resultChars += text.length;
-      if (text.trim().length > 0) facts.nonEmptyResults += 1;
+      if (text.trim().length > 0) {
+        facts.nonEmptyResults += 1;
+        if (/\[tool-ledger-guard\] replayed:/.test(text)) facts.replayedResults += 1;
+        else facts.executedResults += 1;
+      }
     } else if (event.type === 'assistant/message') {
       const message = event.data?.message;
       const text = messageTextOf(message);
@@ -124,7 +144,7 @@ function sessionFacts(result) {
 /** guard 操作者日志（logger-less 宿主的文件兜底，JSONL）事实。 */
 function operatorLogFacts(result) {
   const file = result.guardLog?.copied;
-  const facts = { present: Boolean(result.guardLog?.present), path: file ?? null, lines: 0, fallbackInjected: 0, budgetExhausted: 0, injectedCallIds: [], injectedReasons: [], other: [] };
+  const facts = { present: Boolean(result.guardLog?.present), path: file ?? null, lines: 0, fallbackInjected: 0, budgetExhausted: 0, injectedCallIds: [], injectedOrdinals: [], injectedReasons: [], other: [] };
   if (!file || !fs.existsSync(file)) return facts;
   for (const line of fs.readFileSync(file, 'utf8').split(/\r?\n/)) {
     if (line.trim().length === 0) continue;
@@ -135,6 +155,8 @@ function operatorLogFacts(result) {
       facts.fallbackInjected += 1;
       const match = message.match(/tlg-continue-[\w-]+/);
       if (match) facts.injectedCallIds.push(match[0]);
+      const ordMatch = message.match(/\((\d+\/\d+) this turn/);
+      facts.injectedOrdinals.push(ordMatch ? ordMatch[1] : null);
       facts.injectedReasons.push(message.slice(0, 200));
     } else if (message.includes('fallback budget exhausted')) {
       facts.budgetExhausted += 1;
@@ -183,7 +205,7 @@ function streamLogFacts(result) {
 
 /** headless NDJSON 事件事实：操作者可见信号的另一面（进程级）。 */
 function eventsFacts(result) {
-  const facts = { lines: 0, hasToolCallEvent: false, hasToolResultEvent: false, turnEndReason: null, finalReason: null, finalTextChars: 0, statusPhases: [], toolCallEvents: [] };
+  const facts = { lines: 0, hasToolCallEvent: false, hasToolResultEvent: false, turnEndReason: null, finalReason: null, finalTextChars: 0, statusPhases: [], toolCallEvents: [], toolResultEvents: [] };
   const file = path.join(result.dirs.outDir, 'headless-events.jsonl');
   if (!fs.existsSync(file)) return facts;
   for (const line of fs.readFileSync(file, 'utf8').split(/\r?\n/)) {
@@ -194,7 +216,10 @@ function eventsFacts(result) {
       facts.hasToolCallEvent = true;
       facts.toolCallEvents.push({ callId: typeof event.callId === 'string' ? event.callId : null, tool: typeof event.tool === 'string' ? event.tool : null });
     }
-    if (event.type === 'tool_result') facts.hasToolResultEvent = true;
+    if (event.type === 'tool_result') {
+      facts.hasToolResultEvent = true;
+      facts.toolResultEvents.push({ callId: typeof event.callId === 'string' ? event.callId : null, tool: typeof event.tool === 'string' ? event.tool : null });
+    }
     if (event.type === 'status' && event.phase === 'turn_end') facts.turnEndReason = event.reason?.kind ?? null;
     if (event.type === 'final') {
       facts.finalReason = event.reason?.kind ?? null;
@@ -235,8 +260,12 @@ function gatewayEvidence(dir) {
 
 /** 三面证据汇总：model-visible（网关留痕）、session（DSH 记录）、operator。 */
 function buildEvidence(result) {
+  const stderrFull = readTextSafe(path.join(result.dirs.outDir, 'headless-stderr.log'));
+  const stderrLinesList = stderrFull.split(/\r?\n/).filter((l) => l.trim().length > 0);
+  const stderrHasError = stderrLinesList.some((line) => /\b(?:TypeError|ReferenceError|SyntaxError|FATAL|UnhandledPromiseRejection)\b|^\s*Error:/.test(line));
   return {
     arm: result.arm,
+    error: result.error ?? null,
     model: {
       dir: result.dirs.modelDir,
       requestCount: result.finalRequest?.count ?? 0,
@@ -254,7 +283,11 @@ function buildEvidence(result) {
       finalReason: result.headless.finalReason,
       answer: result.headless.answer,
       events: eventsFacts(result),
-      stderrTail: tailLines(readTextSafe(path.join(result.dirs.outDir, 'headless-stderr.log')), 12),
+      stderrTail: tailLines(stderrFull, 12),
+      stderrLines: stderrLinesList.length,
+      stderrHasRetryExhausted: stderrFull.includes('retry-exhausted fault'),
+      stderrHasDisableBanner: stderrFull.includes('TLG_DISABLE=1'),
+      stderrHasError,
       streamLog: streamLogFacts(result),
       guardLog: operatorLogFacts(result),
       installExitCode: result.install?.exitCode ?? null,

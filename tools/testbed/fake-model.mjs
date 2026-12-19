@@ -124,16 +124,35 @@ function messageText(message) {
 const argv = process.argv.slice(2);
 function flag(name, fallback) {
   const i = argv.indexOf(name);
-  return i >= 0 && argv[i + 1] !== undefined ? argv[i + 1] : fallback;
+  if (i < 0) return fallback;
+  const value = argv[i + 1];
+  if (value === undefined || value.startsWith('--')) {
+    process.stderr.write(`fake-model: ${name} requires a value\n`);
+    process.exit(2);
+  }
+  return value;
 }
 function hasFlag(name) {
   return argv.includes(name);
 }
+function parseStrictInt(name, raw, min, max) {
+  if (!/^\d+$/.test(String(raw))) {
+    process.stderr.write(`fake-model: ${name} must be a non-negative integer (got ${JSON.stringify(raw)})\n`);
+    process.exit(2);
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < min || (max !== undefined && value > max)) {
+    const range = max !== undefined ? `[${min}, ${max}]` : `>= ${min}`;
+    process.stderr.write(`fake-model: ${name} must be an integer in ${range} (got ${JSON.stringify(raw)})\n`);
+    process.exit(2);
+  }
+  return value;
+}
 
 const OUT_DIR = path.resolve(flag('--out', '.'));
 const FIXTURE = path.resolve(flag('--fixture', ''));
-const SEED = Number.parseInt(flag('--seed', '20261218'), 10) >>> 0;
-const PORT = Number.parseInt(flag('--port', '0'), 10);
+const SEED = parseStrictInt('--seed', flag('--seed', '20261218'), 0, 0xffffffff);
+const PORT = parseStrictInt('--port', flag('--port', '0'), 0, 65535);
 const REPORT_VIEW = hasFlag('--report-view');
 const V3_MARKER = '<<<TURN_END>>>';
 fs.mkdirSync(OUT_DIR, { recursive: true });
@@ -148,13 +167,13 @@ async function handleCompletion(req, res, body) {
   const toolMsgs = messages.filter((m) => m?.role === 'tool');
   const toolResultChars = toolMsgs.reduce((sum, m) => sum + messageText(m).length, 0);
   const assistantToolCalls = messages.filter((m) => m?.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0).length;
-  const id = `chatcmpl-testbed-${SEED}-${step}`;
+  const id = `chatcmpl-testbed-${SEED}-r${n}-s${step}`;
 
   fs.writeFileSync(path.join(OUT_DIR, `req-${String(n).padStart(3, '0')}-request.json`), JSON.stringify(body, null, 2));
 
-  // 会话标题生成请求：无 tools、system 提示要求生成标题——回固定标题，不进场景脚本。
-  const isTitleRequest = (body.tools ?? []).length === 0
-    && messages.some((m) => m?.role === 'system' && typeof m.content === 'string' && m.content.includes('title'));
+  // 会话标题生成请求：无 tools、system 提示要求生成标题——兼容字符串与数组 content。
+  const isTitleRequest = (!Array.isArray(body.tools) || body.tools.length === 0)
+    && messages.some((m) => m?.role === 'system' && messageText(m).includes('title'));
 
   const tool = pickReadTool(body.tools);
   // 工具调用只发在「既没有 assistant 轮也没有工具结果」的首轮：历史里已有
@@ -229,12 +248,13 @@ async function handleCompletion(req, res, body) {
 
   let contentChars = 0;
   if (isTitleRequest) {
+    const titleId = `chatcmpl-testbed-${SEED}-r${n}-title`;
     const text = 'Testbed Healthy Round';
     for (const chunk of chunksOf(text)) {
       contentChars += chunk.length;
-      res.write(frame(`chatcmpl-testbed-${SEED}-title`, model, { content: chunk }));
+      res.write(frame(titleId, model, { content: chunk }));
     }
-    res.write(frame(`chatcmpl-testbed-${SEED}-title`, model, {}, 'stop', usageOf(contentChars)));
+    res.write(frame(titleId, model, {}, 'stop', usageOf(contentChars)));
   } else if (wantsTool) {
     res.write(frame(id, model, {
       tool_calls: [{ index: 0, id: `call_testbed_${SEED}_${step}`, type: 'function', function: { name: toolName, arguments: '' } }],
@@ -288,11 +308,11 @@ const server = http.createServer(async (req, res) => {
     const raw = await readBody(req);
     const body = raw.length > 0 ? JSON.parse(raw) : {};
     if (body.stream === false) {
-      // 非流式兜底：攒一个完整 completion 返回（pi-ai 常规路径不会走到这）。
+      // 非流式请求不支持：明确返回 501（非 200 错误状态）。
       const n = ++requestCounter;
       fs.writeFileSync(path.join(OUT_DIR, `req-${String(n).padStart(3, '0')}-request.json`), JSON.stringify(body, null, 2));
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: { message: 'fake-model: non-stream mode is not part of the healthy scenario', type: 'fake_model_mode' } }));
+      res.writeHead(501, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: { message: 'fake-model: non-stream mode is not implemented in testbed', type: 'fake_model_mode' } }));
       return;
     }
     await handleCompletion(req, res, body);

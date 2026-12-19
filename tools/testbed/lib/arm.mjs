@@ -16,14 +16,20 @@ async function runArm(arm, scenarioCfg, { runRoot, scenario, pluginTgz, dshDir, 
   const homeDir = path.join(armDir, 'home');
   const outDir = path.join(armDir, 'out');
   const storeDir = path.join(armDir, 'pnpm-store');
-  for (const dir of [dshHome, profileDir, workspace, homeDir, outDir, storeDir]) fs.mkdirSync(dir, { recursive: true });
+  const pnpmHome = path.join(armDir, 'pnpm-home');
+  const tmpDir = path.join(armDir, 'tmp');
+  const npmCacheDir = path.join(armDir, 'cache', 'npm');
+  for (const dir of [dshHome, profileDir, workspace, homeDir, outDir, storeDir, pnpmHome, tmpDir, npmCacheDir]) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
 
   const fixturePath = path.join(workspace, 'fixture.txt');
   fs.writeFileSync(fixturePath, fixtureText);
 
-  // 隔离 env：DSH_HOME 换 home；USERPROFILE/HOME 重定向让 os.homedir()（含
-  // 插件 stream 日志 ~/.dsh/logs/...）落进臂内。pnpm store 由 dsh 的包操作
-  // 自带沙箱管理（实测落在 OS 临时目录下），不在真实用户 profile 内。
+  // 隔离 env：DSH_HOME 换 home；USERPROFILE/HOME/HOMEDRIVE/HOMEPATH/XDG_*/PNPM_HOME/
+  // TEMP/TMP/npm_config_cache 全部重定向进臂内，确保 os.homedir()、插件日志、
+  // npm/pnpm 缓存与临时文件不落入真实用户目录。
+  const parsedHome = path.parse(homeDir);
   const isolatedEnv = {
     ...process.env,
     DSH_HOME: dshHome,
@@ -32,7 +38,23 @@ async function runArm(arm, scenarioCfg, { runRoot, scenario, pluginTgz, dshDir, 
     HOME: homeDir,
     APPDATA: path.join(homeDir, 'AppData', 'Roaming'),
     LOCALAPPDATA: path.join(homeDir, 'AppData', 'Local'),
+    XDG_CONFIG_HOME: path.join(homeDir, '.config'),
+    XDG_DATA_HOME: path.join(homeDir, '.local', 'share'),
+    XDG_STATE_HOME: path.join(homeDir, '.local', 'state'),
+    XDG_CACHE_HOME: path.join(homeDir, '.cache'),
+    PNPM_HOME: pnpmHome,
+    TEMP: tmpDir,
+    TMP: tmpDir,
+    TMPDIR: tmpDir,
+    npm_config_cache: npmCacheDir,
   };
+  if (process.platform === 'win32' && parsedHome.root) {
+    const drive = parsedHome.root.replace(/\\+$/, '');
+    if (/^[A-Za-z]:$/.test(drive)) {
+      isolatedEnv.HOMEDRIVE = drive;
+      isolatedEnv.HOMEPATH = homeDir.slice(drive.length) || '\\';
+    }
+  }
   if (arm === 'disabled' || arm === 'prefix-disabled') isolatedEnv.TLG_DISABLE = '1';
   if (arm === 'prefix') {
     // 阳性对照臂：安装的旧版插件没有 TLG_DISABLE 之外的差异。
@@ -124,38 +146,43 @@ async function runArm(arm, scenarioCfg, { runRoot, scenario, pluginTgz, dshDir, 
       const stderrFile = fs.openSync(path.join(outDir, 'headless-stderr.log'), 'w');
       const cmd = [path.join(dshDir, 'lib', 'bin.js'), '--profile', 'testbed', '--json', taskText];
       fs.writeFileSync(path.join(outDir, 'headless-cmd.txt'), `cwd=${workspace}\n$ node ${cmd.join(' ')}\nTLG_DISABLE=${isolatedEnv.TLG_DISABLE ?? '(unset)'}\nscenario=${scenario} gatewayFault=${scenarioCfg.gateway?.fault ?? '(none)'}\n`);
-      const headless = await runStreaming(process.execPath, cmd, {
-        timeoutMs: scenarioCfg.timeoutMs ?? timeout,
-        label: 'dsh headless',
-        cwd: workspace,
-        env: isolatedEnv,
-        onStdoutLine: (line) => {
-          fs.writeSync(eventsFile, `${line}\n`);
-          const event = parseJsonLine(line);
-          if (event?.type === 'session') result.headless.sessionId = event.sessionId ?? event.session?.id ?? result.headless.sessionId;
-          if (event?.type === 'final') {
-            result.headless.finalReason = event.reason?.kind ?? null;
-            result.headless.answer = typeof event.text === 'string' ? event.text : event.answer ?? null;
-            const sid = event.sessionId ?? event.sessionId?.id ?? null;
-            if (sid) result.headless.sessionId = result.headless.sessionId ?? sid;
-          }
-        },
-        onStderrChunk: (d) => fs.writeSync(stderrFile, d),
-      });
-      fs.closeSync(eventsFile);
-      fs.closeSync(stderrFile);
+      let headless;
+      try {
+        headless = await runStreaming(process.execPath, cmd, {
+          timeoutMs: scenarioCfg.timeoutMs ?? timeout,
+          label: 'dsh headless',
+          cwd: workspace,
+          env: isolatedEnv,
+          onStdoutLine: (line) => {
+            fs.writeSync(eventsFile, `${line}\n`);
+            const event = parseJsonLine(line);
+            if (event?.type === 'session') result.headless.sessionId = event.sessionId ?? event.session?.id ?? result.headless.sessionId;
+            if (event?.type === 'final') {
+              result.headless.finalReason = event.reason?.kind ?? null;
+              result.headless.answer = typeof event.text === 'string' ? event.text : event.answer ?? null;
+              const sid = event.sessionId ?? event.sessionId?.id ?? null;
+              if (sid) result.headless.sessionId = result.headless.sessionId ?? sid;
+            }
+          },
+          onStderrChunk: (d) => fs.writeSync(stderrFile, d),
+        });
+      } finally {
+        fs.closeSync(eventsFile);
+        fs.closeSync(stderrFile);
+      }
       result.headless.exitCode = headless.code;
       result.headless.timedOut = headless.timedOut;
       result.headless.completed = headless.code === 0 && result.headless.finalReason === 'completed';
 
       // ---- 采集：会话记录 / 插件观测日志 / guard 操作者日志 ----------------
+      const guardLogExpected = path.join(homeDir, '.dsh', 'logs', 'tool-ledger-guard.log');
       result.sessionLog = captureSessionLog(dshHome, result.headless.sessionId, outDir);
       result.streamLog = captureOptional(
         path.join(homeDir, '.dsh', 'logs', 'tool-ledger-guard-stream.log'),
         path.join(outDir, 'tool-ledger-guard-stream.log'),
       );
       result.guardLog = captureOptional(
-        path.join(homeDir, '.dsh', 'logs', 'tool-ledger-guard.log'),
+        guardLogExpected,
         path.join(outDir, 'tool-ledger-guard.log'),
       );
       result.sessionLegal = analyzeSessionLegality(result.sessionLog?.copied);
@@ -175,14 +202,14 @@ async function runArm(arm, scenarioCfg, { runRoot, scenario, pluginTgz, dshDir, 
           modelDir: path.join(outDir, 'model'),
           sessionId: result.headless.sessionId,
           sessionFileBefore: result.sessionLog?.copied ?? null,
-          guardLogSource: result.guardLog?.source ?? null,
+          guardLogSource: result.guardLog?.source ?? result.guardLog?.expectedAt ?? guardLogExpected,
           timeoutMs: scenarioCfg.timeoutMs ?? timeout,
           scenario: scenario,
         });
         // 恢复后重采会话（日志已追加一段）与 guard 日志，三路径校验覆盖合并日志。
         result.sessionLog = captureSessionLog(dshHome, result.headless.sessionId, outDir);
         result.guardLog = captureOptional(
-          path.join(homeDir, '.dsh', 'logs', 'tool-ledger-guard.log'),
+          guardLogExpected,
           path.join(outDir, 'tool-ledger-guard.log'),
         );
         result.sessionLegal = analyzeSessionLegality(result.sessionLog?.copied);
@@ -197,6 +224,7 @@ async function runArm(arm, scenarioCfg, { runRoot, scenario, pluginTgz, dshDir, 
     }
   } catch (error) {
     result.error = String(error?.stack ?? error);
+    log(`arm ${arm}: ERROR: ${error?.message ?? error}`);
   }
   return result;
 }
@@ -221,44 +249,90 @@ async function runResumeLeg({ dshDir, dshHome, profile, workspace, env, outDir, 
     finalReason: null,
     answerChars: 0,
     priorResults: [],
+    newModelRequest: false,
+    modelRequestCountBefore: 0,
+    modelRequestCountAfter: 0,
+    sessionCaptured: false,
+    guardLogPresentBefore: false,
+    guardLogPresentAfter: false,
     newRecoveryCalls: null,
     guardFallbackDelta: null,
     requestFile: null,
     timedOut: false,
   };
-  const guardBefore = countGuardFallbackLines(guardLogSource);
-  const recoveryBefore = countRecoveryCalls(sessionFileBefore);
-  const settledBefore = settledCallIdsOf(sessionFileBefore);
+  const guardBeforeExists = Boolean(guardLogSource && fs.existsSync(guardLogSource));
+  resume.guardLogPresentBefore = guardBeforeExists;
+  const guardBefore = guardLogSource ? countGuardFallbackLines(guardLogSource) : null;
+  const recoveryBefore = sessionFileBefore && fs.existsSync(sessionFileBefore) ? countRecoveryCalls(sessionFileBefore) : null;
+  const settledBefore = sessionFileBefore && fs.existsSync(sessionFileBefore) ? settledCallIdsOf(sessionFileBefore) : [];
+  const beforeFiles = new Set(fs.existsSync(modelDir) ? fs.readdirSync(modelDir).filter((f) => /^req-\d+-request\.json$/.test(f)) : []);
+  const modelBefore = analyzeRequests(modelDir);
+  resume.modelRequestCountBefore = modelBefore.count;
+  const maxBeforeN = modelBefore.index.reduce((max, e) => (typeof e?.n === 'number' && e.n > max ? e.n : max), 0);
+
   const eventsFile = fs.openSync(path.join(outDir, 'resume-events.jsonl'), 'w');
   const stderrFile = fs.openSync(path.join(outDir, 'resume-stderr.log'), 'w');
   const cmd = [path.join(dshDir, 'lib', 'bin.js'), '--profile', profile, '--json', '--session-id', sessionId, RESUME_TASK];
   fs.writeFileSync(path.join(outDir, 'resume-cmd.txt'), `cwd=${workspace}\n$ node ${cmd.join(' ')}\nscenario=${scenario}\n`);
-  const headless = await runStreaming(process.execPath, cmd, {
-    timeoutMs,
-    label: 'dsh headless resume',
-    cwd: workspace,
-    env,
-    onStdoutLine: (line) => {
-      fs.writeSync(eventsFile, `${line}\n`);
-      const event = parseJsonLine(line);
-      if (event?.type === 'final') {
-        resume.finalReason = event.reason?.kind ?? null;
-        resume.answerChars = typeof event.text === 'string' ? event.text.length : 0;
-      }
-    },
-    onStderrChunk: (d) => fs.writeSync(stderrFile, d),
-  });
-  fs.closeSync(eventsFile);
-  fs.closeSync(stderrFile);
+  let headless;
+  try {
+    headless = await runStreaming(process.execPath, cmd, {
+      timeoutMs,
+      label: 'dsh headless resume',
+      cwd: workspace,
+      env,
+      onStdoutLine: (line) => {
+        fs.writeSync(eventsFile, `${line}\n`);
+        const event = parseJsonLine(line);
+        if (event?.type === 'final') {
+          resume.finalReason = event.reason?.kind ?? null;
+          resume.answerChars = typeof event.text === 'string' ? event.text.length : 0;
+        }
+      },
+      onStderrChunk: (d) => fs.writeSync(stderrFile, d),
+    });
+  } finally {
+    fs.closeSync(eventsFile);
+    fs.closeSync(stderrFile);
+  }
   resume.exitCode = headless.code;
   resume.timedOut = headless.timedOut;
   resume.completed = headless.code === 0 && resume.finalReason === 'completed';
+
   const modelAfter = analyzeRequests(modelDir);
-  resume.requestFile = modelAfter.final?.file ?? null;
-  resume.priorResults = visibleToolResultsIn(modelAfter.final?.body, settledBefore);
+  resume.modelRequestCountAfter = modelAfter.count;
+  const newAgentEntry = [...modelAfter.index].reverse().find((e) => e?.kind === 'agent' && typeof e?.n === 'number' && e.n > maxBeforeN);
+  let resumeReq = null;
+  if (newAgentEntry) {
+    const file = path.join(modelDir, `req-${String(newAgentEntry.n).padStart(3, '0')}-request.json`);
+    const body = readJsonSafe(file);
+    if (body) resumeReq = { file, body };
+  } else if (fs.existsSync(modelDir)) {
+    const addedFiles = fs.readdirSync(modelDir).filter((f) => /^req-\d+-request\.json$/.test(f) && !beforeFiles.has(f)).sort();
+    for (let i = addedFiles.length - 1; i >= 0; i--) {
+      const file = path.join(modelDir, addedFiles[i]);
+      const body = readJsonSafe(file);
+      if (body && Array.isArray(body.tools) && body.tools.length > 0) {
+        resumeReq = { file, body };
+        break;
+      }
+    }
+  }
+  resume.newModelRequest = Boolean(resumeReq);
+  resume.requestFile = resumeReq?.file ?? null;
+  resume.priorResults = resumeReq ? visibleToolResultsIn(resumeReq.body, settledBefore) : [];
+
   const sessionAfter = captureSessionLog(dshHome, sessionId, outDir);
-  resume.newRecoveryCalls = countRecoveryCalls(sessionAfter?.copied) - recoveryBefore;
-  resume.guardFallbackDelta = countGuardFallbackLines(guardLogSource) - guardBefore;
+  resume.sessionCaptured = Boolean(sessionAfter?.present && sessionAfter?.copied);
+  resume.newRecoveryCalls = resume.sessionCaptured && recoveryBefore !== null
+    ? countRecoveryCalls(sessionAfter.copied) - recoveryBefore
+    : null;
+
+  const guardAfterExists = Boolean(guardLogSource && fs.existsSync(guardLogSource));
+  resume.guardLogPresentAfter = guardAfterExists;
+  resume.guardFallbackDelta = guardLogSource && guardBefore !== null
+    ? countGuardFallbackLines(guardLogSource) - guardBefore
+    : null;
   return resume;
 }
 
