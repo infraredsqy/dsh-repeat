@@ -335,4 +335,4 @@ function analyzeSessionLog(sessionFile, finalBody, fixturePath) {
   return proof;
 }
 
-export { messageTextOf, parseSessionLogLines, analyzeSessionLegality, settledCallIdsOf, visibleToolResultsIn, countRecoveryCalls, countGuardFallbackLines, analyzeRequests, analyzeArm, scanMessages };
+export { messageTextOf, analyzeSessionLegality, settledCallIdsOf, visibleToolResultsIn, countRecoveryCalls, countGuardFallbackLines, analyzeRequests, analyzeArm };

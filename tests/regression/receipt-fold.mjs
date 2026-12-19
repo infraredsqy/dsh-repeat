@@ -1,8 +1,8 @@
-// v2.0.0 Feature A — foldSessionLedger / buildSettlementReceipt pure checks.
+// Operator-side clean-view watchdog — foldSessionLedger / detectSettlementGaps pure checks.
 import { guard, check, section } from './harness.mjs'
 import { fakeUserMessage, fakeToolResult } from './fixtures.mjs'
 
-section('Tier A: v2.0.0 Feature A pure helpers (foldSessionLedger, buildSettlementReceipt)')
+section('Tier A: clean-view watchdog pure helpers (foldSessionLedger, detectSettlementGaps)')
 {
   const events = [
     { type: 'tool/call', seq: 1, time: 1000, data: { turn: 0, step: 0, callId: 'cA', name: 'read', arguments: '{"file_path":"a"}' } },
@@ -18,15 +18,13 @@ section('Tier A: v2.0.0 Feature A pure helpers (foldSessionLedger, buildSettleme
 }
 
 {
-  const receiptMessage = {
+  const pluginMsg = {
     id: 'r1', role: 'user',
-    content: [{ type: 'text', text: 'body [tlg-receipt:call:cA] [tlg-receipt:msg:m7]' }],
+    content: [{ type: 'text', text: 'internal notice' }],
     source: { kind: 'tool-ledger-guard', form: 'notice', summary: 's' },
   }
-  const ledger = guard.foldSessionLedger([{ type: 'user/message', seq: 5, time: 2000, data: receiptMessage }])
-  check('fold harvests receipt markers as the persisted dedup ledger',
-    ledger.receiptedCallIds.has('cA') && ledger.receiptedMessageIds.has('m7'))
-  check('fold scopes the steer table to source kind user only', ledger.userMessages.size === 0)
+  const ledger = guard.foldSessionLedger([{ type: 'user/message', seq: 5, time: 2000, data: pluginMsg }])
+  check('fold scopes the user-message table to source kind user only', ledger.userMessages.size === 0)
 }
 
 {
@@ -34,18 +32,11 @@ section('Tier A: v2.0.0 Feature A pure helpers (foldSessionLedger, buildSettleme
     { type: 'tool/call', seq: 1, time: 1000, data: { turn: 0, step: 0, callId: 'cA', name: 'read', arguments: '{"file_path":"a"}' } },
     { type: 'tool/result', seq: 2, time: 1100, data: { turn: 0, step: 0, message: fakeToolResult('cA', 'body') } },
   ]
-  check('buildSettlementReceipt: complete prefix yields zero noise',
-    guard.buildSettlementReceipt([fakeUserMessage('u1', 'hi'), fakeToolResult('cA', 'body')], settledRead, {}) === undefined)
-  const built = guard.buildSettlementReceipt([fakeUserMessage('u1', 'hi')], settledRead, {})
-  check('missing settled call yields receipt items',
-    built !== undefined && built.items.length === 1 && built.items[0].callId === 'cA')
-  const text = built.message.content[0].text
-  check('receipt body names callId, tool, arguments preview and the dedup marker',
-    text.includes('call cA') && text.includes('| read |') && text.includes('file_path')
-      && text.includes('[tlg-receipt:call:cA]'))
-  check('receipt message is a notice-form user message with summary within the 120 bound',
-    built.message.role === 'user' && built.message.source?.kind === 'tool-ledger-guard'
-      && built.message.source?.form === 'notice' && built.message.source.summary.length <= 120)
+  check('detectSettlementGaps: complete view yields undefined',
+    guard.detectSettlementGaps([fakeUserMessage('u1', 'hi'), fakeToolResult('cA', 'body')], settledRead, {}) === undefined)
+  const gaps = guard.detectSettlementGaps([fakeUserMessage('u1', 'hi')], settledRead, {})
+  check('missing settled call appears in allItems with callId and name',
+    gaps !== undefined && gaps.allItems.length === 1 && gaps.allItems[0].callId === 'cA' && gaps.allItems[0].name === 'read')
 }
 
 {
@@ -55,11 +46,9 @@ section('Tier A: v2.0.0 Feature A pure helpers (foldSessionLedger, buildSettleme
     three.push({ type: 'tool/call', seq: seq++, time: 1000, data: { turn: 0, step: 0, callId, name: 'read', arguments: '{}' } })
     three.push({ type: 'tool/result', seq: seq++, time: 1100, data: { turn: 0, step: 0, message: fakeToolResult(callId, 'x') } })
   }
-  const capped = guard.buildSettlementReceipt([], three, { maxItems: 2 })
-  check('receipt cap keeps the most recent items in log order',
-    capped.items.map(item => item.callId).join(',') === 'c2,c3')
-  check('receipt cap keeps the complete allItems list for operator-side aging',
-    Array.isArray(capped.allItems) && capped.allItems.map(item => item.callId).join(',') === 'c1,c2,c3')
+  const all = guard.detectSettlementGaps([], three, {})
+  check('detectSettlementGaps keeps the complete allItems list in log order',
+    Array.isArray(all?.allItems) && all.allItems.map(item => item.callId).join(',') === 'c1,c2,c3')
 }
 
 {
@@ -70,9 +59,9 @@ section('Tier A: v2.0.0 Feature A pure helpers (foldSessionLedger, buildSettleme
     { type: 'tool/call', seq: 3, time: now - 1000, data: { turn: 0, step: 0, callId: 'cNew', name: 'read', arguments: '{}' } },
     { type: 'tool/result', seq: 4, time: now - 900, data: { turn: 0, step: 0, message: fakeToolResult('cNew', 'x') } },
   ]
-  const built = guard.buildSettlementReceipt([], windowed, { windowMs: 10000, now })
-  check('receipt lookback window filters settlements older than the window',
-    built !== undefined && built.items.map(item => item.callId).join(',') === 'cNew')
+  const gaps = guard.detectSettlementGaps([], windowed, { windowMs: 10000, now })
+  check('watchdog lookback window filters settlements older than the window',
+    gaps !== undefined && gaps.allItems.map(item => item.callId).join(',') === 'cNew')
 }
 
 {
@@ -85,13 +74,12 @@ section('Tier A: v2.0.0 Feature A pure helpers (foldSessionLedger, buildSettleme
     },
   ]
   check('compaction-shadowed settlements are never reported',
-    guard.buildSettlementReceipt([], shadowed, {}) === undefined)
+    guard.detectSettlementGaps([], shadowed, {}) === undefined)
 }
 
 {
   const steer = [{ type: 'user/message', seq: 1, time: 1000, data: fakeUserMessage('u_steer', 'stop, run tests first') }]
-  const built = guard.buildSettlementReceipt([], steer, {})
-  check('missing persisted user steer is receipted without any tool-name knowledge',
-    built !== undefined && built.items[0].id === 'u_steer'
-      && built.message.content[0].text.includes('[tlg-receipt:msg:u_steer]'))
+  const gaps = guard.detectSettlementGaps([], steer, {})
+  check('missing persisted human user message is reported without tool-name knowledge',
+    gaps !== undefined && gaps.allItems[0].kind === 'msg' && gaps.allItems[0].id === 'u_steer')
 }

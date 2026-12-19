@@ -34,8 +34,6 @@ check('replayMode bogus throws', throwsMatching({ replayMode: 'sometimes' }, /in
 check('reanchorAfter < 3 throws', throwsMatching({ reanchorAfter: 2 }, /invalid reanchorAfter/))
 check('destructiveGuard bogus throws', throwsMatching({ destructiveGuard: 'maybe' }, /invalid destructiveGuard/))
 check('destructiveWindowMs < 1 throws', throwsMatching({ destructiveWindowMs: 0 }, /invalid destructiveWindowMs/))
-check('v3MaxSteers < 1 throws', throwsMatching({ v3MaxSteers: 0 }, /invalid v3MaxSteers/))
-check('receiptBodyChars < 1 throws', throwsMatching({ receiptBodyChars: 0 }, /invalid receiptBodyChars/))
 
 section('Tier D: v2.0.0 fail-loud validation')
 
@@ -44,4 +42,3 @@ check('readReplayWindowMs < 1000 throws', throwsMatching({ readReplayWindowMs: 5
 check('readReplayTools non-array throws', throwsMatching({ readReplayTools: 'read' }, /array of strings/))
 check('receiptCheck bogus throws', throwsMatching({ receiptCheck: 'replay' }, /invalid receiptCheck/))
 check('receiptWindowMs negative throws', throwsMatching({ receiptWindowMs: -1 }, /invalid receiptWindowMs/))
-check('receiptMaxItems < 1 throws', throwsMatching({ receiptMaxItems: 0 }, /invalid receiptMaxItems/))

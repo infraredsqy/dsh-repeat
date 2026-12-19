@@ -30,9 +30,6 @@ import {
   interruptedTurnClosers,
 } from '@deepseek-ai/dsh-session'
 
-const guard = await import('../plugin/index.js')
-const turnEnd = await import('../plugin/lib/turn-end.js')
-
 let passed = 0
 let failed = 0
 const failures = []
@@ -174,30 +171,8 @@ check('fork: the real seed validates and keeps the paired call_Z result',
   && expectThrow(() => checkSessionLog('s-child2', buildSessionHeader('s-child2', { isSeeded: true }),
     healthySeed, forkCut + 1, 'snapshot'), '').threw === '')
 
-// A delta that only ever carries user-role messages (the declaration notice
-// the plugin still injects) stays legal across the same three paths.
-const noticeOnly = reseq([
-  ev('user/message', userMsg('u1', 'go'), { surfaceOp: 'append' }),
-  ev('user/message', {
-    id: 'tlg-notice', role: 'user',
-    content: [{ type: 'text', text: '[tlg-declaration-notice] 勿以未兑现的宣告收尾。' }],
-    source: { kind: 'tool-ledger-guard', form: 'declaration-notice', summary: 'persistent declaration-tail discipline' },
-  }, { surfaceOp: 'append' }),
-])
-check('user-role plugin messages in the delta remain legal (role check passes)',
-  expectThrow(() => checkSessionLog('s-notice', buildSessionHeader('s-notice'), noticeOnly, undefined, 'snapshot'), '').threw === '')
-
-// The v3 turn-end steer (TLG_V3=active) feeds agent.steer → inbox → the same
-// verbatim user/message admission: its message must be a real UserMessage, and
-// the raw string it used to be must be rejected by the load validator.
-const nudge = turnEnd.buildTurnEndNudgeMessage(1, 3)
-const nudgeLog = reseq([ev('user/message', nudge, { surfaceOp: 'append' })])
-check('v3 steer nudge is an identified user-role message and stays legal on disk',
-  nudge !== null && typeof nudge === 'object'
-  && nudge.role === 'user' && typeof nudge.id === 'string' && nudge.id.length > 0
-  && nudge.source?.kind === 'tool-ledger-guard'
-  && expectThrow(() => checkSessionLog('s-nudge', buildSessionHeader('s-nudge'), nudgeLog, undefined, 'snapshot'), '').threw === '')
-check('the old raw-string steer payload is rejected by the load validator (proves the class)',
+// Verify a raw string payload is rejected by the real session load validator.
+check('a raw-string user/message payload is rejected by the load validator',
   expectThrow(() => checkSessionLog('s-raw', buildSessionHeader('s-raw'),
     reseq([ev('user/message', 'If your work is genuinely complete...', { surfaceOp: 'append' })]),
     undefined, 'snapshot'), 'lacks an identified message').ok)

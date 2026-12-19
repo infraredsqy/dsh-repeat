@@ -12,7 +12,6 @@ import '../suite-home.mjs'
 
 const HERE = fileURLToPath(new URL('.', import.meta.url))
 export const guard = await import(new URL('../../plugin/index.js', import.meta.url).href)
-const { annexReceiptToMessages } = guard
 
 let passed = 0
 let failed = 0

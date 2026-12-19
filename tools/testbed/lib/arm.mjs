@@ -55,7 +55,7 @@ async function runArm(arm, scenarioCfg, { runRoot, scenario, pluginTgz, dshDir, 
       isolatedEnv.HOMEPATH = homeDir.slice(drive.length) || '\\';
     }
   }
-  if (arm === 'disabled' || arm === 'prefix-disabled') isolatedEnv.TLG_DISABLE = '1';
+  if (arm === 'disabled') isolatedEnv.TLG_DISABLE = '1';
   if (arm === 'prefix') {
     // 阳性对照臂：安装的旧版插件没有 TLG_DISABLE 之外的差异。
     delete isolatedEnv.TLG_DISABLE;

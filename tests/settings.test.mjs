@@ -3,16 +3,14 @@
  * v3.5.0 — settings page & hot switches: offline invariant suite.
  *
  * Pins (node spec 设置页与开关 / 生效与验证):
- *   1. the settings projection picks EXACTLY the exposed switches plus the
- *      three env-fact diagnostics — nothing else becomes a form field;
- *   2. env precedence stays boot-time: TLG_V3 beats config v3Mode for the
- *      whole process, an invalid TLG_V3 warns and falls back, TLG_DISABLE=1
- *      installs nothing (zero listeners/tools);
+ *   1. the settings projection picks EXACTLY the 8 exposed switches plus the
+ *      envLockDisable diagnostic — nothing else becomes a form field;
+ *   2. env precedence stays boot-time: TLG_DISABLE=1 disables apply() for
+ *      the whole process (zero listeners/tools);
  *   3. switching a switch OFF in the same process applies to the NEXT
- *     request/turn: fallback continue stops injecting (the spec's own
- *     example), the per-turn budget reads live, TURN_END off disengages the
- *     fallback and the v3 steer/compliance seam, replayExclude/replayMode/
- *     replayAfter and receiptCheck take effect without a remount;
+ *      request/turn: fallback continue stops injecting, the per-turn budget
+ *      reads live, and replayExclude/replayMode/replayAfter/receiptCheck take
+ *      effect without a remount;
  *   4. the client bundle registers the tool-ledger-guard settings.section in
  *     the minimal loader stub and drives the config-form read/write interface
  *     end-to-end (snapshot → derive → user action → form.set);
@@ -157,46 +155,27 @@ section('S1: volatile projection set (what the settings page may edit)')
   const dict = Config.dict
   const projected = Object.keys(dict).filter(key => dict[key]?.meta?.volatile === true).sort()
   const expected = [
-    'autoNudge', 'declarationLint', 'envLockDisable', 'envLockV3', 'envV3Mode',
+    'envLockDisable',
     'fallbackContinue', 'fallbackMaxPerTurn', 'readReplayMode', 'receiptCheck',
-    'replayAfter', 'replayExclude', 'replayMode', 'sideEffectPolicy', 'v3Mode',
+    'replayAfter', 'replayExclude', 'replayMode', 'sideEffectPolicy',
   ].sort()
-  check('exactly the 11 exposed switches + 3 env-fact diagnostics are volatile', JSON.stringify(projected) === JSON.stringify(expected))
+  check('exactly the 8 exposed switches + 1 env-fact diagnostic are volatile', JSON.stringify(projected) === JSON.stringify(expected))
   check('non-exposed knobs stay ordinary config (no auto form fields)',
-    ['replayInclude', 'fingerprintTools', 'cardTools', 'reanchorAfter', 'v3MaxSteers']
+    ['replayInclude', 'fingerprintTools', 'cardTools', 'reanchorAfter']
       .every(key => dict[key]?.meta?.volatile !== true))
-  check('observe carries no settings form field (volatile projection revoked)',
-    dict.observe?.meta?.volatile !== true)
-  check('env-fact diagnostics default inert (plain deployments see no hints)',
-    dict.envLockV3.meta.default === false && dict.envLockDisable.meta.default === false
-    && dict.envV3Mode?.meta?.default === '')
+  check('env-fact diagnostic defaults inert (plain deployments see no banner)',
+    dict.envLockDisable.meta.default === false)
 }
 
 // ---------------------------------------------------------------------------
-// S2 — env precedence stays boot-time.
+// S2 — TLG_DISABLE env kill-switch stays boot-time.
 // ---------------------------------------------------------------------------
 
-section('S2: TLG_V3 / TLG_DISABLE boot-level precedence')
+section('S2: TLG_DISABLE boot-level precedence')
 {
-  const prev = process.env.TLG_V3
   const warnSpy = []
   const realWarn = console.warn
   console.warn = (message) => { warnSpy.push(String(message)); realWarn.call(console, message) }
-  try {
-    process.env.TLG_V3 = 'active'
-    const ctx = guardCtx({ v3Mode: 'off' })
-    check('TLG_V3 beats config v3Mode at boot (v3=active in the summary, protocol seam mounted)',
-      ctx.logs.some(line => line.includes('active:') && line.includes('v3=active'))
-      && (ctx.listeners.get('agent/turn-stopping') ?? []).length === 2)
-    process.env.TLG_V3 = 'bogus'
-    const ctx2 = guardCtx({})
-    check('an invalid TLG_V3 warns once and falls back to the config value',
-      warnSpy.filter(line => line.includes('TLG_V3="bogus" invalid')).length === 1
-      && ctx2.logs.some(line => line.includes('active:') && line.includes('v3=shadow')))
-  } finally {
-    if (prev === undefined) delete process.env.TLG_V3
-    else process.env.TLG_V3 = prev
-  }
   const prevDisable = process.env.TLG_DISABLE
   try {
     process.env.TLG_DISABLE = '1'
@@ -211,27 +190,17 @@ section('S2: TLG_V3 / TLG_DISABLE boot-level precedence')
     else process.env.TLG_DISABLE = prevDisable
     console.warn = realWarn
   }
-  check('env facts surface in the boot summary when set (envV3=/envDisable=)',
-    (() => {
-      const prevV3 = process.env.TLG_V3
-      try {
-        process.env.TLG_V3 = 'shadow'
-        const ctx = guardCtx({})
-        return ctx.logs.some(line => line.includes('envV3=shadow') && line.includes('envDisable=false'))
-      } finally {
-        if (prevV3 === undefined) delete process.env.TLG_V3
-        else process.env.TLG_V3 = prevV3
-      }
-    })())
+  check('envDisable=false surfaces in the boot summary when unset',
+    guardCtx({}).logs.some(line => line.includes('envDisable=false')))
 }
 
 // ---------------------------------------------------------------------------
 // S3 — the spec's own example: same process, switch off ⇒ no longer injects.
 // ---------------------------------------------------------------------------
 
-section('S3: fallback continue hot off (volatile refs, no remount)')
+section('S3: fallback continue hot off/on (volatile refs, no remount)')
 {
-  const refs = live({ fallbackContinue: true, fallbackMaxPerTurn: 3, v3Mode: 'shadow' })
+  const refs = live({ fallbackContinue: true, fallbackMaxPerTurn: 3 })
   const ctx = guardCtx(refs)
   await recordStep(ctx, { turn: 1, step: 1 })
   const r1 = await runFallback(ctx, loopRequest(), incomplete)
@@ -266,47 +235,28 @@ section('S3: fallback continue hot off (volatile refs, no remount)')
   const r5 = await runFallback(ctx, loopRequest(), incomplete)
   check('per-turn budget reads live (1): the second incomplete step ends the turn with the error',
     r5.error instanceof Error && r5.error.message.includes('fallback budget'))
-
-  updateVolatile(refs.v3Mode, createVolatile('off'))
-  emitVolatileUpdate(ctx, [['v3Mode']])
-  await recordStep(ctx, { turn: 3, step: 1 })
-  const r6 = await runFallback(ctx, loopRequest(), incomplete)
-  check('TURN_END flipped OFF in-process: the fallback disengages with it (runtime premise)',
-    r6.error === undefined && r6.out.length === incomplete.length)
-  check('TURN_END flipped OFF in-process: the recovery tool leaves the declarations with it',
-    ctx.tools.registered.some(def => def.name === RECOVERY_TOOL_NAME) === false)
-  updateVolatile(refs.v3Mode, createVolatile('shadow'))
-  emitVolatileUpdate(ctx, [['v3Mode']])
-  await recordStep(ctx, { turn: 3, step: 2 })
-  const r7 = await runFallback(ctx, loopRequest(), incomplete)
-  check('TURN_END back on: the fallback engages again (same process)',
-    r7.error === undefined && r7.out.slice(incomplete.length).filter(isSynthetic).length === 1
-    && ctx.tools.registered.some(def => def.name === RECOVERY_TOOL_NAME) === true)
 }
 
 // ---------------------------------------------------------------------------
-// S3b — boot-off machinery assembles at runtime: 关→开无需重载（含提示段）。
+// S3b — boot-off fallback assembles at runtime: 关→开无需重载。
 // ---------------------------------------------------------------------------
 
-section('S3b: boot-off TURN_END/fallback assembles on a runtime flip (no remount)')
+section('S3b: boot-off fallback assembles on a runtime flip (no remount)')
 {
-  const refs = live({ fallbackContinue: false, fallbackMaxPerTurn: 3, v3Mode: 'off' })
+  const refs = live({ fallbackContinue: false, fallbackMaxPerTurn: 3 })
   const ctx = guardCtx(refs)
-  check('boot off: no recovery tool registered; the protocol section renders EMPTY text (off renders nothing)',
+  check('boot off: no recovery tool registered; the always-on TURN_END protocol section still renders',
     ctx.tools.registered.some(def => def.name === RECOVERY_TOOL_NAME) === false
     && ctx.systemPrompt.sections.length === 1
-    && ctx.systemPrompt.sections[0].text() === '')
+    && ctx.systemPrompt.sections[0].text() === V3_SECTION_TEXT)
   await recordStep(ctx, { turn: 1, step: 1 })
   const r1 = await runFallback(ctx, loopRequest(), incomplete)
   check('boot off: an incomplete step is NOT injected',
     r1.error === undefined && r1.out.length === incomplete.length)
-  updateVolatile(refs.v3Mode, createVolatile('shadow'))
-  emitVolatileUpdate(ctx, [['v3Mode']])
   updateVolatile(refs.fallbackContinue, createVolatile(true))
   emitVolatileUpdate(ctx, [['fallbackContinue']])
-  check('flipped ON in-process: the recovery tool joins the declarations and the section teaches the marker again',
-    ctx.tools.registered.some(def => def.name === RECOVERY_TOOL_NAME) === true
-    && ctx.systemPrompt.sections[0].text() === V3_SECTION_TEXT)
+  check('flipped ON in-process: the recovery tool joins the declarations',
+    ctx.tools.registered.some(def => def.name === RECOVERY_TOOL_NAME) === true)
   await recordStep(ctx, { turn: 1, step: 2 })
   const r2 = await runFallback(ctx, loopRequest(), incomplete)
   check('flipped ON in-process: the next incomplete step IS injected (no restart, no reload)',
@@ -366,7 +316,7 @@ section('S3c: recovery assembly failures retry via microtask/next pre-step and r
         dispose()
       }
     }
-    const refs = live({ fallbackContinue: true, fallbackMaxPerTurn: 3, v3Mode: 'shadow' })
+    const refs = live({ fallbackContinue: true, fallbackMaxPerTurn: 3 })
     guard.apply(ctx, refs)
     check('boot: recovery tool registered before any failure', ctx.tools.registered.some(def => def.name === RECOVERY_TOOL_NAME))
     updateVolatile(refs.fallbackContinue, createVolatile(false))
@@ -386,19 +336,6 @@ section('S3c: recovery assembly failures retry via microtask/next pre-step and r
       disposeAttempts === 2
       && ctx.tools.registered.some(def => def.name === RECOVERY_TOOL_NAME) === false
       && !ctx.logs.some(line => line.includes('recovery tool unregistered (pre-step)')))
-  }
-  {
-    const prev = process.env.TLG_V3
-    try {
-      process.env.TLG_V3 = 'off'
-      const ctx = guardCtx({ fallbackContinue: false })
-      check('TLG_V3=off + fallbackContinue=false boot hint names both causes (no incomplete unset-only instruction)',
-        ctx.logs.some(line => line.includes('fallbackContinue=false') && line.includes('v3Mode=off')
-          && line.includes('fallbackContinue is off') && line.includes('enable that switch')))
-    } finally {
-      if (prev === undefined) delete process.env.TLG_V3
-      else process.env.TLG_V3 = prev
-    }
   }
 }
 
@@ -519,35 +456,22 @@ section('S5: receiptCheck reads live')
 }
 
 // ---------------------------------------------------------------------------
-// S6 — TURN_END mode hot (compliance seam engages/disengages live).
+// S6 — TURN_END compliance log (always-on single mode).
 // ---------------------------------------------------------------------------
 
-section('S6: v3Mode reads live in the compliance seam')
+section('S6: always-on turn-end compliance logging')
 {
-  const refs = live({ v3Mode: 'shadow' })
-  const ctx = guardCtx(refs)
+  const ctx = guardCtx({})
   const stopStream = [text('All done.'), stop()]
   await recordStep(ctx, { turn: 1, step: 1 })
-  // The v3 compliance facts are recorded by the STRIPPER listener (the
-  // outermost llm/stream wrapper); drive it directly, exactly as F7 does.
   const stripper = ctx.listeners.get('llm/stream')[0]
   await drain(stripper(loopRequest(), async function* inner() {
     for (const chunk of stopStream) yield chunk
   }))
-  const steerListener = ctx.listeners.get('agent/turn-stopping').at(-1)
-  steerListener({ agent: { id: 'agent-v3', session: { id: SID } }, turn: 1, signal: new AbortController().signal })
-  check('shadow: a clean stop without the marker is recorded (compliance miss)',
-    ctx.logs.some(line => line.includes('v3 shadow: clean stop WITHOUT marker')))
-  updateVolatile(refs.v3Mode, createVolatile('off'))
-  emitVolatileUpdate(ctx, [['v3Mode']])
-  await recordStep(ctx, { turn: 2, step: 1 })
-  await drain(stripper(loopRequest(), async function* inner() {
-    for (const chunk of stopStream) yield chunk
-  }))
-  steerListener({ agent: { id: 'agent-v3', session: { id: SID } }, turn: 2, signal: new AbortController().signal })
-  check('flipped off in-process: the compliance seam stays silent (no shadow line for turn=2)',
-    ctx.logs.filter(line => line.includes('v3 shadow: clean stop WITHOUT marker')).length === 1
-    && ctx.logs.some(line => line.includes('volatile config updated: v3Mode')))
+  const complianceListener = ctx.listeners.get('agent/turn-stopping').at(-1)
+  complianceListener({ agent: { id: 'agent-v3', session: { id: SID } }, turn: 1, signal: new AbortController().signal })
+  check('always-on mode: a clean stop without the marker is recorded (compliance miss)',
+    ctx.logs.some(line => line.includes('turn-end: clean stop WITHOUT marker')))
 }
 
 // ---------------------------------------------------------------------------
@@ -571,11 +495,10 @@ section('S7: client module registers the settings.section and writes via configF
   let slotSpec
   let slotComponent
   let snapValue = {
-    v3Mode: 'off', fallbackContinue: true, fallbackMaxPerTurn: 3,
+    fallbackContinue: false, fallbackMaxPerTurn: 3,
     replayMode: 'all', replayAfter: 2, replayExclude: ['wait_agent', 'job_output'],
     readReplayMode: 'replay', sideEffectPolicy: 'fold',
-    receiptCheck: 'annotate', declarationLint: true, autoNudge: true,
-    envLockV3: false, envLockDisable: false, envV3Mode: '',
+    receiptCheck: 'annotate', envLockDisable: false,
   }
   const formStub = {
     set: async (field, value) => { writes.push([field, value]); return true },
@@ -635,20 +558,15 @@ section('S7: client module registers the settings.section and writes via configF
   const tree = slotComponent({ ...slotSpec.inject(), close: () => {} })
   const sections = collect(tree, el => el?.type === 'section')
   const titles = sections.map(sec => sec.kids[0]?.kids[0]?.props?.children)
-  check('the 5 spec groups render in order (TURN_END / 残缺续走 / 同签名重放 / 看门狗遥测 / 宣告尾检查)',
-    JSON.stringify(titles) === JSON.stringify(['TURN_END 协议', '残缺续走', '同签名重放', '看门狗遥测', '宣告尾检查']))
+  check('the 3 spec groups render in order (残缺续走 / 同签名重放 / 看门狗遥测)',
+    JSON.stringify(titles) === JSON.stringify(['残缺续走', '同签名重放', '看门狗遥测']))
   const controlByLabel = controlMapOf(tree)
-  check('TURN_END off renders the continue switch + cap DISABLED with the dependency hint',
-    controlByLabel.get('启用续走')?.props?.disabled === true
-    && controlByLabel.get('每回合上限')?.props?.disabled === true
-    && collect(tree, el => el?.props?.className === 'tlg-tag' && el.props.children === '依赖 TURN_END 协议').length === 1
-    && collect(tree, el => el?.props?.className === 'tlg-section-desc' && el.props.children === '协议关闭时不注入。').length === 1)
+  check('fallbackContinue off disables the per-turn cap control',
+    controlByLabel.get('启用续走')?.props?.checked === false
+    && controlByLabel.get('每回合上限')?.props?.disabled === true)
   check('option labels stay concise Chinese without parenthetical English tags',
     Object.values(client.OPTION_LABELS).every(map =>
       Object.values(map).every(text => typeof text === 'string' && text.length > 0 && !/[()（）]/.test(text))))
-  const modeSelect = controlByLabel.get('协议模式')
-  check('the mode select mirrors the snapshot value and offers exactly the three modes',
-    modeSelect?.props?.value === 'off' && JSON.stringify(modeSelect?.props?.options) === JSON.stringify(['off', 'shadow', 'active']))
   const excludeBox = controlByLabel.get('排除名单')
   check('the exclusion textarea renders one tool name per line',
     excludeBox?.props?.value === 'wait_agent\njob_output')
@@ -666,12 +584,7 @@ section('S7: client module registers the settings.section and writes via configF
         && hints.some(t => typeof t === 'string' && t.includes('排除名单作用于三项策略'))
         && hints.some(t => typeof t === 'string' && t.includes('真实执行'))
     })())
-  const lintSwitch = controlByLabel.get('启用检查')
-  check('switches mirror boolean values', lintSwitch?.props?.checked === true)
 
-  // 未改动就失焦/提交不得写配置（不产生显式覆盖、不推高修订号）：把文本列表
-  // 与数字控件真正渲染一层（可执行 hooks 的最小 react），对内部节点原样
-  // blur 一次，form.set 必须保持零调用。
   hookReset()
   excludeBox.type(excludeBox.props).props.onBlur()
   const numberEl = controlByLabel.get('触发次数')
@@ -681,13 +594,12 @@ section('S7: client module registers the settings.section and writes via configF
     writes.length === 0)
 
   // User actions → config-form writes.
-  await modeSelect.props.onWrite('active')
-  await lintSwitch.props.onWrite(false)
+  await controlByLabel.get('启用续走').props.onWrite(true)
   await excludeBox.props.onWrite(['wait_agent', 'job_output', 'terminal_read'])
   await tick()
   check('user edits submit through form.set with the parsed field values',
     JSON.stringify(writes) === JSON.stringify([
-      ['v3Mode', 'active'], ['declarationLint', false], ['replayExclude', ['wait_agent', 'job_output', 'terminal_read']],
+      ['fallbackContinue', true], ['replayExclude', ['wait_agent', 'job_output', 'terminal_read']],
     ]))
 
   // Reset button calls form.mutate with unset ops for overridden fields only.
@@ -698,13 +610,9 @@ section('S7: client module registers the settings.section and writes via configF
   check('reset button unsets only overridden fields via atomic mutate',
     mutates.length === 1
     && JSON.stringify(mutates[0]) === JSON.stringify([
-      { op: 'unset', path: ['v3Mode'] },
+      { op: 'unset', path: ['fallbackContinue'] },
       { op: 'unset', path: ['replayExclude'] },
     ]))
-  // m2 (design-mock parity): reset SUCCESS surfaces the mock's 「已恢复默认配置」
-  // toast via the page's own .tlg-toast mechanism, armed to auto-hide at 1200ms
-  // and WITHOUT the refusal error paragraph on the success path. Re-renders
-  // use hookKeep() so the toast's local state written by the click survives.
   hookKeep()
   const treeToast = slotComponent({ ...slotSpec.inject(), close: () => {} })
   check('reset success shows exactly one 「已恢复默认配置」 toast (role=status) with the 1200ms auto-hide armed',
@@ -720,27 +628,9 @@ section('S7: client module registers the settings.section and writes via configF
   check('TLG_DISABLE fact: one banner, every control disabled',
     model.allDisabled === true && typeof model.banner === 'string' && model.banner.includes('TLG_DISABLE=1')
     && model.groups.every(group => group.controls.every(control => control.disabled === true)))
-  const envV3 = client.deriveGroups({ v3Mode: 'shadow', envLockV3: true })
-  check('TLG_V3 fact: the mode select is disabled with the env-decides hint',
-    envV3.groups[0].controls[0].disabled === true
-    && envV3.groups[0].controls[0].desc.includes('由环境变量 TLG_V3 决定'))
-  const envOff = client.deriveGroups({ v3Mode: 'shadow', envLockV3: true, envV3Mode: 'off' })
-  check('TLG_V3=off env fact: every dependency derives from the EFFECTIVE mode',
-    envOff.groups[0].controls[0].value === 'off'
-    && envOff.groups[0].controls[0].desc.includes('当前生效 off')
-    && envOff.groups[1].controls.every(control => control.disabled === true)
-    && envOff.groups[1].tag === '依赖 TURN_END 协议'
-    && envOff.groups[1].desc === '协议关闭时不注入。')
-  const protoShadow = client.deriveGroups({ v3Mode: 'shadow', autoNudge: true })
-  const protoOff = client.deriveGroups({ v3Mode: 'off', autoNudge: true })
-  check('autoNudge mirrors its premise: inert (disabled + honest hint) while TURN_END is non-off, live when off',
-    protoShadow.groups[4].controls[1].disabled === true
-    && protoShadow.groups[4].controls[1].desc.includes('暂不生效')
-    && protoOff.groups[4].controls[1].disabled === false)
-  check('sub-control dependencies: fallback off disables cap, replay off disables trigger, lint off disables autoNudge',
-    client.deriveGroups({ v3Mode: 'shadow', fallbackContinue: false }).groups[1].controls[1].disabled === true
-    && client.deriveGroups({ replayMode: 'off' }).groups[2].controls[1].disabled === true
-    && client.deriveGroups({ v3Mode: 'off', declarationLint: false }).groups[4].controls[1].disabled === true)
+  check('sub-control dependencies: fallback off disables cap, replay off disables trigger',
+    client.deriveGroups({ fallbackContinue: false }).groups[0].controls[1].disabled === true
+    && client.deriveGroups({ replayMode: 'off' }).groups[1].controls[1].disabled === true)
   check('tool-list parsing: one name per line, blanks dropped',
     JSON.stringify(client.parseToolList(' a\n\nb \nc\n')) === JSON.stringify(['a', 'b', 'c'])
     && client.isIntAtLeast(2, 2) && !client.isIntAtLeast(1.5, 1) && !client.isIntAtLeast(0, 1))
@@ -749,49 +639,10 @@ section('S7: client module registers the settings.section and writes via configF
     && client.textListEquals(['a', 'b'], ['b', 'a']) === false
     && client.textListEquals(['a'], ['a', 'b']) === false
     && client.textListEquals(['a'], undefined) === false)
-  check('isDefaultValue detects both value diffs and explicit user-layer overrides',
-    client.isDefaultValue(client.DEFAULT_CFG) === true
-    && client.isDefaultValue(client.DEFAULT_CFG, { v3Mode: 'shadow' }) === false
-    && client.isDefaultValue({ ...client.DEFAULT_CFG, replayAfter: 3 }) === false)
-
-  // Render-level display truth (m1/m3): an env-locked off must drive the page
-  // from the effective mode; a non-off protocol must show the nudge as inert.
-  snapValue = {
-    v3Mode: 'shadow', fallbackContinue: true, fallbackMaxPerTurn: 3,
-    replayMode: 'all', replayAfter: 2, replayExclude: [],
-    readReplayMode: 'replay', sideEffectPolicy: 'fold',
-    receiptCheck: 'annotate', declarationLint: true, autoNudge: true,
-    envLockV3: true, envLockDisable: false, envV3Mode: 'off',
-  }
-  hookReset()
-  const treeEnv = slotComponent({ ...slotSpec.inject(), close: () => {} })
-  const ctlEnv = controlMapOf(treeEnv)
-  const descsEnv = collect(treeEnv, el => el?.props?.className === 'tlg-desc' || el?.props?.className === 'tlg-section-desc')
-    .map(el => el.props?.children)
-  check('env-locked TLG_V3=off renders the truth: select shows effective off, continue group unavailable + dep hint',
-    ctlEnv.get('协议模式')?.props?.value === 'off' && ctlEnv.get('协议模式')?.props?.disabled === true
-    && ctlEnv.get('启用续走')?.props?.disabled === true
-    && ctlEnv.get('每回合上限')?.props?.disabled === true
-    && collect(treeEnv, el => el?.props?.className === 'tlg-tag' && el.props.children === '依赖 TURN_END 协议').length === 1
-    && descsEnv.some(t => typeof t === 'string' && t === '协议关闭时不注入。')
-    && descsEnv.some(t => typeof t === 'string' && t.includes('当前生效 off')))
-  snapValue = {
-    v3Mode: 'shadow', fallbackContinue: true, fallbackMaxPerTurn: 3,
-    replayMode: 'all', replayAfter: 2, replayExclude: [],
-    readReplayMode: 'replay', sideEffectPolicy: 'fold',
-    receiptCheck: 'annotate', declarationLint: true, autoNudge: true,
-    envLockV3: false, envLockDisable: false, envV3Mode: '',
-  }
-  hookReset()
-  const treeShadow = slotComponent({ ...slotSpec.inject(), close: () => {} })
-  const ctlShadow = controlMapOf(treeShadow)
-  const descsShadow = collect(treeShadow, el => el?.props?.className === 'tlg-desc')
-    .map(el => el.props?.children)
-  check('non-off protocol renders the nudge switch inert (disabled + honest hint), continue stays available',
-    ctlShadow.get('自动提醒')?.props?.disabled === true
-    && descsShadow.some(t => typeof t === 'string' && t.includes('暂不生效'))
-    && ctlShadow.get('启用续走')?.props?.disabled === false
-    && ctlShadow.get('协议模式')?.props?.disabled === false)
+  check('overriddenFields detects both value diffs and explicit user-layer overrides',
+    client.overriddenFields(client.DEFAULT_CFG).length === 0
+    && client.overriddenFields(client.DEFAULT_CFG, { fallbackContinue: true }).includes('fallbackContinue')
+    && client.overriddenFields({ ...client.DEFAULT_CFG, replayAfter: 3 }).includes('replayAfter'))
 }
 
 // ---------------------------------------------------------------------------
@@ -807,37 +658,26 @@ section('S8: package declaration and boot-time env facts')
     && Array.isArray(pkg.dsh?.client?.inject)
     && pkg.dsh?.client?.inject.includes('@deepseek-ai/dsh-client-ui-settings'))
   const patch = readFileSync(pathJoin(PLUGIN, 'cordis.patch.yml'), 'utf8')
-  check('mount row carries boot-time env-fact expressions for TLG_V3 (lock + value) and TLG_DISABLE',
-    patch.includes('envLockV3:') && patch.includes('envLockDisable:') && patch.includes('envV3Mode:')
-    && patch.includes('process.env.TLG_V3') && patch.includes("process.env.TLG_DISABLE === '1'")
-    && patch.includes('__jsExpr'))
-  check('env-fact expressions evaluate as the host would (new Function + with + eval)',
+  check('mount row carries boot-time env-fact expression for TLG_DISABLE only',
+    patch.includes('envLockDisable:') && !patch.includes('envLockV3:') && !patch.includes('envV3Mode:')
+    && patch.includes("process.env.TLG_DISABLE === '1'") && patch.includes('__jsExpr'))
+  check('env-fact expression evaluates as the host would (new Function + with + eval)',
     (() => {
       const evaluate = new Function('ctx', 'expr', 'with (ctx) { return eval(expr) }')
-      const prevV3 = process.env.TLG_V3
       const prevOff = process.env.TLG_DISABLE
       try {
-        process.env.TLG_V3 = ' active '
         process.env.TLG_DISABLE = '1'
-        const v3Expr = patch.match(/envLockV3:\s*\n\s*__jsExpr: "(.+)"/)[1]
-        const modeExpr = patch.match(/envV3Mode:\s*\n\s*__jsExpr: "(.+)"/)[1]
         const offExpr = patch.match(/envLockDisable:\s*\n\s*__jsExpr: "(.+)"/)[1]
-        const locked = evaluate({}, v3Expr) === true && evaluate({}, offExpr) === true
-          && evaluate({}, modeExpr) === 'active'
-        process.env.TLG_V3 = 'unset-value'
+        const locked = evaluate({}, offExpr) === true
         process.env.TLG_DISABLE = '0'
-        return locked && evaluate({}, v3Expr) === false && evaluate({}, offExpr) === false
-          && evaluate({}, modeExpr) === ''
+        return locked && evaluate({}, offExpr) === false
       } finally {
-        if (prevV3 === undefined) delete process.env.TLG_V3
-        else process.env.TLG_V3 = prevV3
         if (prevOff === undefined) delete process.env.TLG_DISABLE
         else process.env.TLG_DISABLE = prevOff
       }
     })())
-  check('version bumped for the settings family + v3.6.1 watchdog/assembly fixes',
-    pkg.version === '3.6.1' && pkg.description.includes('settings page')
-    && pkg.description.includes('bidirectional') && pkg.description.includes('v3.6.1'))
+  check('version bumped to 3.7.0 for single-mode simplification',
+    pkg.version === '3.7.0' && pkg.description.includes('TURN_END'))
 }
 
 // ---------------------------------------------------------------------------

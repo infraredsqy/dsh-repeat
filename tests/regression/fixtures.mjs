@@ -28,10 +28,8 @@ export function fakeToolUseBlock(callId, name, args) {
 }
 
 /**
- * v2.1.2 contract — receipts are ANNEXED text blocks inside existing messages
- * (last tool message → last user message → standalone fallback), never a
- * standalone injected message. Collect every receipt-bearing text block plus
- * its host message from a decision's outgoing array.
+ * Negative tripwire: collect any legacy `[tlg-receipt:` text blocks inside
+ * outgoing messages. Clean-view sessions must always yield 0.
  */
 export function findReceiptBlocks(decision) {
   const found = []

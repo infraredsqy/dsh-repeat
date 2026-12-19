@@ -656,28 +656,25 @@ section('F10: operator audit reaches the guard file sink (logger-less and logger
 // 9. Node spec §4 regressions — interlock, isolation, and the session table.
 // ---------------------------------------------------------------------------
 
-section('F11: v3 off — no continuation at all, no residual marker on a normal stop')
+section('F11: fallbackContinue=false — no continuation at all, no residual marker on a normal stop')
 {
-  const ctx = stubCtx() // no systemPrompt service; v3 off does not even try it
-  guard.apply(ctx, { v3Mode: 'off' })
-  check('v3 off at boot: no recovery tool registered; stripper + inert fallback wrapper on llm/stream; both turn-stopping seams mounted (live-gated)',
+  const ctx = guardCtx({ fallbackContinue: false })
+  check('fallback off at boot: no recovery tool registered; stripper + inert fallback wrapper on llm/stream; single turn-stopping seam',
     ctx.tools.registered.some(def => def.name === RECOVERY_TOOL_NAME) === false
     && (ctx.listeners.get('llm/stream') ?? []).length === 2
-    && (ctx.listeners.get('agent/turn-stopping') ?? []).length === 2) // declaration lint + v3 compliance seam
-  check('v3 off: exactly one operator log names the unmet premise (v3Mode=off)',
-    ctx.logs.filter(line => line.includes('fallback continuation disabled') && line.includes('v3Mode=off')).length === 1)
-  // A normal no-tool stop through the ONLY listener (the stripper): the
-  // reply must keep no residual completion marker and nothing may inject.
+    && (ctx.listeners.get('agent/turn-stopping') ?? []).length === 1)
+  check('fallback off: exactly one operator log reports fallback inactive',
+    ctx.logs.filter(line => line.includes('fallback continuation inactive') && line.includes('fallbackContinue=false')).length === 1)
   const stripper = ctx.listeners.get('llm/stream')[0]
   const marked = [text(0, 'All done.\n<<<TURN_END>>>'), textEnd(0, 'All done.\n<<<TURN_END>>>'), stop()]
   const r = await drain(stripper(loopRequest(), async function* inner() {
     for (const chunk of marked) yield chunk
   }))
-  check('v3 off: a normal stop reply carries no residual completion marker and no injection',
+  check('fallback off: a normal stop reply carries no residual completion marker and no injection',
     r.error === undefined
     && r.out.every(chunk => !JSON.stringify(chunk).includes(V3_TURN_END_MARKER))
     && r.out.filter(isSyntheticBlock).length === 0)
-  check('v3 off: no fallback log line at all (injection machinery absent)',
+  check('fallback off: no fallback injection log line at all',
     ctx.logs.every(line => !line.includes('fallback: injected')))
 }
 

@@ -1,4 +1,5 @@
-// Audit regressions — covers the core guard, stream, settlement, card, and lint fixes.
+// Audit regressions — covers the core guard, stream, and card fixes.
+import { markAgentLoopRequest } from '@deepseek-ai/dsh-llm'
 import { createHash } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -66,7 +67,7 @@ section('Audit: signature, side-effect fold, in-flight dedup, pre-execute deny')
     // Side-effect fold freshness gate (write v1 -> write v2 -> write v1 must execute v1 again).
     const file = join(tmp, 'revert.txt')
     const ctx = stubCtx(tmp)
-    guard.apply(ctx, { observe: false, declarationLint: false, v3Mode: 'off' })
+    guard.apply(ctx, {})
     let writes = 0
     const tools = makeTools(tmp)
     tools.set('write', {
@@ -128,7 +129,7 @@ section('Audit: signature, side-effect fold, in-flight dedup, pre-execute deny')
     let denyNext = false
     ctxDeny.on('tools/pre-execute', async (_exec, next) =>
       denyNext ? { kind: 'deny', reason: 'USER_DENIED_ONCE' } : next())
-    guard.apply(ctxDeny, { observe: false, declarationLint: false, v3Mode: 'off' })
+    guard.apply(ctxDeny, {})
     let dRuns = 0
     const denyTools = new Map([['bash', {
       name: 'bash',
@@ -147,7 +148,7 @@ section('Audit: signature, side-effect fold, in-flight dedup, pre-execute deny')
 
     // Non-array base content in post-execute stampDecision.
     const ctxStr = makeEmitCtx(tmp)
-    guard.apply(ctxStr, { observe: false, declarationLint: false, v3Mode: 'off' })
+    guard.apply(ctxStr, {})
     const stExec = { callId: 'st1', name: 'read', arguments: { file_path: file }, agent: aDeny }
     await ctxStr.listeners.get('tools/execute')[0](stExec, async () => ({ isError: false, content: 'raw-string' }))
     const rawDecision = await ctxStr.listeners.get('tools/post-execute')[0](
@@ -162,13 +163,13 @@ section('Audit: signature, side-effect fold, in-flight dedup, pre-execute deny')
   }
 }
 
-section('Audit: streams, v3 isolation, component C empty delta, volatile guards')
+section('Audit: streams, turn-end isolation, volatile guards')
 {
   // v3StreamRecords ignores auxiliary requests (e.g. purpose: 'title').
   const ctx = makeEmitCtx()
-  guard.apply(ctx, { v3Mode: 'active', observe: false, declarationLint: false, fallbackContinue: false })
+  guard.apply(ctx, { fallbackContinue: false })
   const llm = ctx.listeners.get('llm/stream')[0]
-  await drain(llm({ sessionId: 's-aux', messages: [], purpose: 'agent-loop', source: 'agent-loop' }, async function* () {
+  await drain(llm(markAgentLoopRequest({ sessionId: 's-aux', messages: [] }), async function* () {
     yield { type: 'text-delta', index: 0, text: 'done <<<TURN_END>>>' }
     yield { type: 'finish', reason: { kind: 'stop' } }
   }))
@@ -176,22 +177,12 @@ section('Audit: streams, v3 isolation, component C empty delta, volatile guards'
     yield { type: 'text-delta', index: 0, text: 'Title Text' }
     yield { type: 'finish', reason: { kind: 'stop' } }
   }))
-  let steered = 0
-  await ctx.listeners.get('agent/turn-stopping')[1](
-    { agent: { id: 'a-aux', session: { id: 's-aux' }, steer() { steered += 1 } }, turn: 1 },
+  await ctx.listeners.get('agent/turn-stopping')[0](
+    { agent: { id: 'a-aux', session: { id: 's-aux' } }, turn: 1 },
     async () => {},
   )
-  check('v3StreamRecords ignores non-loop auxiliary title requests', steered === 0)
-
-  // Component C skips empty pre-step delta.
-  const ctxC = makeEmitCtx()
-  guard.apply(ctxC, { observe: false, declarationLint: true, v3Mode: 'off', receiptCheck: 'off' })
-  const decC = await ctxC.listeners.get('agent/pre-step')[0](
-    { agent: { id: 'a-c', session: { id: 's-c', deriveMessages: () => [] } }, messages: [], turn: 1, step: 1 },
-    async () => ({ kind: 'enter', messages: [] }),
-  )
-  check('Component C does not inject declaration notice into empty pre-step delta',
-    decC.messages.length === 0)
+  check('turn-end compliance ignores non-loop auxiliary title requests',
+    ctx.logs.some((line) => line.includes('marker-compliant stop (turn=1)')))
 
   // wrapStreamForMarker flushes withheld tail before finish, handles block-start tool-call, rejects prose marker.
   const recTail = { hadMarker: false, hadToolCall: false }
@@ -258,54 +249,32 @@ section('Audit: streams, v3 isolation, component C empty delta, volatile guards'
   check('wrapStreamForFallback ignores prose-only marker and triggers recovery',
     fbProse.error === undefined && fbProse.out.some((c) => c.type === 'tool-call-delta' && c.name === guard.RECOVERY_TOOL_NAME))
 
-  // loader/volatile-update string element safety + boolReader rejects 'false' string + dispose cleans global slot.
+  // loader/volatile-update string element safety + boolReader rejects 'false' string.
   const ctxVol = makeEmitCtx()
-  let declVal = true
+  let fbVal = true
   guard.apply(ctxVol, {
-    declarationLint: { get: () => declVal },
-    observe: false,
-    v3Mode: 'off',
+    fallbackContinue: { get: () => fbVal },
     receiptCheck: 'off',
   })
-  declVal = 'false'
+  fbVal = 'false'
   let volThrew = false
   try {
-    await ctxVol.emit('loader/volatile-update', ['declarationLint'])
+    await ctxVol.emit('loader/volatile-update', ['fallbackContinue'])
   } catch {
     volThrew = true
   }
   check('loader/volatile-update handles string path elements without throwing', !volThrew)
-  const decBool = await ctxVol.listeners.get('agent/pre-step')[0](
-    { agent: { id: 'a-b', session: { id: 's-b', deriveMessages: () => [] } }, messages: [], turn: 1, step: 1 },
+  await ctxVol.listeners.get('agent/pre-step')[0](
+    { agent: { id: 'a-b', session: { id: 's-b' } }, messages: [], turn: 1, step: 1 },
     async () => ({ kind: 'enter', messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'hi' }] }] }),
   )
   check('boolReader ignores non-boolean string "false" and preserves boolean floor',
-    decBool.messages.some(guard.isDeclarationNoticeMessage)
-      && ctxVol.logs.some((line) => line.includes('declarationLint "false" invalid')))
+    ctxVol.logs.some((line) => line.includes('fallbackContinue "false" invalid')))
   await ctxVol.emit('dispose')
 }
 
-section('Audit: settlement, card-similarity, and declaration-lint edge cases')
+section('Audit: card-similarity edge cases')
 {
-  // receiptBodyChars < 70 never slices negatively; side-effect fold banner stripped.
-  const ev = [
-    { seq: 1, time: 1, type: 'tool/call', data: { callId: 'q1', name: 'read', arguments: '{}' } },
-    { seq: 2, time: 2, type: 'tool/result', data: { message: { toolCallId: 'q1', isError: false, content: [{ type: 'text', text: 'x'.repeat(100) }] } } },
-    { seq: 3, time: 3, type: 'tool/call', data: { callId: 'q2', name: 'bash', arguments: '{}' } },
-    { seq: 4, time: 4, type: 'tool/result', data: { message: { toolCallId: 'q2', isError: false, content: [{ type: 'text', text: '[tool-ledger-guard] side-effect fold: NOT re-executed. >> outcome: real-body' }] } } },
-  ]
-  const folded = guard.foldSessionLedger(ev, { receiptBodyChars: 50 })
-  check('foldSessionLedger avoids negative slice when receiptBodyChars < 70',
-    folded.settled.get('q1').bodyPreview?.length === 50
-      && !folded.settled.get('q1').bodyPreview?.includes('-20'))
-  check('stripReplayBanner strips side-effect fold banner before bodyPreview',
-    folded.settled.get('q2').bodyPreview === 'real-body')
-
-  const pending = guard.tailPendingToolCallIds([
-    { role: 'assistant', content: [{ type: 'tool-call', id: 'internal-1', name: 'read', arguments: '{}' }] },
-  ])
-  check('tailPendingToolCallIds recognizes DSH-internal tool-call blocks', pending.has('internal-1'))
-
   // card-similarity: id-less multi-question pairing + sibling preservation + rewritten id.
   const mapped = guard.mapAnsweredCard(
     { questions: [{ question: 'Q1', options: [{ label: 'Alpha' }] }, { question: 'Q2', options: [{ label: 'Beta' }] }] },
@@ -320,30 +289,4 @@ section('Audit: settlement, card-similarity, and declaration-lint edge cases')
       && mapped.value.answers[1].selected[0] === 'Beta!')
   const parsedCard = guard.parseAnsweredCard({ value: { answers: [{ id: 'q', selected: ['A'] }], meta: 42 }, content: [] })
   check('parseAnsweredCard preserves sibling fields on canonical value', parsedCard?.value?.meta === 42)
-
-  // declaration-lint: trailing user message stops stale previous-turn assistant lint.
-  const st = guard.createGuardState()
-  const stale = guard.lintDeclarationTailFromMessages({ id: 'a-dl' }, [
-    { role: 'assistant', content: [{ type: 'text', text: '接下来我去读文件：' }] },
-    { role: 'user', content: [{ type: 'text', text: '换个话题' }] },
-  ], st, { autoNudge: false })
-  check('lintDeclarationTailFromMessages ignores previous turn assistant behind user message',
-    stale.verdict === 'no-stream')
-
-  // declaration-lint: LRU bound and block-end-only tool-call/text.
-  const tmpLog = mkdtempSync(join(tmpdir(), 'tlg-dl-'))
-  try {
-    const nestedLog = join(tmpLog, 'nested', 'dir', 'stream.log')
-    guard.appendStreamLog({ class: 'test' }, () => {}, nestedLog)
-    check('appendStreamLog creates dirname(logPath)', readFileSync(nestedLog, 'utf8').includes('"class":"test"'))
-  } finally {
-    rmSync(tmpLog, { recursive: true, force: true })
-  }
-  const attempts = new Map()
-  const last = new Map()
-  guard.observeAssistantStreamFrame({ id: 'a-be' }, { type: 'start', attemptId: 'be1', revision: 0, turn: 2, step: 1 }, attempts, last, () => {})
-  guard.observeAssistantStreamFrame({ type: 'noop' }, { type: 'chunk', attemptId: 'be1', revision: 0, chunk: { type: 'block-end', block: { type: 'tool-call', id: 'tc-be' } } }, attempts, last, () => {})
-  guard.observeAssistantStreamFrame({ id: 'a-be' }, { type: 'end', attemptId: 'be1', revision: 0, outcome: { kind: 'committed' } }, attempts, last, () => {})
-  check('observeAssistantStreamFrame records block-end-only tool-call blocks',
-    last.get('a-be|2')?.toolCallIds?.includes('tc-be') === true)
 }
