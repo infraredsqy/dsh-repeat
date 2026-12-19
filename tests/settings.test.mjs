@@ -639,13 +639,13 @@ section('S7: client module registers the settings.section and writes via configF
     JSON.stringify(titles) === JSON.stringify(['TURN_END 协议', '残缺续走', '同签名重放', '看门狗遥测', '宣告尾检查']))
   const controlByLabel = controlMapOf(tree)
   check('TURN_END off renders the continue switch + cap DISABLED with the dependency hint',
-    controlByLabel.get('启用残缺续走')?.props?.disabled === true
-    && controlByLabel.get('每回合注入上限')?.props?.disabled === true
-    // Per-face exact counts (m1 fix): the dependency phrase appears exactly
-    // once as the group TAG and exactly once as the group DESC — a global
-    // count would be shape-fragile, and >= 1 lets duplicates through.
+    controlByLabel.get('启用续走')?.props?.disabled === true
+    && controlByLabel.get('每回合上限')?.props?.disabled === true
     && collect(tree, el => el?.props?.className === 'tlg-tag' && el.props.children === '依赖 TURN_END 协议').length === 1
-    && collect(tree, el => el?.props?.className === 'tlg-section-desc' && typeof el.props.children === 'string' && el.props.children.startsWith('依赖 TURN_END 协议')).length === 1)
+    && collect(tree, el => el?.props?.className === 'tlg-section-desc' && el.props.children === '协议关闭时不注入。').length === 1)
+  check('option labels stay concise Chinese without parenthetical English tags',
+    Object.values(client.OPTION_LABELS).every(map =>
+      Object.values(map).every(text => typeof text === 'string' && text.length > 0 && !/[()（）]/.test(text))))
   const modeSelect = controlByLabel.get('协议模式')
   check('the mode select mirrors the snapshot value and offers exactly the three modes',
     modeSelect?.props?.value === 'off' && JSON.stringify(modeSelect?.props?.options) === JSON.stringify(['off', 'shadow', 'active']))
@@ -662,11 +662,11 @@ section('S7: client module registers the settings.section and writes via configF
   check('the replay group states the truth: trigger count chains-only, exclusion family-wide, all-off = real execution',
     (() => {
       const hints = collect(tree, el => el?.props?.className === 'tlg-section-desc').map(el => el.props?.children)
-      return hints.some(t => typeof t === 'string' && t.includes('触发次数只约束链式重放'))
-        && hints.some(t => typeof t === 'string' && t.includes('排除名单同时约束链式重放、读类窗口回放与副作用折叠'))
-        && hints.some(t => typeof t === 'string' && t.includes('全部真实执行'))
+      return hints.some(t => typeof t === 'string' && t.includes('触发次数仅作用于链式重放'))
+        && hints.some(t => typeof t === 'string' && t.includes('排除名单作用于三项策略'))
+        && hints.some(t => typeof t === 'string' && t.includes('真实执行'))
     })())
-  const lintSwitch = controlByLabel.get('启用宣告尾检查')
+  const lintSwitch = controlByLabel.get('启用检查')
   check('switches mirror boolean values', lintSwitch?.props?.checked === true)
 
   // 未改动就失焦/提交不得写配置（不产生显式覆盖、不推高修订号）：把文本列表
@@ -674,7 +674,7 @@ section('S7: client module registers the settings.section and writes via configF
   // blur 一次，form.set 必须保持零调用。
   hookReset()
   excludeBox.type(excludeBox.props).props.onBlur()
-  const numberEl = controlByLabel.get('链式触发次数')
+  const numberEl = controlByLabel.get('触发次数')
   const numberInput = collect(numberEl.type(numberEl.props), el => el?.type === 'input')[0]
   numberInput.props.onBlur()
   check('unchanged blur/submit writes nothing (text list and number both stay silent)',
@@ -723,13 +723,14 @@ section('S7: client module registers the settings.section and writes via configF
   const envV3 = client.deriveGroups({ v3Mode: 'shadow', envLockV3: true })
   check('TLG_V3 fact: the mode select is disabled with the env-decides hint',
     envV3.groups[0].controls[0].disabled === true
-    && envV3.groups[0].controls[0].desc.includes('环境变量决定'))
+    && envV3.groups[0].controls[0].desc.includes('由环境变量 TLG_V3 决定'))
   const envOff = client.deriveGroups({ v3Mode: 'shadow', envLockV3: true, envV3Mode: 'off' })
   check('TLG_V3=off env fact: every dependency derives from the EFFECTIVE mode',
     envOff.groups[0].controls[0].value === 'off'
     && envOff.groups[0].controls[0].desc.includes('当前生效 off')
     && envOff.groups[1].controls.every(control => control.disabled === true)
-    && envOff.groups[1].desc?.includes('依赖 TURN_END 协议') === true)
+    && envOff.groups[1].tag === '依赖 TURN_END 协议'
+    && envOff.groups[1].desc === '协议关闭时不注入。')
   const protoShadow = client.deriveGroups({ v3Mode: 'shadow', autoNudge: true })
   const protoOff = client.deriveGroups({ v3Mode: 'off', autoNudge: true })
   check('autoNudge mirrors its premise: inert (disabled + honest hint) while TURN_END is non-off, live when off',
@@ -769,9 +770,10 @@ section('S7: client module registers the settings.section and writes via configF
     .map(el => el.props?.children)
   check('env-locked TLG_V3=off renders the truth: select shows effective off, continue group unavailable + dep hint',
     ctlEnv.get('协议模式')?.props?.value === 'off' && ctlEnv.get('协议模式')?.props?.disabled === true
-    && ctlEnv.get('启用残缺续走')?.props?.disabled === true
-    && ctlEnv.get('每回合注入上限')?.props?.disabled === true
-    && descsEnv.some(t => typeof t === 'string' && t.includes('依赖 TURN_END 协议'))
+    && ctlEnv.get('启用续走')?.props?.disabled === true
+    && ctlEnv.get('每回合上限')?.props?.disabled === true
+    && collect(treeEnv, el => el?.props?.className === 'tlg-tag' && el.props.children === '依赖 TURN_END 协议').length === 1
+    && descsEnv.some(t => typeof t === 'string' && t === '协议关闭时不注入。')
     && descsEnv.some(t => typeof t === 'string' && t.includes('当前生效 off')))
   snapValue = {
     v3Mode: 'shadow', fallbackContinue: true, fallbackMaxPerTurn: 3,
@@ -788,7 +790,7 @@ section('S7: client module registers the settings.section and writes via configF
   check('non-off protocol renders the nudge switch inert (disabled + honest hint), continue stays available',
     ctlShadow.get('自动提醒')?.props?.disabled === true
     && descsShadow.some(t => typeof t === 'string' && t.includes('暂不生效'))
-    && ctlShadow.get('启用残缺续走')?.props?.disabled === false
+    && ctlShadow.get('启用续走')?.props?.disabled === false
     && ctlShadow.get('协议模式')?.props?.disabled === false)
 }
 

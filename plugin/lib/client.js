@@ -29,27 +29,27 @@ const RECEIPT_MODES = ["annotate", "off"];
 
 const OPTION_LABELS = {
   v3Mode: {
-    off: "关闭 (off)",
-    shadow: "仅记录 (shadow)",
-    active: "主动续写 (active)",
+    off: "关闭",
+    shadow: "仅记录",
+    active: "主动续写",
   },
   replayMode: {
-    all: "全部工具 (all)",
-    mutating: "仅写与命令 (mutating)",
-    off: "关闭 (off)",
+    all: "全部工具",
+    mutating: "仅写与命令",
+    off: "关闭",
   },
   readReplayMode: {
-    replay: "回放缓存 (replay)",
-    annotate: "仅标注警告 (annotate)",
-    off: "关闭 (off)",
+    replay: "回放缓存",
+    annotate: "仅标注警告",
+    off: "关闭",
   },
   sideEffectPolicy: {
-    fold: "折叠 (fold)",
-    off: "关闭 (off)",
+    fold: "折叠",
+    off: "关闭",
   },
   receiptCheck: {
-    annotate: "记录日志 (annotate)",
-    off: "关闭 (off)",
+    annotate: "记录日志",
+    off: "关闭",
   },
 };
 
@@ -189,7 +189,7 @@ function deriveGroups(value) {
   return {
     allDisabled: allOff,
     banner: allOff
-      ? "TLG_DISABLE=1 已在启动时整体停用插件（零监听）：本页改动不改变生效值；unset 该环境变量并重启 DSH 后恢复。"
+      ? "TLG_DISABLE=1 已停用插件，本页改动暂不生效；取消该环境变量并重启后恢复。"
       : null,
     groups: [
       {
@@ -205,8 +205,8 @@ function deriveGroups(value) {
           label: "协议模式",
           tag: envV3 ? "环境变量锁定" : null,
           desc: envV3
-            ? `TLG_V3 环境变量已设置：当前生效 ${effectiveV3}（由环境变量决定），此处修改不影响生效值。`
-            : "控制回合收尾标记协议。关闭后，残缺续走会同时停用。",
+            ? `由环境变量 TLG_V3 决定，当前生效 ${effectiveV3}，此处修改不生效。`
+            : "控制回合收尾标记；关闭后残缺续走同步停用。",
           disabled: allOff || envV3,
         }],
       },
@@ -214,15 +214,15 @@ function deriveGroups(value) {
         key: "fallback",
         title: "残缺续走",
         tag: v3Off ? "依赖 TURN_END 协议" : null,
-        desc: v3Off ? "依赖 TURN_END 协议：协议为 off 时残缺续走不注入。" : null,
+        desc: v3Off ? "协议关闭时不注入。" : null,
         controls: [
           {
             field: "fallbackContinue",
             kind: "switch",
             value: fallbackOn,
-            label: "启用残缺续走",
+            label: "启用续走",
             tag: null,
-            desc: "模型未发起工具调用也未正常收尾时，自动注入一次 turn_continue 恢复调用。关闭后立即注销该工具。",
+            desc: "模型未正常收尾时自动注入 turn_continue，关闭后立即注销。",
             disabled: allOff || v3Off,
           },
           {
@@ -231,9 +231,9 @@ function deriveGroups(value) {
             min: 1,
             unit: "次",
             value: pick(value && value.fallbackMaxPerTurn, 3),
-            label: "每回合注入上限",
+            label: "每回合上限",
             tag: null,
-            desc: "单个回合内最多注入的恢复次数，超过后以错误结束并交由操作者处理。",
+            desc: "单回合最多注入次数，超限后报错并交由人工处理。",
             disabled: allOff || v3Off || !fallbackOn,
           },
         ],
@@ -242,7 +242,7 @@ function deriveGroups(value) {
         key: "replay",
         title: "同签名重放",
         tag: null,
-        desc: "触发次数只约束链式重放；排除名单同时约束链式重放、读类窗口回放与副作用折叠；三者全部设为 off 时同签名重复调用全部真实执行。",
+        desc: "触发次数仅作用于链式重放，排除名单作用于三项策略；全关时重复调用均真实执行。",
         controls: [
           {
             field: "replayMode",
@@ -251,7 +251,7 @@ function deriveGroups(value) {
             value: replayMode,
             label: "链式重放",
             tag: null,
-            desc: "连续发起参数完全相同的调用达到触发次数后，直接返回缓存结果而不重复执行。",
+            desc: "连续相同调用达到触发次数后，直接返回缓存结果。",
             disabled: allOff,
           },
           {
@@ -260,9 +260,9 @@ function deriveGroups(value) {
             min: 2,
             unit: "次",
             value: pick(value && value.replayAfter, 2),
-            label: "链式触发次数",
+            label: "触发次数",
             tag: null,
-            desc: "仅约束链式重放，连续相同调用达到该次数时开始回放缓存（整数 ≥ 2）。",
+            desc: "连续相同调用达到此次数时开始回放，最小 2 次。",
             disabled: allOff || replayMode === "off",
           },
           {
@@ -272,7 +272,7 @@ function deriveGroups(value) {
             value: pick(value && value.readReplayMode, "replay"),
             label: "读类窗口回放",
             tag: null,
-            desc: "同一时间窗口内跨步骤的重复读取（如 A-B-A）。不受触发次数影响。",
+            desc: "同一窗口内跨步骤重复读取，如 A-B-A；不受触发次数影响。",
             disabled: allOff,
           },
           {
@@ -282,7 +282,7 @@ function deriveGroups(value) {
             value: pick(value && value.sideEffectPolicy, "fold"),
             label: "副作用折叠",
             tag: null,
-            desc: "同一回合内重复的命令、写文件或任务派发只执行首次。不受触发次数影响。",
+            desc: "同回合内重复的命令、写文件或派发只执行首次；不受触发次数影响。",
             disabled: allOff,
           },
           {
@@ -292,7 +292,7 @@ function deriveGroups(value) {
             current: pick(value && value.replayExclude, []),
             label: "排除名单",
             tag: null,
-            desc: "名单内的工具跳过重放与折叠，每次都真实执行（每行一个工具名，失焦自动保存）。",
+            desc: "名单内工具跳过重放与折叠；每行一个，失焦自动保存。",
             disabled: allOff,
           },
         ],
@@ -309,7 +309,7 @@ function deriveGroups(value) {
           value: pick(value && value.receiptCheck, "annotate"),
           label: "遥测模式",
           tag: null,
-          desc: "检测已结算但模型未收到的工具结果，仅写入操作者日志，不向模型上下文写入内容。",
+          desc: "记录已结算但模型未收到的工具结果，不写入模型上下文。",
           disabled: allOff,
         }],
       },
@@ -323,9 +323,9 @@ function deriveGroups(value) {
             field: "declarationLint",
             kind: "switch",
             value: lintOn,
-            label: "启用宣告尾检查",
+            label: "启用检查",
             tag: null,
-            desc: "检查模型宣告将要执行操作却未发起工具调用的收尾，并注入一次性约束提示。",
+            desc: "模型声称将操作却未调用工具时，注入一次性提醒。",
             disabled: allOff,
           },
           {
@@ -335,8 +335,8 @@ function deriveGroups(value) {
             label: "自动提醒",
             tag: !allOff && !v3Off ? "暂不生效" : null,
             desc: !allOff && !v3Off
-              ? "TURN_END 非 off 时自动提醒被主逻辑停用（协议自身接管收尾提醒），此开关暂不生效。"
-              : "检出宣告未执行时限频续写 steer 提醒；关闭宣告尾检查后同样不触发。",
+              ? "TURN_END 开启时由协议接管收尾，此项暂不生效。"
+              : "检出宣告未执行时限频发送提醒；关闭检查后同步停用。",
             disabled: allOff || !v3Off || !lintOn,
           },
         ],
@@ -351,24 +351,24 @@ function deriveGroups(value) {
 
 const STYLE_ID = "tlg-settings-style";
 const CSS = [
-  ".tlg-settings{display:flex;flex-direction:column;max-width:720px;padding:6px 0 8px;font-family:inherit;font-size:14px;line-height:22px;color:var(--dsw-alias-label-primary)}",
+  ".tlg-settings{display:flex;flex-direction:column;max-width:760px;padding:8px 0;font-family:inherit;font-size:14px;line-height:22px;color:var(--dsw-alias-label-primary)}",
   ".tlg-settings .tlg-banner{margin:0 0 18px;padding:10px 14px;border:0.5px solid color-mix(in srgb,var(--dsw-alias-state-warn-primary) 40%,transparent);border-radius:var(--dsw-radius-md);background:var(--dsw-alias-state-warn-tertiary);font-size:12.5px;line-height:19px;color:var(--dsw-alias-state-warn-primary)}",
   ".tlg-settings .tlg-section{display:flex;flex-direction:column}",
-  ".tlg-settings .tlg-section + .tlg-section{margin-top:26px}",
+  ".tlg-settings .tlg-section + .tlg-section{margin-top:28px}",
   ".tlg-settings .tlg-section-head{display:flex;align-items:center;gap:10px;padding-bottom:8px;border-bottom:0.5px solid var(--dsw-alias-border-l2)}",
   ".tlg-settings .tlg-section-title{font-size:13px;line-height:18px;font-weight:600;color:var(--dsw-alias-label-secondary);letter-spacing:0.01em}",
   ".tlg-settings .tlg-section-desc{margin:10px 0 2px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}",
-  ".tlg-settings .tlg-row{display:flex;align-items:center;justify-content:space-between;gap:24px;padding:14px 0;border-bottom:0.5px solid var(--dsw-alias-border-l2)}",
+  ".tlg-settings .tlg-row{display:flex;align-items:center;justify-content:space-between;gap:24px;padding:16px 0;border-bottom:0.5px solid var(--dsw-alias-border-l2)}",
   ".tlg-settings .tlg-row.is-stack{flex-direction:column;align-items:stretch;gap:10px}",
   ".tlg-settings .tlg-row.is-disabled .tlg-control-wrap{opacity:0.45}",
   ".tlg-settings .tlg-text{display:flex;flex-direction:column;flex:1 1 auto;min-width:0}",
   ".tlg-settings .tlg-label-line{display:flex;align-items:center;gap:8px;flex-wrap:wrap}",
   ".tlg-settings .tlg-label{font-size:14px;line-height:20px;font-weight:500;color:var(--dsw-alias-label-primary)}",
   ".tlg-settings .tlg-tag{display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;font-size:11px;line-height:16px;color:var(--dsw-alias-label-secondary);background:var(--dsw-alias-bg-layer-2);border:0.5px solid var(--dsw-alias-border-l2)}",
-  ".tlg-settings .tlg-desc{margin-top:3px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary)}",
+  ".tlg-settings .tlg-desc{margin-top:4px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary)}",
   ".tlg-settings .tlg-control-wrap{flex:none;display:flex;align-items:center;gap:8px}",
   ".tlg-settings .tlg-row.is-stack .tlg-control-wrap{width:100%;display:block}",
-  ".tlg-settings .tlg-field-err{margin-top:4px;font-size:11.5px;line-height:16px;color:var(--dsw-alias-state-error-primary);text-align:right}",
+  ".tlg-settings .tlg-field-err{margin-top:4px;font-size:12px;line-height:16px;color:var(--dsw-alias-state-error-primary);text-align:right}",
   ".tlg-settings .tlg-switch{position:relative;flex:none;display:inline-flex;align-items:center;width:36px;height:20px;padding:2px;border:0;border-radius:999px;background:var(--dsw-alias-border-l3);cursor:pointer;transition:background 140ms ease}",
   ".tlg-settings .tlg-switch[aria-checked='true']{background:var(--dsw-alias-link)}",
   ".tlg-settings .tlg-switch::after{content:'';width:16px;height:16px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,0.22);transition:transform 140ms ease}",
@@ -376,7 +376,7 @@ const CSS = [
   ".tlg-settings .tlg-switch:disabled{cursor:not-allowed}",
   ".tlg-settings .tlg-pick{position:relative;display:inline-flex;align-items:center}",
   ".tlg-settings .tlg-pick::after{content:'\\25BE';position:absolute;right:9px;top:50%;transform:translateY(-50%);font-size:9px;line-height:1;color:var(--dsw-alias-label-tertiary);pointer-events:none}",
-  ".tlg-settings .tlg-select{appearance:none;-webkit-appearance:none;min-width:156px;height:30px;padding:0 26px 0 10px;border-radius:var(--dsw-radius-xs);border:0.5px solid var(--dsw-alias-border-l3);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;font-size:12.5px;cursor:pointer;outline:none}",
+  ".tlg-settings .tlg-select{appearance:none;-webkit-appearance:none;min-width:128px;height:30px;padding:0 26px 0 10px;border-radius:var(--dsw-radius-xs);border:0.5px solid var(--dsw-alias-border-l3);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;font-size:12.5px;cursor:pointer;outline:none}",
   ".tlg-settings .tlg-select:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}",
   ".tlg-settings .tlg-select:focus-visible{border-color:var(--dsw-alias-link)}",
   ".tlg-settings .tlg-select:disabled{cursor:not-allowed}",
@@ -468,7 +468,7 @@ function NumberControl(props) {
     value: draft,
     "aria-label": props.label,
     "aria-invalid": invalid ? "true" : undefined,
-    title: invalid ? `请输入整数 ≥ ${props.min}` : undefined,
+    title: invalid ? `请输入不小于 ${props.min} 的整数` : undefined,
     disabled,
     onChange: (event) => setDraft(event.target.value),
     onBlur: commit,
@@ -498,7 +498,7 @@ function NumberControl(props) {
   if (!invalid) return wrap;
   return react.createElement("div", null,
     wrap,
-    react.createElement("div", { className: "tlg-field-err" }, `请输入整数 ≥ ${props.min}`));
+    react.createElement("div", { className: "tlg-field-err" }, `请输入不小于 ${props.min} 的整数`));
 }
 
 function TextListControl(props) {
@@ -585,12 +585,12 @@ function SettingsSection(props) {
 
   if (binds === null || snapshot === null || snapshot.status === "loading") {
     return react.createElement("div", { className: "tlg-settings" },
-      react.createElement("p", { className: "tlg-note" }, "正在读取工具护栏的当前配置…"));
+      react.createElement("p", { className: "tlg-note" }, "正在读取配置…"));
   }
   if (snapshot.status === "unavailable") {
     return react.createElement("div", { className: "tlg-settings" },
       react.createElement("p", { className: "tlg-note" },
-        "当前连接的 DSH 没有把 tool-ledger-guard 作为可配置条目暴露给设置服务；请确认插件已安装、已启用且重装后重启过一次。"));
+        "当前 DSH 未暴露工具护栏配置，请确认插件已安装并在重装后重启过。"));
   }
 
   const model = deriveGroups(snapshot.value);
@@ -641,12 +641,12 @@ function SettingsSection(props) {
 
   if (refused) {
     children.push(react.createElement("p", { key: "refused", className: "tlg-error", role: "alert" },
-      "未保存：设置服务拒绝了这次修改（值未通过校验或版本冲突），页面已回到宿主的当前值。"));
+      "保存失败：设置服务拒绝了此次修改，已恢复为当前值。"));
   }
 
   children.push(react.createElement("div", { key: "footer", className: "tlg-footer" },
     react.createElement("p", { key: "note", className: "tlg-note" },
-      "改动保存到当前 profile 的插件配置并立即生效（volatile 热更新，无需重启）；TLG_V3 / TLG_DISABLE 为启动级环境变量，优先于此页。"),
+      "改动立即生效；TLG_V3 与 TLG_DISABLE 环境变量优先于此页。"),
     react.createElement("button", {
       key: "reset",
       type: "button",
