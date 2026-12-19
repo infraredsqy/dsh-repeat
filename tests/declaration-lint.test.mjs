@@ -221,11 +221,18 @@ ok('B3d non-string input', !isDeclarationTail(null))
 {
   const handlers = new Map()
   const fakeCtx = { on: (event, handler) => handlers.set(event, handler), logger: { info: () => {}, warn: () => {} } }
-  // v3 seam 8 owns its own agent/turn-stopping listener while v3 is non-off;
-  // seam 6+7 removal is asserted with v3 off so the G switches are isolated.
+  // v3.6.0 — the G switches gate their seams LIVE: the turn-stopping seam
+  // stays mounted and goes silent while the switch (or the protocol) is off,
+  // so flipping the page switch on works without a remount. observe=false at
+  // boot still leaves the assistant-stream observer unmounted (boot config,
+  // not a settings switch).
   apply(fakeCtx, { observe: false, declarationLint: false, v3Mode: 'off' })
-  ok('F5 switches remove seams 6+7',
-    handlers.get('agent/assistant-stream') === undefined && handlers.get('agent/turn-stopping') === undefined)
+  const offStopping = handlers.get('agent/turn-stopping')
+  ok('F5 observe=false leaves no observer seam; the turn-stopping seam stays mounted (live-gated)',
+    handlers.get('agent/assistant-stream') === undefined && typeof offStopping === 'function')
+  let steered = false
+  offStopping({ agent: { id: 'a10', steer: () => { steered = true } }, turn: 1, signal: new AbortController().signal })
+  ok('F5b switches off: the mounted seam is a silent no-op (no steer, no throw)', steered === false)
   const preStepOff = handlers.get('agent/pre-step')
   const userMsg = (text) => ({ role: 'user', id: `u-${text.length}`, content: [{ type: 'text', text }] })
   const decision = await preStepOff(

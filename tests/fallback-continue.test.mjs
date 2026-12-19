@@ -44,6 +44,13 @@
  *      cannot pull the recovery tool into any tool-name-filtered guard —
  *      consecutive incomplete steps each run the REAL body and return the
  *      fixed protocol text without any replay prefix.
+ *
+ * v3.6.0 — the premises are LIVE: the recovery tool's registration follows
+ * the runtime switch state (dynamic assembly — off unregisters it, on
+ * re-registers it without a remount; pinned in tests/settings.test.mjs S3/
+ * S3b), so the injection wrapper mounts unconditionally and disengaged it is
+ * a byte-identical passthrough. This file pins the OFF-state invariants and
+ * the structural-failure degradation.
  */
 
 import {
@@ -478,9 +485,16 @@ section('F7: v3 stripper wraps the fallback wrapper; both behaviors intact')
 section('F8: feature switch and synthesis purity')
 {
   const ctx = guardCtx({ fallbackContinue: false })
-  check('fallbackContinue=false: no recovery tool registered, no wrapper listener',
+  check('fallbackContinue=false at boot: no recovery tool registered (declarations clean); the wrapper is mounted but the boot line names the inactive state',
     ctx.tools.registered.some(def => def.name === RECOVERY_TOOL_NAME) === false
-    && (ctx.listeners.get('llm/stream') ?? []).length === 1)
+    && (ctx.listeners.get('llm/stream') ?? []).length === 2
+    && ctx.logs.some(line => line.includes('recovery tool not registered') && line.includes('fallbackContinue=false')))
+  await recordStep(ctx, { turn: 1, step: 1 })
+  const switchOff = [text(0, 'incomplete while off'), stop()]
+  const offRun = await runFallback(ctx, loopRequest(), switchOff)
+  check('switch off: the wrapper passes the incomplete stream through byte-identical (no injection)',
+    offRun.error === undefined && offRun.out.length === switchOff.length
+    && offRun.out.every((chunk, at) => JSON.stringify(chunk) === JSON.stringify(switchOff[at])))
 
   const callId = 'tlg-continue-3-2-1'
   const chunks = synthesizeRecoveryCall({ blockIndex: 4, callId, correctiveFinish: true, replayState: { response: { id: 'r1' } } })
@@ -646,10 +660,10 @@ section('F11: v3 off — no continuation at all, no residual marker on a normal 
 {
   const ctx = stubCtx() // no systemPrompt service; v3 off does not even try it
   guard.apply(ctx, { v3Mode: 'off' })
-  check('v3 off: no recovery tool registered, only the marker stripper listens on llm/stream, no v3 steer seam',
+  check('v3 off at boot: no recovery tool registered; stripper + inert fallback wrapper on llm/stream; both turn-stopping seams mounted (live-gated)',
     ctx.tools.registered.some(def => def.name === RECOVERY_TOOL_NAME) === false
-    && (ctx.listeners.get('llm/stream') ?? []).length === 1
-    && (ctx.listeners.get('agent/turn-stopping') ?? []).length === 1) // the declaration lint only
+    && (ctx.listeners.get('llm/stream') ?? []).length === 2
+    && (ctx.listeners.get('agent/turn-stopping') ?? []).length === 2) // declaration lint + v3 compliance seam
   check('v3 off: exactly one operator log names the unmet premise (v3Mode=off)',
     ctx.logs.filter(line => line.includes('fallback continuation disabled') && line.includes('v3Mode=off')).length === 1)
   // A normal no-tool stop through the ONLY listener (the stripper): the
@@ -672,9 +686,9 @@ section('F12: section or stripper registration failure — continuation not enab
   // (a) the section service is unavailable (stubCtx carries no systemPrompt)
   const noSp = stubCtx()
   guard.apply(noSp, {})
-  check('section unavailable: no recovery tool, stripper still installed, one premise log',
+  check('section unavailable: no recovery tool, stripper + wrapper still installed, one premise log',
     noSp.tools.registered.some(def => def.name === RECOVERY_TOOL_NAME) === false
-    && (noSp.listeners.get('llm/stream') ?? []).length === 1
+    && (noSp.listeners.get('llm/stream') ?? []).length === 2
     && noSp.logs.some(line => line.includes('fallback continuation disabled') && line.includes('section=unavailable')))
 
   // (b) the llm/stream install itself fails (waterfall registration throws)

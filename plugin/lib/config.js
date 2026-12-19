@@ -131,7 +131,10 @@ export const Config = z.object({
    * NOT required — the A-B-A shape included); 'annotate' executes fresh but
    * stamps a read-repeat warning; 'off' disables the window path entirely
    * (consecutive-chain P1a semantics remain untouched by this switch).
+   * v3.6.0 — settings-page switch (volatile): the seam reads it LIVE, so
+   * off ⇔ replay/annotate flips apply to the next request without a remount.
    */
+  readReplayMode: z.string().default('replay').volatile(),
   /**
    * Feature F (v2.2.0) — side-effect window fold. A same-signature call on a
    * side-effect tool (sideEffectTools + shell + fs mutators) whose FIRST
@@ -140,9 +143,11 @@ export const Config = z.object({
    * re-execution — the amplifier-duplicate shape (one model intent, N
    * arrivals in one round) executes exactly once. 'fold' stamps a
    * model-visible "already ran" banner onto the first outcome; 'off'
-   * records only.
+   * records only. v3.6.0 — settings-page switch (volatile): the seam reads
+   * it LIVE (and only for tools that pass the include/exclude filters), so
+   * off ⇔ fold flips apply to the next request without a remount.
    */
-  sideEffectPolicy: z.string().default('fold'),
+  sideEffectPolicy: z.string().default('fold').volatile(),
   /**
    * Tool-name wildcards treated as side-effect tools beyond shell + fs
    * mutators: spawn/send/schedule/task-board mutations where one execution
@@ -160,8 +165,10 @@ export const Config = z.object({
    * 20261217). observe: component A — the agent/assistant-stream five-silence
    * classifier; per-attempt records append to
    * ~/.dsh/logs/tool-ledger-guard-stream.log (JSONL) and feed the lint.
+   * v3.6.0 — NOT a settings form field (volatile projection revoked): it is
+   * boot/patch-row configuration only; the page never showed it as a control.
    */
-  observe: z.boolean().default(true).volatile(),
+  observe: z.boolean().default(true),
   /**
    * Feature G (v2.2.1) — declaration-tail lint. true: component B checks the
    * closing turn for a declared action with zero tool calls (agent/
@@ -212,7 +219,6 @@ export const Config = z.object({
   envLockDisable: z.boolean().default(false).volatile(),
   /** v3.0.0 — steer bound per turn before the marker protocol stands down. */
   v3MaxSteers: z.number().default(3),
-  readReplayMode: z.string().default('replay'),
   /** Wildcard tool-name patterns eligible for the read-class window path. */
   readReplayTools: z.array(z.string()).default(['read', 'grep', 'glob']),
   /** Window (ms) counted from a read call's ORIGINAL settlement inside which the window path may replay it. */
@@ -285,15 +291,19 @@ export const Config = z.object({
    * synthesized `turn_continue` call appended to its output stream, DSH
    * executes it, and the fixed protocol result steers the next attempt.
    * Per-turn injection budget: fallbackMaxPerTurn; exhausted ⇒ the next
-   * incomplete step ends the turn with a DSH-visible error. false disables
-   * the feature entirely: the recovery tool is NOT registered and no
-   * synthetic call is injected (no "registered but inert" middle state).
-   * The feature also requires the TURN_END protocol to be fully in force —
-   * v3Mode non-off, the protocol section registered, and the marker
-   * stripper installed; any unmet premise disables it with one operator
-   * log line, so a protocol-less healthy stop is never judged incomplete.
-   * Per-session state lives in a bounded table (512 sessions, LRU eviction;
-   * a new turn resets that session's budget immediately).
+   * incomplete step ends the turn with a DSH-visible error.
+   * v3.6.0 — BIDIRECTIONALLY hot (settings-page switch): the recovery tool's
+   * registration follows the LIVE switch and TURN_END premises — switching
+   * off removes the tool from the request declarations and stops recording
+   * and injection on the next request; switching it (and the protocol) back
+   * on re-registers the tool without a remount, even when the feature was
+   * off at boot. No "registered but inert" middle state: off means no
+   * declarations entry and no injected call. Env TLG_V3 / TLG_DISABLE stay
+   * boot-level overrides. The feature also requires the TURN_END protocol
+   * machinery (protocol section registered, marker stripper installed);
+   * a broken premise degrades with one honest operator log line, never a
+   * false "on". Per-session state lives in a bounded table (512 sessions,
+   * LRU eviction; a new turn resets that session's budget immediately).
    */
   fallbackContinue: z.boolean().default(true).volatile(),
   /** v3.3.0 — fallback injections allowed per turn before the error terminal. */

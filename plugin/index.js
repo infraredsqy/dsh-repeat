@@ -100,6 +100,16 @@
  * the seams — a saved switch applies to the next request/turn with no
  * restart. The boot snapshot stays the fail-loud validation floor.
  *
+ * v3.6.0 makes the switches fully BIDIRECTIONAL: the same-signature family
+ * on the page now covers the whole guard (chain replay, read-class window
+ * replay, side-effect fold + the shared exclusion list, each mode hot), the
+ * TURN_END protocol section carries dynamic text (off renders nothing, a
+ * page flip teaches the marker from the next request), and the recovery
+ * tool's registration follows the live v3Mode/fallbackContinue state —
+ * switched off it leaves the request declarations entirely; switched back
+ * on it re-registers without a remount. Env TLG_V3 / TLG_DISABLE remain
+ * boot-level overrides.
+ *
  * @module @local/tool-ledger-guard
  */
 
@@ -308,8 +318,11 @@ export function apply(ctx, config) {
   const cardLabelMapSimilarity = Number(cfg.cardLabelMapSimilarity ?? 0.2)
   const staleWriteHint = String(cfg.staleWriteHint ?? 'annotate')
   const staleWriteWindowMs = Number(cfg.staleWriteWindowMs ?? 600000)
-  const readReplayMode = String(cfg.readReplayMode ?? 'replay')
-  const sideEffectPolicy = String(cfg.sideEffectPolicy ?? 'fold')
+  // v3.6.0 — both read through readLive: they are volatile settings-page
+  // fields now, and the boot snapshot must resolve the reference, not
+  // stringify it (the fail-loud validation below still guards the value).
+  const readReplayMode = String(readLive(cfg.readReplayMode, 'replay'))
+  const sideEffectPolicy = String(readLive(cfg.sideEffectPolicy, 'fold'))
   const sideEffectTools = StringArray(cfg.sideEffectTools, ['subagent', 'subagent_fork', 'send_message', 'schedule_create', 'schedule_edit', 'team_task_create', 'team_task_update', 'team_task_delete'])
   const sideEffectFoldWindowMs = Number(cfg.sideEffectFoldWindowMs ?? 600000)
   const readReplayTools = StringArray(cfg.readReplayTools, ['read', 'grep', 'glob'])
@@ -528,6 +541,12 @@ export function apply(ctx, config) {
   const liveFallbackContinue = boolReader(cfg.fallbackContinue, fallbackContinue)
   const liveFallbackMaxPerTurn = intReader(cfg.fallbackMaxPerTurn, fallbackMaxPerTurn, 1, 'fallbackMaxPerTurn')
   const liveReplayAfter = intReader(cfg.replayAfter, replayAfter, 2, 'replayAfter')
+  // v3.6.0 — the whole same-signature family reads live: the read-class
+  // window mode and the side-effect fold mode join replayMode/replayAfter/
+  // replayExclude as settings-page switches (volatile), each honored on the
+  // next request without a remount.
+  const liveReadReplayMode = enumReader(cfg.readReplayMode, readReplayMode, ['off', 'annotate', 'replay'], 'readReplayMode')
+  const liveSideEffectPolicy = enumReader(cfg.sideEffectPolicy, sideEffectPolicy, ['off', 'fold'], 'sideEffectPolicy')
   // The recovery tool's runtime premises: boot registration decides whether
   // the machinery exists at all; these gates decide whether it engages NOW
   // (TURN_END off and/or the switch off ⇒ no recording, no injection).
@@ -548,18 +567,31 @@ export function apply(ctx, config) {
     return excludeCompiled
   }
   // Operator evidence for settings-driven hot updates (one line per commit).
+  // v3.6.0 — a commit that touches v3Mode / fallbackContinue also re-runs the
+  // fallback continuation's dynamic assembly (seam 9): the recovery tool's
+  // registration follows the live switch state, so a settings edit moves the
+  // tool in/out of the request declarations without a remount.
   ctx.on('loader/volatile-update', (paths) => {
     log('info', `volatile config updated: ${Array.isArray(paths) ? paths.map(path => path.join('.')).join(', ') : String(paths)}`)
+    const names = Array.isArray(paths)
+      ? paths.map(path => Array.isArray(path) ? path[path.length - 1] : String(path))
+      : [String(paths)]
+    if (names.includes('v3Mode') || names.includes('fallbackContinue')) {
+      ensureFallbackAssembly('volatile-update')
+    }
   })
 
-  // v3.4.0 — the recovery tool's registration moved below the TURN_END
+  // v3.4.0 — the recovery tool's registration lives below the TURN_END
   // protocol premises (seam 8/9): the fallback continuation is an extension
   // of that protocol, so ANY unmet premise (mode off / section registration
-  // failed / stripper install failed / switch off) must leave NO recovery
-  // tool registered and NO wrapper listening — no half-open state that
+  // failed / stripper or wrapper install failed / switch off) must leave NO
+  // recovery tool registered and NO injection — no half-open state that
   // could judge a healthy, protocol-less stop as incomplete.
-  // `fallbackEnabled` is finalized down there and read by the pre-step seam
-  // at runtime.
+  // v3.6.0 — the registration is DYNAMIC: `fallbackEnabled` flips both ways
+  // at runtime (ensureFallbackAssembly at boot and on every volatile update
+  // touching v3Mode / fallbackContinue) and gates the pre-step recording and
+  // the llm/stream wrapper, so the model-visible declaration surface always
+  // matches the live switch state.
   let fallbackEnabled = false
 
   // v3.4.0 — the recovery tool is hard-excluded from tracking IN ADDITION to
@@ -892,7 +924,8 @@ export function apply(ctx, config) {
     // same-completion re-delivery) is UNAFFECTED — no time-point risk there.
     const settledAtMs = entry !== undefined ? Date.parse(entry.firstAtIso) : Number.NaN
     const interjectedAtMs = state.interjections.get(exec.agent)
-    const readWindowEligible = readReplayMode !== 'off'
+    // v3.6.0 — the window mode reads live (settings-page switch).
+    const readWindowEligible = liveReadReplayMode() !== 'off'
       && matchAny(readReplayPatterns, exec.name)
       && !SHELL_TOOLS.has(exec.name)
       && !isFingerprintTool(exec.name)
@@ -918,7 +951,12 @@ export function apply(ctx, config) {
     // even when the P1a chain was broken by interleaved calls (the
     // amplifier-duplicate shape). Error settlements never fold; the
     // interjection gate keeps a repeat after fresh user input as intent.
-    const sideEffectFold = sideEffectPolicy === 'fold'
+    // v3.6.0 — the fold mode reads live (settings-page switch), and the fold
+    // path honors the include/exclude filters like the chain and window
+    // paths: an excluded tool is never intercepted by ANY same-signature
+    // path (the settings page's 排除名单 controls the whole family).
+    const sideEffectFold = liveSideEffectPolicy() === 'fold'
+      && tracked(exec.name)
       && matchAny(sideEffectPatterns, exec.name)
       && entry !== undefined
       && !entry.isError
@@ -926,7 +964,7 @@ export function apply(ctx, config) {
       && Date.now() - settledAtMs <= sideEffectFoldWindowMs
       && (interjectedAtMs === undefined || settledAtMs > interjectedAtMs)
     const canReplay = chainReplay
-      || (readWindowEligible && readReplayMode === 'replay')
+      || (readWindowEligible && liveReadReplayMode() === 'replay')
       || sideEffectFold
     if (sideEffectFold && !chainReplay) state.sideEffectFolded.add(exec)
 
@@ -934,7 +972,7 @@ export function apply(ctx, config) {
       // annotate mode: run fresh, stamp the read-repeat warning post-execute.
       state.annotateReadReplay.set(exec, { settledAtMs, callId: entry.firstCallId })
     }
-    if (readReplayMode === 'replay' && !chainReplay && !canReplay
+    if (liveReadReplayMode() === 'replay' && !chainReplay && !canReplay
       && entry !== undefined && !entry.isError
       && matchAny(readReplayPatterns, exec.name)
       && !SHELL_TOOLS.has(exec.name) && !isFingerprintTool(exec.name)
@@ -1426,7 +1464,10 @@ export function apply(ctx, config) {
   // runs another step, so the reminder AUTO-CONTINUES the turn. Rate-limited
   // per agent; autoNudge=false keeps the lint observe-only; environments
   // without agent.steer degrade to log-only.
-  if (declarationLintEnabled) {
+  // v3.6.0 — the lint seam is mounted ALWAYS and gates on the live switch
+  // inside: a boot with declarationLint=false no longer means the seam is
+  // missing when the settings page turns it on (bidirectional hot switches).
+  {
     ctx.on('agent/turn-stopping', ({ agent, turn, signal }) => {
       if (signal?.aborted === true) return
       if (!liveDeclarationLint()) return // v3.5.0: switched off from the settings page
@@ -1476,61 +1517,72 @@ export function apply(ctx, config) {
   let v3StripperReady = false
   const v3StreamRecords = new Map() // sessionId -> { hadMarker, hadToolCall, at }
   const v3SteerCounts = new Map() // "sessionId@turn" -> steers issued
-  if (v3Mode !== 'off') {
-    try {
-      // Optional access can be unreachable from a plugin fiber's scope; the
-      // bundle patch declares inject:['systemPrompt'] so ctx.systemPrompt
-      // resolves through the declared hard dependency.
-      const sp = ctx.systemPrompt ?? ctx.get?.('systemPrompt')
-      if (sp && typeof sp.section === 'function') {
-        sp.section({ name: V3_SECTION_NAME, order: V3_SECTION_ORDER, text: V3_SECTION_TEXT, interpolate: false })
-        v3SectionReady = true
-        log('info', `v3: TURN_END protocol section registered (order=${V3_SECTION_ORDER}, mode=${v3Mode})`)
-      } else {
-        log('warn', 'v3: systemPrompt service unavailable — protocol section not registered')
-      }
-    } catch (error) {
-      log('warn', `v3: section registration suppressed: ${error instanceof Error ? error.message : String(error)}`)
+  // v3.6.0 — the protocol section registers ONCE (whenever the service
+  // exists, whatever the boot mode) with DYNAMIC text: DSH resolves
+  // section text per assembly and drops empty sections from the rendered
+  // prompt, so `off` renders nothing and a page flip to shadow/active
+  // teaches the marker from the very next request — no remount, and `off`
+  // leaves no residual agreement paragraph. The compliance seam below is
+  // likewise mounted ALWAYS and gates on the live mode inside, so a boot
+  // with v3Mode=off is not a permanently missing seam.
+  try {
+    // Optional access can be unreachable from a plugin fiber's scope; the
+    // bundle patch declares inject:['systemPrompt'] so ctx.systemPrompt
+    // resolves through the declared hard dependency.
+    const sp = ctx.systemPrompt ?? ctx.get?.('systemPrompt')
+    if (sp && typeof sp.section === 'function') {
+      sp.section({
+        name: V3_SECTION_NAME,
+        order: V3_SECTION_ORDER,
+        text: () => (liveV3Mode() === 'off' ? '' : V3_SECTION_TEXT),
+        interpolate: false,
+      })
+      v3SectionReady = true
+      log('info', `v3: TURN_END protocol section registered (order=${V3_SECTION_ORDER}, text reads the live mode; off renders nothing)`)
+    } else {
+      log('warn', 'v3: systemPrompt service unavailable — protocol section not registered')
     }
-    ctx.on('agent/turn-stopping', ({ agent, turn, signal }) => {
-      if (signal?.aborted === true) return
-      try {
-        // v3.5.0 — the mode reads live: switching off from the settings page
-        // stops compliance logging and steering on the next turn boundary.
-        const mode = liveV3Mode()
-        if (mode === 'off') return
-        const sid = agent?.session?.id ? String(agent.session.id) : null
-        const record = sid ? v3StreamRecords.get(sid) : undefined
-        if (!record) return // no wrapped final stream observed; nothing to judge
-        if (record.hadMarker) {
-          log('info', `v3: marker-compliant stop (turn=${turn})`)
-          return
-        }
-        if (record.hadToolCall) return // plans to continue; not a stop candidate
-        const tag = agentTag(agent)
-        if (mode === 'shadow') {
-          log('info', `v3 shadow: clean stop WITHOUT marker (turn=${turn}; agent=${tag}) — compliance miss recorded`)
-          return
-        }
-        const key = `${sid}@${turn}`
-        const steered = v3SteerCounts.get(key) ?? 0
-        if (steered >= v3MaxSteers) {
-          log('warn', `v3: clean stop without marker, steer bound reached (${steered}/${v3MaxSteers}, turn=${turn}) — standing down`)
-          return
-        }
-        if (typeof agent?.steer !== 'function') {
-          log('warn', `v3: agent.steer unavailable (turn=${turn}) — observe-only`)
-          return
-        }
-        if (v3SteerCounts.size > 512) v3SteerCounts.clear()
-        v3SteerCounts.set(key, steered + 1)
-        agent.steer(buildTurnEndNudgeMessage(steered + 1, v3MaxSteers))
-        log('info', `v3: steered bounded continuation ${steered + 1}/${v3MaxSteers} (turn=${turn}; agent=${tag})`)
-      } catch (error) {
-        log('warn', `v3 marker steer suppressed: ${error instanceof Error ? error.message : String(error)}`)
-      }
-    })
+  } catch (error) {
+    log('warn', `v3: section registration suppressed: ${error instanceof Error ? error.message : String(error)}`)
   }
+  ctx.on('agent/turn-stopping', ({ agent, turn, signal }) => {
+    if (signal?.aborted === true) return
+    try {
+      // v3.5.0 — the mode reads live: switching off from the settings page
+      // stops compliance logging and steering on the next turn boundary.
+      const mode = liveV3Mode()
+      if (mode === 'off') return
+      const sid = agent?.session?.id ? String(agent.session.id) : null
+      const record = sid ? v3StreamRecords.get(sid) : undefined
+      if (!record) return // no wrapped final stream observed; nothing to judge
+      if (record.hadMarker) {
+        log('info', `v3: marker-compliant stop (turn=${turn})`)
+        return
+      }
+      if (record.hadToolCall) return // plans to continue; not a stop candidate
+      const tag = agentTag(agent)
+      if (mode === 'shadow') {
+        log('info', `v3 shadow: clean stop WITHOUT marker (turn=${turn}; agent=${tag}) — compliance miss recorded`)
+        return
+      }
+      const key = `${sid}@${turn}`
+      const steered = v3SteerCounts.get(key) ?? 0
+      if (steered >= v3MaxSteers) {
+        log('warn', `v3: clean stop without marker, steer bound reached (${steered}/${v3MaxSteers}, turn=${turn}) — standing down`)
+        return
+      }
+      if (typeof agent?.steer !== 'function') {
+        log('warn', `v3: agent.steer unavailable (turn=${turn}) — observe-only`)
+        return
+      }
+      if (v3SteerCounts.size > 512) v3SteerCounts.clear()
+      v3SteerCounts.set(key, steered + 1)
+      agent.steer(buildTurnEndNudgeMessage(steered + 1, v3MaxSteers))
+      log('info', `v3: steered bounded continuation ${steered + 1}/${v3MaxSteers} (turn=${turn}; agent=${tag})`)
+    } catch (error) {
+      log('warn', `v3 marker steer suppressed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  })
   try {
     // Waterfall around EVERY streaming model call (retry, replay, routing).
     // Loop-built requests arrive deep-frozen and read-only; we only wrap the
@@ -1572,30 +1624,64 @@ export function apply(ctx, config) {
   // one turn executes the tool body again and returns the same fixed
   // protocol text (the guard isolation in seams 1-3 keeps every
   // tool-name-filtered guard away from it).
-  const fallbackPremisesOk = v3Mode !== 'off' && v3SectionReady && v3StripperReady
-  if (!fallbackContinue) {
-    log('info', 'fallback continuation disabled by config (fallbackContinue=false) — no recovery tool registered, no synthetic injection')
-  } else if (!fallbackPremisesOk) {
-    log('warn', `fallback continuation disabled: TURN_END protocol premises unmet (v3Mode=${v3Mode}, section=${v3SectionReady ? 'registered' : 'unavailable'}, stripper=${v3StripperReady ? 'installed' : 'unavailable'}) — no recovery tool registered, no synthetic injection`)
-  }
-  if (fallbackContinue && fallbackPremisesOk) {
-    // Fail-soft: an unavailable tools service or a name conflict disables
-    // the fallback (injection is gated on the declaration anyway) — a loud
-    // operator warning instead of a broken harness boot.
-    try {
-      if (typeof ctx.tools?.register !== 'function') throw new Error('ctx.tools.register unavailable')
-      ctx.tools.register(buildRecoveryToolDefinition())
-      fallbackEnabled = true
-    } catch (error) {
-      log('warn', `fallback continuation disabled: recovery tool registration failed (${error instanceof Error ? error.message : String(error)})`)
+  // v3.6.0 — dynamic assembly: the recovery tool's registration follows the
+  // LIVE switch state (fallbackContinue × live v3Mode × structural
+  // premises). A boot with the feature or the protocol off no longer means
+  // the tool can never appear: a settings flip re-runs
+  // ensureFallbackAssembly (via the loader/volatile-update listener above)
+  // and the tool joins/leaves the request declarations without a remount.
+  // No half-open state either direction: off ⇒ no declarations entry, no
+  // recording, no injection; on + premises ⇒ the tool is declared and the
+  // injection channel is the wrapper below. The llm/stream wrapper mounts
+  // ALWAYS (after the stripper, so it stays the innermost wrapper) and
+  // gates on the live engagement — disengaged it is a byte-identical
+  // passthrough.
+  let fallbackToolDispose = undefined
+  let fallbackWrapperReady = true
+  /** Whether the injection machinery was installed at all (structural). */
+  const fallbackStructuralOk = () => v3SectionReady && v3StripperReady && fallbackWrapperReady
+  /**
+   * Align the recovery tool's registration with the live switch state.
+   * `trigger` names what moved ('boot' / 'volatile-update') for the
+   * operator log. Registration failure degrades loudly and honestly: one
+   * warn line, the tool stays absent, nothing pretends to run.
+   */
+  function ensureFallbackAssembly(trigger) {
+    const desired = liveFallbackContinue() && liveV3Mode() !== 'off' && fallbackStructuralOk()
+    if (desired && !fallbackEnabled) {
+      try {
+        if (typeof ctx.tools?.register !== 'function') throw new Error('ctx.tools.register unavailable')
+        fallbackToolDispose = ctx.tools.register(buildRecoveryToolDefinition())
+        fallbackEnabled = true
+        log('info', `fallback: recovery tool registered (${trigger}) — declarations carry ${RECOVERY_TOOL_NAME} from the next request`)
+      } catch (error) {
+        log('warn', `fallback continuation disabled: recovery tool registration failed (${error instanceof Error ? error.message : String(error)})`)
+      }
+    } else if (!desired && fallbackEnabled) {
+      try {
+        fallbackToolDispose?.()
+      } catch (error) {
+        // The dispose handle IS the registry splice: a throw means the tool
+        // may STILL sit in the registry. Keep the handle and `fallbackEnabled`
+        // =true so the switch state matches the declaration surface, and let
+        // the next ensureFallbackAssembly pass retry the disposal — tearing
+        // both down here would strand the stale tool with no self-heal (a
+        // later re-register would collide with the orphaned declaration).
+        log('warn', `fallback: recovery tool disposal failed (${error instanceof Error ? error.message : String(error)}) — handle kept, retrying on the next assembly pass; declaration surface may not match the switch state`)
+        return
+      }
+      fallbackToolDispose = undefined
+      fallbackEnabled = false
+      log('info', `fallback: recovery tool unregistered (${trigger}) — no declarations entry, no recording, no injection`)
     }
   }
-  if (fallbackEnabled) {
+  try {
     ctx.on('llm/stream', (options, next) => {
       // v3.5.0 — the engagement gates read live: TURN_END switched off and/or
       // the switch switched off stops recording AND injecting from the next
-      // stream on; the per-turn budget reads live too. Turning the switch ON
-      // again at runtime needs the boot registration (see the README note).
+      // stream on; the per-turn budget reads live too. v3.6.0 — turning the
+      // switch ON again at runtime works as well: the tool re-registers via
+      // the volatile-update listener and this wrapper re-engages live.
       if (!liveFallbackEngaged()) return next()
       return wrapStreamForFallback(next(), {
         state,
@@ -1607,9 +1693,32 @@ export function apply(ctx, config) {
         maxPerTurn: liveFallbackMaxPerTurn(),
       })
     })
+  } catch (error) {
+    fallbackWrapperReady = false
+    log('warn', `fallback: llm/stream wrapper install suppressed (${error instanceof Error ? error.message : String(error)}) — no injection channel`)
+  }
+  ensureFallbackAssembly('boot')
+  if (!fallbackEnabled) {
+    const reasons = [
+      ...(liveFallbackContinue() ? [] : ['fallbackContinue=false']),
+      ...(liveV3Mode() !== 'off' ? [] : ['v3Mode=off']),
+      ...(v3SectionReady ? [] : ['section=unavailable']),
+      ...(v3StripperReady ? [] : ['stripper=unavailable']),
+      ...(fallbackWrapperReady ? [] : ['wrapper=unavailable']),
+    ]
+    if (!fallbackStructuralOk()) {
+      log('warn', `fallback continuation disabled: TURN_END protocol premises unmet (${reasons.join(', ')}) — recovery tool not registered, no synthetic injection (needs remount/restart)`)
+    } else if (v3EnvLocked) {
+      const hint = v3Env === 'off'
+        ? 'TLG_V3=off is a startup-level lock: settings-page mode edits do not apply; unset TLG_V3 and restart DSH to assemble'
+        : `TLG_V3=${v3Env} is a startup-level lock: settings-page mode edits do not apply; switching the switch on re-registers it without a remount`
+      log('info', `fallback continuation inactive: recovery tool not registered (${reasons.join(', ')}) — ${hint}`)
+    } else {
+      log('info', `fallback continuation inactive: recovery tool not registered (${reasons.join(', ')}) — switching the switch/mode on re-registers it without a remount`)
+    }
   }
 
-  log('info', `active: replayAfter=${replayAfter} mode=${replayMode} reanchorAfter=${reanchorAfter} destructiveGuard=${destructiveGuard} cardAnswerReplay=${cardAnswerReplay}@${cardAnswerSimilarity} labelMap=${cardLabelMapping}@${cardLabelMapSimilarity} staleWriteHint=${staleWriteHint} readReplay=${readReplayMode}@${readReplayWindowMs} receiptCheck=${receiptCheck}(basis=full-visible-view; operator-side watch; in-context repair removed — v3.2.0 P0) createGuard=${createGuard}@${createGuardSimilarity}@${createGuardWindowMs}ms sideEffect=${sideEffectPolicy}@${sideEffectFoldWindowMs}ms declarationLint=${declarationLintEnabled} autoNudge=${autoNudgeEnabled} observe=${observeEnabled} v3=${v3Mode}@${v3MaxSteers} lintNudge=${lintAutoNudge} fallback=${fallbackEnabled}@${fallbackMaxPerTurn}/turn settings=on(volatile) envV3=${v3EnvLocked ? v3Env : 'unset'} envDisable=${process.env.TLG_DISABLE === '1'}`)
+  log('info', `active: replayAfter=${replayAfter} mode=${replayMode} reanchorAfter=${reanchorAfter} destructiveGuard=${destructiveGuard} cardAnswerReplay=${cardAnswerReplay}@${cardAnswerSimilarity} labelMap=${cardLabelMapping}@${cardLabelMapSimilarity} staleWriteHint=${staleWriteHint} readReplay=${readReplayMode}@${readReplayWindowMs} receiptCheck=${receiptCheck}(basis=full-visible-view; operator-side watch; in-context repair removed — v3.2.0 P0) createGuard=${createGuard}@${createGuardSimilarity}@${createGuardWindowMs}ms sideEffect=${sideEffectPolicy}@${sideEffectFoldWindowMs}ms declarationLint=${declarationLintEnabled} autoNudge=${autoNudgeEnabled} observe=${observeEnabled} v3=${v3Mode}@${v3MaxSteers} lintNudge=${lintAutoNudge} fallback=${fallbackEnabled}@${fallbackMaxPerTurn}/turn(dynamic-assembly) settings=on(volatile; same-signature family hot) envV3=${v3EnvLocked ? v3Env : 'unset'} envDisable=${process.env.TLG_DISABLE === '1'}`)
 }
 
 /**

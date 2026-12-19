@@ -21,7 +21,8 @@
  *
  * Run: node tests/settings.test.mjs   (exit 0 = all green)
  */
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join as pathJoin } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import vm from 'node:vm'
@@ -36,11 +37,14 @@ import {
   section,
   stubCtx,
   MiniPipeline,
+  makeTools,
   agent as testAgent,
   finalSummary,
 } from './regression/harness.mjs'
 import { runPreStep, makeFakeSession, fakeUserMessage, fakeAssistantMessage, fakeToolUseBlock, fakeToolResult } from './regression/fixtures.mjs'
 import { Config } from '../plugin/lib/config.js'
+import { RECOVERY_TOOL_NAME } from '../plugin/index.js'
+import { V3_SECTION_TEXT } from '../plugin/lib/turn-end.js'
 
 const HERE = fileURLToPath(new URL('.', import.meta.url))
 const PLUGIN = pathJoin(HERE, '..', 'plugin')
@@ -150,13 +154,15 @@ section('S1: volatile projection set (what the settings page may edit)')
   const projected = Object.keys(dict).filter(key => dict[key]?.meta?.volatile === true).sort()
   const expected = [
     'autoNudge', 'declarationLint', 'envLockDisable', 'envLockV3', 'envV3Mode',
-    'fallbackContinue', 'fallbackMaxPerTurn', 'observe', 'receiptCheck',
-    'replayAfter', 'replayExclude', 'replayMode', 'v3Mode',
+    'fallbackContinue', 'fallbackMaxPerTurn', 'readReplayMode', 'receiptCheck',
+    'replayAfter', 'replayExclude', 'replayMode', 'sideEffectPolicy', 'v3Mode',
   ].sort()
-  check('exactly the 10 exposed switches + 3 env-fact diagnostics are volatile', JSON.stringify(projected) === JSON.stringify(expected))
+  check('exactly the 11 exposed switches + 3 env-fact diagnostics are volatile', JSON.stringify(projected) === JSON.stringify(expected))
   check('non-exposed knobs stay ordinary config (no auto form fields)',
-    ['replayInclude', 'fingerprintTools', 'cardTools', 'reanchorAfter', 'v3MaxSteers', 'readReplayMode', 'sideEffectPolicy']
+    ['replayInclude', 'fingerprintTools', 'cardTools', 'reanchorAfter', 'v3MaxSteers']
       .every(key => dict[key]?.meta?.volatile !== true))
+  check('observe carries no settings form field (volatile projection revoked)',
+    dict.observe?.meta?.volatile !== true)
   check('env-fact diagnostics default inert (plain deployments see no hints)',
     dict.envLockV3.meta.default === false && dict.envLockDisable.meta.default === false
     && dict.envV3Mode?.meta?.default === '')
@@ -235,6 +241,9 @@ section('S3: fallback continue hot off (volatile refs, no remount)')
   check('switch flipped OFF in-process: the next incomplete step is NOT injected (stream byte-identical)',
     r2.error === undefined && r2.out.length === incomplete.length
     && ctx.logs.some(line => line.includes('volatile config updated: fallbackContinue')))
+  check('switch flipped OFF in-process: the recovery tool leaves the request declarations (unregistered, no half-open state)',
+    ctx.tools.registered.some(def => def.name === RECOVERY_TOOL_NAME) === false
+    && ctx.logs.some(line => line.includes('recovery tool unregistered (volatile-update)')))
 
   updateVolatile(refs.fallbackContinue, createVolatile(true))
   emitVolatileUpdate(ctx, [['fallbackContinue']])
@@ -242,6 +251,8 @@ section('S3: fallback continue hot off (volatile refs, no remount)')
   const r3 = await runFallback(ctx, loopRequest(), incomplete)
   check('switch back ON (boot-registered machinery): injection resumes',
     r3.error === undefined && r3.out.slice(incomplete.length).filter(isSynthetic).length === 1)
+  check('switch back ON in-process: the recovery tool re-registers (back in the declarations)',
+    ctx.tools.registered.some(def => def.name === RECOVERY_TOOL_NAME) === true)
 
   updateVolatile(refs.fallbackMaxPerTurn, createVolatile(1))
   emitVolatileUpdate(ctx, [['fallbackMaxPerTurn']])
@@ -258,12 +269,48 @@ section('S3: fallback continue hot off (volatile refs, no remount)')
   const r6 = await runFallback(ctx, loopRequest(), incomplete)
   check('TURN_END flipped OFF in-process: the fallback disengages with it (runtime premise)',
     r6.error === undefined && r6.out.length === incomplete.length)
+  check('TURN_END flipped OFF in-process: the recovery tool leaves the declarations with it',
+    ctx.tools.registered.some(def => def.name === RECOVERY_TOOL_NAME) === false)
   updateVolatile(refs.v3Mode, createVolatile('shadow'))
   emitVolatileUpdate(ctx, [['v3Mode']])
   await recordStep(ctx, { turn: 3, step: 2 })
   const r7 = await runFallback(ctx, loopRequest(), incomplete)
   check('TURN_END back on: the fallback engages again (same process)',
-    r7.error === undefined && r7.out.slice(incomplete.length).filter(isSynthetic).length === 1)
+    r7.error === undefined && r7.out.slice(incomplete.length).filter(isSynthetic).length === 1
+    && ctx.tools.registered.some(def => def.name === RECOVERY_TOOL_NAME) === true)
+}
+
+// ---------------------------------------------------------------------------
+// S3b — boot-off machinery assembles at runtime: 关→开无需重载（含提示段）。
+// ---------------------------------------------------------------------------
+
+section('S3b: boot-off TURN_END/fallback assembles on a runtime flip (no remount)')
+{
+  const refs = live({ fallbackContinue: false, fallbackMaxPerTurn: 3, v3Mode: 'off' })
+  const ctx = guardCtx(refs)
+  check('boot off: no recovery tool registered; the protocol section renders EMPTY text (off renders nothing)',
+    ctx.tools.registered.some(def => def.name === RECOVERY_TOOL_NAME) === false
+    && ctx.systemPrompt.sections.length === 1
+    && ctx.systemPrompt.sections[0].text() === '')
+  await recordStep(ctx, { turn: 1, step: 1 })
+  const r1 = await runFallback(ctx, loopRequest(), incomplete)
+  check('boot off: an incomplete step is NOT injected',
+    r1.error === undefined && r1.out.length === incomplete.length)
+  updateVolatile(refs.v3Mode, createVolatile('shadow'))
+  emitVolatileUpdate(ctx, [['v3Mode']])
+  updateVolatile(refs.fallbackContinue, createVolatile(true))
+  emitVolatileUpdate(ctx, [['fallbackContinue']])
+  check('flipped ON in-process: the recovery tool joins the declarations and the section teaches the marker again',
+    ctx.tools.registered.some(def => def.name === RECOVERY_TOOL_NAME) === true
+    && ctx.systemPrompt.sections[0].text() === V3_SECTION_TEXT)
+  await recordStep(ctx, { turn: 1, step: 2 })
+  const r2 = await runFallback(ctx, loopRequest(), incomplete)
+  check('flipped ON in-process: the next incomplete step IS injected (no restart, no reload)',
+    r2.error === undefined && r2.out.slice(incomplete.length).filter(isSynthetic).length === 1)
+  updateVolatile(refs.fallbackContinue, createVolatile(false))
+  emitVolatileUpdate(ctx, [['fallbackContinue']])
+  check('flipped OFF again: the recovery tool leaves the declarations (bidirectional, state consistent)',
+    ctx.tools.registered.some(def => def.name === RECOVERY_TOOL_NAME) === false)
 }
 
 // ---------------------------------------------------------------------------
@@ -433,6 +480,7 @@ section('S7: client module registers the settings.section and writes via configF
   let snapValue = {
     v3Mode: 'off', fallbackContinue: true, fallbackMaxPerTurn: 3,
     replayMode: 'all', replayAfter: 2, replayExclude: ['wait_agent', 'job_output'],
+    readReplayMode: 'replay', sideEffectPolicy: 'fold',
     receiptCheck: 'annotate', declarationLint: true, autoNudge: true,
     envLockV3: false, envLockDisable: false, envV3Mode: '',
   }
@@ -496,8 +544,32 @@ section('S7: client module registers the settings.section and writes via configF
   const excludeBox = controlByLabel.get('排除名单（每行一个工具名）')
   check('the exclusion textarea renders one tool name per line',
     excludeBox?.props?.value === 'wait_agent\njob_output')
+  const chainSelect = controlByLabel.get('链式重放（all / mutating / off）')
+  const readSelect = controlByLabel.get('读类窗口回放（off / annotate / replay）')
+  const foldSelect = controlByLabel.get('副作用折叠（off / fold）')
+  check('the same-signature family renders as page controls: chain + read-window + fold selects, honest option sets, values mirrored',
+    chainSelect?.props?.value === 'all' && JSON.stringify(chainSelect?.props?.options) === JSON.stringify(['all', 'mutating', 'off'])
+    && readSelect?.props?.value === 'replay' && JSON.stringify(readSelect?.props?.options) === JSON.stringify(['off', 'annotate', 'replay'])
+    && foldSelect?.props?.value === 'fold' && JSON.stringify(foldSelect?.props?.options) === JSON.stringify(['off', 'fold']))
+  check('the replay group states the truth: trigger count chains-only, exclusion family-wide, all-off = real execution',
+    (() => {
+      const hints = collect(tree, el => el?.props?.className === 'tlg-hint').map(el => el.props?.children)
+      return hints.some(t => typeof t === 'string' && t.includes('触发次数只约束链式重放'))
+        && hints.some(t => typeof t === 'string' && t.includes('排除名单同时约束链式重放、读类窗口回放与副作用折叠'))
+        && hints.some(t => typeof t === 'string' && t.includes('全部真实执行'))
+    })())
   const lintSwitch = controlByLabel.get('启用宣告尾检查')
   check('switches mirror boolean values', lintSwitch?.props?.checked === true)
+
+  // 未改动就失焦/提交不得写配置（不产生显式覆盖、不推高修订号）：把文本列表
+  // 与数字控件真正渲染一层（可执行 hooks 的最小 react），对内部节点原样
+  // blur 一次，form.set 必须保持零调用。
+  hookReset()
+  excludeBox.type(excludeBox.props).props.onBlur()
+  const numberEl = controlByLabel.get('链式触发次数（连续同签名，整数 ≥ 2）')
+  numberEl.type(numberEl.props).props.onBlur()
+  check('unchanged blur/submit writes nothing (text list and number both stay silent)',
+    writes.length === 0)
 
   // User actions → config-form writes.
   await modeSelect.props.onWrite('active')
@@ -532,12 +604,18 @@ section('S7: client module registers the settings.section and writes via configF
   check('tool-list parsing: one name per line, blanks dropped',
     JSON.stringify(client.parseToolList(' a\n\nb \nc\n')) === JSON.stringify(['a', 'b', 'c'])
     && client.isIntAtLeast(2, 2) && !client.isIntAtLeast(1.5, 1) && !client.isIntAtLeast(0, 1))
+  check('unchanged-list decision: parsed == current effective value stays silent, any difference writes',
+    client.textListEquals(['a', 'b'], ['a', 'b']) === true
+    && client.textListEquals(['a', 'b'], ['b', 'a']) === false
+    && client.textListEquals(['a'], ['a', 'b']) === false
+    && client.textListEquals(['a'], undefined) === false)
 
   // Render-level display truth (m1/m3): an env-locked off must drive the page
   // from the effective mode; a non-off protocol must show the nudge as inert.
   snapValue = {
     v3Mode: 'shadow', fallbackContinue: true, fallbackMaxPerTurn: 3,
     replayMode: 'all', replayAfter: 2, replayExclude: [],
+    readReplayMode: 'replay', sideEffectPolicy: 'fold',
     receiptCheck: 'annotate', declarationLint: true, autoNudge: true,
     envLockV3: true, envLockDisable: false, envV3Mode: 'off',
   }
@@ -555,6 +633,7 @@ section('S7: client module registers the settings.section and writes via configF
   snapValue = {
     v3Mode: 'shadow', fallbackContinue: true, fallbackMaxPerTurn: 3,
     replayMode: 'all', replayAfter: 2, replayExclude: [],
+    readReplayMode: 'replay', sideEffectPolicy: 'fold',
     receiptCheck: 'annotate', declarationLint: true, autoNudge: true,
     envLockV3: false, envLockDisable: false, envV3Mode: '',
   }
@@ -611,8 +690,144 @@ section('S8: package declaration and boot-time env facts')
         else process.env.TLG_DISABLE = prevOff
       }
     })())
-  check('version bumped for the settings page (3.5.0)',
-    pkg.version === '3.5.0' && pkg.description.includes('settings page'))
+  check('version bumped for the settings family (3.6.0)',
+    pkg.version === '3.6.0' && pkg.description.includes('settings page')
+    && pkg.description.includes('bidirectional'))
+}
+
+// ---------------------------------------------------------------------------
+// S9 — 同签名重放全族：三条路径分别被页面开关关闭后真实执行；排除名单同时
+//      挡住链式、窗口回放、折叠；开→关与关→开都在同进程生效。
+// ---------------------------------------------------------------------------
+
+section('S9: same-signature family — every path hot via its page switch, exclusion family-wide')
+{
+  const call = (pipe, n, name, args) => pipe.run({ callId: `${name}-${n}`, name, arguments: args, agent: testAgent })
+  const demoTool = {
+    name: 'demo_tool',
+    output: { render: (_args, value) => [{ type: 'text', text: `demo:${value}` }] },
+    async execute() { return 'body' },
+  }
+  const noBanner = (result) => !JSON.stringify(result?.content).includes('replayed: NOT re-executed')
+    && !JSON.stringify(result?.content).includes('side-effect fold')
+
+  // (1) 链式重放 off：连续同签名全部真实执行。
+  {
+    const refs = live({ replayMode: 'all' })
+    const ctx = guardCtx(refs)
+    const pipe = new MiniPipeline(ctx, new Map([['demo_tool', demoTool]]))
+    await call(pipe, 1, 'demo_tool', { x: 1 })
+    await call(pipe, 2, 'demo_tool', { x: 1 })
+    check('chain replay on: the 2nd same-signature call replays (body ran once)', pipe.bodyCount('demo_tool') === 1)
+    updateVolatile(refs.replayMode, createVolatile('off'))
+    emitVolatileUpdate(ctx, [['replayMode']])
+    const r3 = await call(pipe, 3, 'demo_tool', { x: 1 })
+    const r4 = await call(pipe, 4, 'demo_tool', { x: 1 })
+    check('chain switched OFF via the page: repeats all really execute, no replay banner',
+      pipe.bodyCount('demo_tool') === 3 && noBanner(r3) && noBanner(r4))
+  }
+
+  // (2) 读类窗口回放 off / on 双向：A-B-A 形状随开关真实执行或回放。
+  {
+    const tmp = mkdtempSync(pathJoin(tmpdir(), 'tlg-s9-read-'))
+    writeFileSync(pathJoin(tmp, 'a.txt'), 'A'); writeFileSync(pathJoin(tmp, 'b.txt'), 'B'); writeFileSync(pathJoin(tmp, 'c.txt'), 'C')
+    const refs = live({ replayMode: 'off', readReplayMode: 'replay', sideEffectPolicy: 'off', replayExclude: [] })
+    const ctx = stubCtx(tmp)
+    guard.apply(ctx, refs)
+    const pipe = new MiniPipeline(ctx, makeTools(tmp))
+    await call(pipe, 1, 'read', { file_path: 'a.txt' })
+    await call(pipe, 2, 'read', { file_path: 'b.txt' })
+    const r3 = await call(pipe, 3, 'read', { file_path: 'a.txt' })
+    check('read window on: the A-B-A re-read replays without re-executing (chain broken, window path)',
+      pipe.bodyCount('read') === 2 && !noBanner(r3))
+    updateVolatile(refs.readReplayMode, createVolatile('off'))
+    emitVolatileUpdate(ctx, [['readReplayMode']])
+    const r4 = await call(pipe, 4, 'read', { file_path: 'c.txt' })
+    const r5 = await call(pipe, 5, 'read', { file_path: 'a.txt' })
+    check('read window switched OFF via the page: the re-read executes fresh, no banner',
+      pipe.bodyCount('read') === 4 && noBanner(r5))
+    updateVolatile(refs.readReplayMode, createVolatile('replay'))
+    emitVolatileUpdate(ctx, [['readReplayMode']])
+    // b.txt settled at call 2 (window still open); the chain is broken by the
+    // interleaved a/c reads — only the window path can replay it now.
+    const r6 = await call(pipe, 6, 'read', { file_path: 'b.txt' })
+    check('read window switched back ON in-process: the window path replays again (关→开 same process)',
+      pipe.bodyCount('read') === 4 && !noBanner(r6))
+    rmSync(tmp, { recursive: true, force: true })
+  }
+
+  // (3) 副作用折叠 off / on 双向 + 排除名单挡折叠。
+  {
+    const refs = live({ replayMode: 'off', readReplayMode: 'off', sideEffectPolicy: 'fold', replayExclude: [] })
+    const ctx = guardCtx(refs)
+    const tmp = mkdtempSync(pathJoin(tmpdir(), 'tlg-s9-fold-'))
+    const pipe = new MiniPipeline(ctx, makeTools(tmp))
+    await call(pipe, 1, 'bash', { command: 'echo hi' })
+    await call(pipe, 2, 'bash', { command: 'echo world' })
+    const r3 = await call(pipe, 3, 'bash', { command: 'echo hi' })
+    check('side-effect fold on: the interleaved duplicate folds to the first outcome (two bodies: hi, world; the 2nd hi folded)',
+      pipe.bodyCount('bash') === 2 && !noBanner(r3))
+    updateVolatile(refs.sideEffectPolicy, createVolatile('off'))
+    emitVolatileUpdate(ctx, [['sideEffectPolicy']])
+    const r4 = await call(pipe, 4, 'bash', { command: 'echo hi' })
+    check('fold switched OFF via the page: the same-signature duplicate really executes, no fold banner',
+      pipe.bodyCount('bash') === 3 && noBanner(r4))
+    updateVolatile(refs.sideEffectPolicy, createVolatile('fold'))
+    emitVolatileUpdate(ctx, [['sideEffectPolicy']])
+    await call(pipe, 5, 'bash', { command: 'echo fresh' }) // settle
+    await call(pipe, 6, 'bash', { command: 'echo other' }) // interleave
+    const r7 = await call(pipe, 7, 'bash', { command: 'echo fresh' })
+    check('fold switched back ON in-process: the fold path folds again (关→开 same process)',
+      pipe.bodyCount('bash') === 5 && !noBanner(r7))
+    updateVolatile(refs.replayExclude, createVolatile(['bash']))
+    emitVolatileUpdate(ctx, [['replayExclude']])
+    await call(pipe, 8, 'bash', { command: 'echo fresh' })
+    await call(pipe, 9, 'bash', { command: 'echo other' })
+    const r10 = await call(pipe, 10, 'bash', { command: 'echo fresh' })
+    check('exclusion list blocks the fold path too: the excluded tool is never folded',
+      pipe.bodyCount('bash') === 8 && noBanner(r10))
+    rmSync(tmp, { recursive: true, force: true })
+  }
+
+  // (4) 排除名单挡读类窗口回放（链式已在 S4 覆盖）。
+  {
+    const tmp = mkdtempSync(pathJoin(tmpdir(), 'tlg-s9-exc-'))
+    writeFileSync(pathJoin(tmp, 'a.txt'), 'A'); writeFileSync(pathJoin(tmp, 'b.txt'), 'B')
+    const refs = live({ replayMode: 'off', readReplayMode: 'replay', sideEffectPolicy: 'off', replayExclude: [] })
+    const ctx = stubCtx(tmp)
+    guard.apply(ctx, refs)
+    const pipe = new MiniPipeline(ctx, makeTools(tmp))
+    await call(pipe, 1, 'read', { file_path: 'a.txt' })
+    await call(pipe, 2, 'read', { file_path: 'b.txt' })
+    updateVolatile(refs.replayExclude, createVolatile(['read']))
+    emitVolatileUpdate(ctx, [['replayExclude']])
+    const r3 = await call(pipe, 3, 'read', { file_path: 'a.txt' })
+    check('exclusion list blocks the read window path too: the excluded read executes fresh',
+      pipe.bodyCount('read') === 3 && noBanner(r3))
+    rmSync(tmp, { recursive: true, force: true })
+  }
+
+  // (5) 三条路径全 off：同签名重复调用全部真实执行（无回放/折叠横幅）。
+  {
+    const tmp = mkdtempSync(pathJoin(tmpdir(), 'tlg-s9-alloff-'))
+    writeFileSync(pathJoin(tmp, 'a.txt'), 'A'); writeFileSync(pathJoin(tmp, 'b.txt'), 'B')
+    const refs = live({ replayMode: 'off', readReplayMode: 'off', sideEffectPolicy: 'off', replayExclude: [] })
+    const ctx = stubCtx(tmp)
+    guard.apply(ctx, refs)
+    const pipe = new MiniPipeline(ctx, makeTools(tmp))
+    await call(pipe, 1, 'read', { file_path: 'a.txt' })
+    await call(pipe, 2, 'read', { file_path: 'b.txt' })
+    const r3 = await call(pipe, 3, 'read', { file_path: 'a.txt' })
+    await call(pipe, 4, 'bash', { command: 'echo hi' })
+    await call(pipe, 5, 'bash', { command: 'echo world' })
+    const r6 = await call(pipe, 6, 'bash', { command: 'echo hi' })
+    const r7 = await call(pipe, 7, 'demo_tool', { x: 1 })
+    const r8 = await call(pipe, 8, 'demo_tool', { x: 1 })
+    check('all three family switches off: every same-signature repeat really executes (read/bash/chain), zero banners',
+      pipe.bodyCount('read') === 3 && pipe.bodyCount('bash') === 3 && pipe.bodyCount('demo_tool') === 2
+      && noBanner(r3) && noBanner(r6) && noBanner(r7) && noBanner(r8))
+    rmSync(tmp, { recursive: true, force: true })
+  }
 }
 
 // midPointExit exits 1 with the failure list when anything above failed;

@@ -20,7 +20,7 @@ node tests/fallback-continue.test.mjs # 残缺续走：三类残缺判定、回�
 node tests/settings.test.mjs         # 设置页与开关：volatile 投影面、env 启动级优先、开关热更新、客户端模块注册
 ```
 
-`tests/` 其余脚本为一次性探针（`debug-*.mjs`、`repro_demo.mjs`、`calibration_check.mjs`），不属常规回归。
+`tests/` 其余文件：`regression/` 与 `suite-home.mjs` 是套件基建（由常规套件导入，不单独运行）；`debug-*.mjs`、`repro_demo.mjs`、`calibration_check.mjs` 为一次性探针。两者均不属常规回归入口。
 
 ## 本地真 DSH 测试台
 

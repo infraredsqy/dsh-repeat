@@ -1,4 +1,4 @@
-/* @local/tool-ledger-guard — 设置页客户端半侧（v3.5.0）。
+/* @local/tool-ledger-guard — 设置页客户端半侧（v3.6.0）。
  *
  * 手写、免构建、零新增运行时依赖的 DSH client 模块：lazy-CJS factory 格式
  * （注册进 window.__ModuleLoader__，页面按需物化），React 取自 DSH 共享模块
@@ -23,6 +23,8 @@ const SECTION_ORDER = 70;
 const SECTION_LABEL = "Tool Ledger Guard";
 const V3_MODES = ["off", "shadow", "active"];
 const REPLAY_MODES = ["all", "mutating", "off"];
+const READ_REPLAY_MODES = ["off", "annotate", "replay"];
+const SIDE_EFFECT_MODES = ["off", "fold"];
 const RECEIPT_MODES = ["annotate", "off"];
 
 function report(what, error) {
@@ -132,10 +134,29 @@ function deriveGroups(value) {
       {
         key: "replay",
         title: "同签名重放",
+        hint: "触发次数只约束链式重放；排除名单同时约束链式重放、读类窗口回放与副作用折叠；三者全部设为 off 时同签名重复调用全部真实执行（无回放横幅、无折叠横幅）。",
         controls: [
-          { field: "replayMode", kind: "select", options: REPLAY_MODES, value: pick(value && value.replayMode, "all"), label: "重放模式", disabled: allOff },
-          { field: "replayAfter", kind: "number", min: 2, value: pick(value && value.replayAfter, 2), label: "触发次数（连续同签名，整数 ≥ 2）", disabled: allOff },
-          { field: "replayExclude", kind: "textlist", value: formatToolList(pick(value && value.replayExclude, [])), label: "排除名单（每行一个工具名）", disabled: allOff },
+          {
+            field: "replayMode", kind: "select", options: REPLAY_MODES,
+            value: pick(value && value.replayMode, "all"), label: "链式重放（all / mutating / off）", disabled: allOff,
+            hint: "管连续同签名调用达到触发次数后的缓存回放；mutating 只回放写类/shell。",
+          },
+          { field: "replayAfter", kind: "number", min: 2, value: pick(value && value.replayAfter, 2), label: "链式触发次数（连续同签名，整数 ≥ 2）", disabled: allOff },
+          {
+            field: "readReplayMode", kind: "select", options: READ_REPLAY_MODES,
+            value: pick(value && value.readReplayMode, "replay"), label: "读类窗口回放（off / annotate / replay）", disabled: allOff,
+            hint: "管窗口内跨链的重复读取（A-B-A 形状）；annotate 只标注不回放；触发次数与本项无关。",
+          },
+          {
+            field: "sideEffectPolicy", kind: "select", options: SIDE_EFFECT_MODES,
+            value: pick(value && value.sideEffectPolicy, "fold"), label: "副作用折叠（off / fold）", disabled: allOff,
+            hint: "管同一回合窗口内同签名副作用调用的折叠（只执行首次）；触发次数与本项无关。",
+          },
+          {
+            field: "replayExclude", kind: "textlist", value: formatToolList(pick(value && value.replayExclude, [])),
+            current: pick(value && value.replayExclude, []),
+            label: "排除名单（每行一个工具名）", disabled: allOff,
+          },
         ],
       },
       {
@@ -230,15 +251,28 @@ function NumberControl(props) {
   });
 }
 
+/**
+ * True when the parsed list is identical to the current EFFECTIVE value —
+ * an unchanged commit must stay silent (no explicit override, no revision
+ * bump). Exported pure for the offline suite.
+ */
+function textListEquals(names, current) {
+  return Array.isArray(current)
+    && names.length === current.length
+    && names.every((name, at) => name === current[at]);
+}
+
 function TextListControl(props) {
   const [draft, setDraft] = react.useState(props.value);
   react.useEffect(() => { setDraft(props.value); }, [props.value]);
   const commit = () => {
     const names = parseToolList(draft);
-    const same = Array.isArray(props.value)
-      && names.length === props.value.length
-      && names.every((name, at) => name === props.value[at]);
-    if (!same) props.onWrite(names);
+    // Compare against the snapshot ARRAY the form carries (`props.current`),
+    // never the formatted display string: v3.5.0 compared the parsed list
+    // against `props.value` (a string), so EVERY unchanged blur "differed"
+    // and wrote the same list back — an explicit override and a revision
+    // bump out of nowhere. Unchanged content now writes nothing.
+    if (!textListEquals(names, props.current)) props.onWrite(names);
   };
   return react.createElement("textarea", {
     className: "tlg-textlist", value: draft, "aria-label": props.label,
@@ -309,7 +343,7 @@ function SettingsSection(props) {
         : control.kind === "number"
           ? react.createElement(NumberControl, { key: control.field, value: control.value, min: control.min, label: control.label, disabled: control.disabled, onWrite })
           : control.kind === "textlist"
-            ? react.createElement(TextListControl, { key: control.field, value: control.value, label: control.label, disabled: control.disabled, onWrite })
+            ? react.createElement(TextListControl, { key: control.field, value: control.value, current: control.current, label: control.label, disabled: control.disabled, onWrite })
             : react.createElement(SelectControl, { key: control.field, value: control.value, options: control.options, label: control.label, disabled: control.disabled, onWrite });
       rows.push(react.createElement("div", { key: control.field, className: "tlg-row" },
         react.createElement("span", { className: "tlg-label" }, control.label),
@@ -362,6 +396,7 @@ exports.SECTION_LABEL = SECTION_LABEL;
 exports.deriveGroups = deriveGroups;
 exports.parseToolList = parseToolList;
 exports.formatToolList = formatToolList;
+exports.textListEquals = textListEquals;
 exports.isIntAtLeast = isIntAtLeast;
 exports.SettingsSection = SettingsSection;
 

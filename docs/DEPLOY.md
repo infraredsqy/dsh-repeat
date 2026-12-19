@@ -15,10 +15,11 @@
 
 ## 设置页（web/desktop profile）
 
-首次安装或升级后**重装插件并重启一次 DSH**，设置里出现 `tool-ledger-guard` 分区（5 组子功能开关，见 `plugin/README.md`）；之后页面上改开关无需重启 DSH，是否即时生效按两个边界区分：
+首次安装或升级后**重装插件并重启一次 DSH**，设置里出现 `tool-ledger-guard` 分区（5 组子功能开关，见 `plugin/README.md`）；之后页面上改开关无需重启 DSH：
 
-- 从关改开且启动时机制未装配的开关（启动时 `fallbackContinue=false`、`v3Mode=off`、宣告尾检查关），改开后需再重载一次插件；从开改关永远即时生效。
+- 暴露的开关**双向即时生效**（开→关、关→开都在下回合/下请求生效，无需重载插件或重启 DSH）：协议段文本与恢复工具的注册随 `v3Mode` / `fallbackContinue` 的当前值动态装配——机制启动时未装配不再是「改开要重载」的理由。
 - `TLG_V3` / `TLG_DISABLE` 是启动级环境变量，优先于页面；生效时页面如实注明当前生效档位（事实来自挂载行的 `envLockV3` / `envV3Mode` / `envLockDisable` 启动表达式，不要手改）。headless 这类无设置服务的组合没有设置页，插件行为不受影响。
+- 只有「首次添加设置页」或设置页客户端（`lib/client.js`）本身有改动时，才需要升级安装并重启一次 DSH 来挂上新分区/新控件。
 
 ## 测试依赖：@deepseek-ai（vendored）
 
