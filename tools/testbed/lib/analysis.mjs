@@ -108,7 +108,7 @@ function visibleToolResultsIn(body, callIds) {
   }));
 }
 
-/** 会话日志中恢复调用（tlg-continue- 前缀）的 tool/call 事件数。 */
+/** 会话日志中恢复调用（dgs-continue- 前缀）的 tool/call 事件数。 */
 function countRecoveryCalls(sessionFile) {
   if (!sessionFile || !fs.existsSync(sessionFile)) return 0;
   let count = 0;
@@ -167,7 +167,7 @@ function scanMessages(body, label) {
     const found = [];
     for (const marker of RECEIPT_MARKERS) if (marker.pattern.test(text)) found.push(marker.id);
     if (text.includes('[tlg-declaration-notice]')) found.push('declaration-notice');
-    if (/\[tool-ledger-guard\] replayed:/.test(text)) found.push('replay-banner');
+    if (/\[dsh-gateway-stabilizer\] replayed:/.test(text)) found.push('replay-banner');
     if (found.length > 0) hits.push({ index, role: message.role, markers: found, excerpt: excerptAround(text, found) });
   });
   return { where: label, hits, any: hits.length > 0 };
@@ -184,7 +184,7 @@ const MARKER_PATTERNS = {
   'receipt-marker': /\[tlg-receipt:(call|msg):/,
   'receipt-header': /\[tool-ledger-guard\] settlement receipt/,
   'declaration-notice': /\[tlg-declaration-notice\]/,
-  'replay-banner': /\[tool-ledger-guard\] replayed:/,
+  'replay-banner': /\[dsh-gateway-stabilizer\] replayed:/,
 };
 
 function excerptAround(text, markers) {

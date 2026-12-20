@@ -1,6 +1,6 @@
 # 复现手册（REPRODUCE）
 
-`@local/tool-ledger-guard` 的验证现场：clone 即可离线复跑全部测试，不依赖私有状态。
+`@local/dsh-gateway-stabilizer` 的验证现场：clone 即可离线复跑全部测试，不依赖私有状态。
 
 ## 环境
 
@@ -14,7 +14,7 @@
 node tests/regression.mjs            # 回归主套件（含纯函数、原生配对、重放/卡片/看门狗、配置校验），结尾 ALL GREEN
 node tests/session-legality.test.mjs # 会话合法性：真实 vendored DSH 校验/恢复/分叉不变量
 node tests/fallback-continue.test.mjs # 残缺续走：三类残缺判定、回合预算、恢复工具与流式契约
-node tests/settings.test.mjs         # 设置页与开关：volatile 投影面、TLG_DISABLE 优先、双向热更新、客户端模块注册
+node tests/settings.test.mjs         # 设置页与开关：volatile 投影面、DGS_DISABLE 优先、双向热更新、客户端模块注册
 ```
 
 `tests/regression/` 与 `tests/suite-home.mjs` 是套件基建（由常规套件导入，不单独运行）。

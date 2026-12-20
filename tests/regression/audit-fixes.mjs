@@ -45,7 +45,7 @@ const makeEmitCtx = (cwd) => {
 
 section('Audit: signature, side-effect fold, in-flight dedup, pre-execute deny')
 {
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-audit-'))
+  const tmp = mkdtempSync(join(tmpdir(), 'dgs-audit-'))
   try {
     const dirA = join(tmp, 'dirA')
     const dirB = join(tmp, 'dirB')

@@ -5,13 +5,13 @@
  * Pins (node spec 设置页与开关 / 生效与验证):
  *   1. the settings projection picks EXACTLY the 8 exposed switches plus the
  *      envLockDisable diagnostic — nothing else becomes a form field;
- *   2. env precedence stays boot-time: TLG_DISABLE=1 disables apply() for
+ *   2. env precedence stays boot-time: DGS_DISABLE=1 disables apply() for
  *      the whole process (zero listeners/tools);
  *   3. switching a switch OFF in the same process applies to the NEXT
  *      request/turn: fallback continue stops injecting, the per-turn budget
  *      reads live, and replayExclude/replayMode/replayAfter/receiptCheck take
  *      effect without a remount;
- *   4. the client bundle registers the tool-ledger-guard settings.section in
+ *   4. the client bundle registers the dsh-gateway-stabilizer settings.section in
  *     the minimal loader stub and drives the config-form read/write interface
  *     end-to-end (snapshot → derive → user action → form.set);
  *   5. the packaging face: exports["./client"], dsh.client (web + settings
@@ -168,26 +168,26 @@ section('S1: volatile projection set (what the settings page may edit)')
 }
 
 // ---------------------------------------------------------------------------
-// S2 — TLG_DISABLE env kill-switch stays boot-time.
+// S2 — DGS_DISABLE env kill-switch stays boot-time.
 // ---------------------------------------------------------------------------
 
-section('S2: TLG_DISABLE boot-level precedence')
+section('S2: DGS_DISABLE boot-level precedence')
 {
   const warnSpy = []
   const realWarn = console.warn
   console.warn = (message) => { warnSpy.push(String(message)); realWarn.call(console, message) }
-  const prevDisable = process.env.TLG_DISABLE
+  const prevDisable = process.env.DGS_DISABLE
   try {
-    process.env.TLG_DISABLE = '1'
+    process.env.DGS_DISABLE = '1'
     const ctx3 = stubCtx()
     guard.apply(ctx3, {})
-    check('TLG_DISABLE=1: pass-through — no listeners, no recovery tool, one operator warn',
+    check('DGS_DISABLE=1: pass-through — no listeners, no recovery tool, one operator warn',
       ctx3.listeners.size === 0
       && ctx3.tools.registered.length === 0
-      && warnSpy.filter(line => line.includes('TLG_DISABLE=1')).length === 1)
+      && warnSpy.filter(line => line.includes('DGS_DISABLE=1')).length === 1)
   } finally {
-    if (prevDisable === undefined) delete process.env.TLG_DISABLE
-    else process.env.TLG_DISABLE = prevDisable
+    if (prevDisable === undefined) delete process.env.DGS_DISABLE
+    else process.env.DGS_DISABLE = prevDisable
     console.warn = realWarn
   }
   check('envDisable=false surfaces in the boot summary when unset',
@@ -483,7 +483,7 @@ section('S7: client module registers the settings.section and writes via configF
 {
   const code = readFileSync(pathJoin(PLUGIN, 'lib', 'client.js'), 'utf8')
   check('bundle format: lazy-CJS factory registered under the package name, React from the shared table',
-    code.includes('window.__ModuleLoader__.load({ id: "@local/tool-ledger-guard", factory: (require) => {')
+    code.includes('window.__ModuleLoader__.load({ id: "@local/dsh-gateway-stabilizer", factory: (require) => {')
     && code.trim().endsWith('return module.exports; } });')
     && code.includes('require("react")'))
   check('bundle hygiene: no ESM syntax, no DSH private source paths',
@@ -553,14 +553,14 @@ section('S7: client module registers the settings.section and writes via configF
   }
   vm.runInNewContext(code, sandbox, { filename: 'plugin/lib/client.js' })
   check('registered under the package name with an apply export',
-    loaded?.id === '@local/tool-ledger-guard' && typeof loaded?.factory === 'function')
+    loaded?.id === '@local/dsh-gateway-stabilizer' && typeof loaded?.factory === 'function')
   const client = loaded.factory(sandbox.require)
   check('client apply registers the section spec (id/order/label/inject) against the slots service',
     typeof client?.apply === 'function')
   client.apply({ inject(names, wire) { for (const name of names) wire(owner) } })
   check('settings.section spec names the plugin namespace with a Chinese display label',
-    slotSpec?.name === 'settings.section' && slotSpec?.id === 'tool-ledger-guard'
-    && slotSpec?.order === 70 && slotSpec?.label?.() === '工具护栏'
+    slotSpec?.name === 'settings.section' && slotSpec?.id === 'dsh-gateway-stabilizer'
+    && slotSpec?.order === 70 && slotSpec?.label?.() === '网关稳态仪'
     && typeof slotSpec?.inject === 'function')
   check('the registered component is a function carrying the form holder via inject props',
     typeof slotComponent === 'function' && typeof slotSpec.inject().formRef === 'object')
@@ -579,8 +579,8 @@ section('S7: client module registers the settings.section and writes via configF
   const sectionKeys = sections.map(sec => sec.props?.['data-section'])
   check('the 3 collapsible cards render in order (replay / fallback / advanced) and start collapsed',
     JSON.stringify(sectionKeys) === JSON.stringify(['replay', 'fallback', 'advanced'])
-    && collect(tree, el => typeof el?.props?.className === 'string' && el.props.className.includes('tlg-card-body')).length === 0)
-  const cardTitles = collect(tree, el => el?.props?.className === 'tlg-card-title').map(el => el.props?.children)
+    && collect(tree, el => typeof el?.props?.className === 'string' && el.props.className.includes('dgs-card-body')).length === 0)
+  const cardTitles = collect(tree, el => el?.props?.className === 'dgs-card-title').map(el => el.props?.children)
   check('card titles match the Option A hierarchy (重复调用去重 / 残缺续走 / 高级)',
     JSON.stringify(cardTitles) === JSON.stringify(['重复调用去重', '残缺续走', '高级']))
   const headerControlMap = controlMapOf(tree)
@@ -588,29 +588,29 @@ section('S7: client module registers the settings.section and writes via configF
     headerControlMap.get('启用重复调用去重')?.props?.checked === true
     && headerControlMap.get('启用续走')?.props?.checked === false)
   check('TURN_END always-on badge renders on the fallback card and override pill marks non-default exclusions',
-    collect(tree, el => typeof el?.props?.className === 'string' && el.props.className.includes('tlg-tag'))
+    collect(tree, el => typeof el?.props?.className === 'string' && el.props.className.includes('dgs-tag'))
       .map(el => el.props?.children)
       .every(t => typeof t === 'string' && t.length > 0)
-    && collect(tree, el => typeof el?.props?.className === 'string' && el.props.className.includes('tlg-tag'))
+    && collect(tree, el => typeof el?.props?.className === 'string' && el.props.className.includes('dgs-tag'))
       .some(el => el.props?.children === 'TURN_END 协议常驻')
-    && collect(tree, el => typeof el?.props?.className === 'string' && el.props.className.includes('tlg-tag'))
+    && collect(tree, el => typeof el?.props?.className === 'string' && el.props.className.includes('dgs-tag'))
       .some(el => el.props?.children === '已自定义 1 项'))
   check('option labels stay concise Chinese without parenthetical English tags',
     Object.values(client.OPTION_LABELS).every(map =>
       Object.values(map).every(text => typeof text === 'string' && text.length > 0 && !/[()（）]/.test(text))))
 
   // Expand all 3 cards to inspect inner controls & interactions.
-  const toggles = collect(tree, el => el?.props?.className === 'tlg-card-toggle')
+  const toggles = collect(tree, el => el?.props?.className === 'dgs-card-toggle')
   for (const toggle of toggles) toggle.props.onClick()
   hookKeep()
   const expandedTree = slotComponent({ ...slotSpec.inject(), close: () => {} })
   const controlByLabel = controlMapOf(expandedTree)
   check('expanding reveals all 3 card bodies',
-    collect(expandedTree, el => typeof el?.props?.className === 'string' && el.props.className.includes('tlg-card-body')).length === 3)
+    collect(expandedTree, el => typeof el?.props?.className === 'string' && el.props.className.includes('dgs-card-body')).length === 3)
   check('fallbackContinue off disables the per-turn cap control and shows quiet note',
     controlByLabel.get('启用续走')?.props?.checked === false
     && controlByLabel.get('每回合上限')?.props?.disabled === true
-    && collect(expandedTree, el => el?.props?.className === 'tlg-card-note')
+    && collect(expandedTree, el => el?.props?.className === 'dgs-card-note')
       .some(el => String(el.props?.children).includes('turn_continue')))
   const excludeBox = controlByLabel.get('排除名单')
   check('the exclusion textarea lives inside the advanced card, one tool name per line',
@@ -623,7 +623,7 @@ section('S7: client module registers the settings.section and writes via configF
     && readSelect?.props?.value === 'replay' && JSON.stringify(readSelect?.props?.options) === JSON.stringify(['replay', 'annotate', 'off'])
     && foldSelect?.props?.value === 'fold' && JSON.stringify(foldSelect?.props?.options) === JSON.stringify(['fold', 'off']))
   check('the trigger count control states it applies only to chain replay',
-    collect(expandedTree, el => el?.props?.className === 'tlg-desc')
+    collect(expandedTree, el => el?.props?.className === 'dgs-desc')
       .some(el => typeof el.props?.children === 'string' && el.props.children.includes('仅作用于链式重放')))
 
   hookReset()
@@ -631,7 +631,7 @@ section('S7: client module registers the settings.section and writes via configF
   const numberEl = controlByLabel.get('触发次数')
   const numberTree = numberEl.type(numberEl.props)
   const numberInput = collect(numberTree, el => el?.type === 'input')[0]
-  const stepBtns = collect(numberTree, el => el?.props?.className === 'tlg-step-btn')
+  const stepBtns = collect(numberTree, el => el?.props?.className === 'dgs-step-btn')
   numberInput.props.onBlur()
   check('unchanged blur/submit writes nothing (text list and number both stay silent)',
     writes.length === 0)
@@ -681,7 +681,7 @@ section('S7: client module registers the settings.section and writes via configF
   // Reset button calls form.mutate with unset ops for overridden fields only.
   hookKeep()
   const preResetTree = slotComponent({ ...slotSpec.inject(), close: () => {} })
-  const resetBtn = collect(preResetTree, el => el?.props?.className === 'tlg-reset-btn')[0]
+  const resetBtn = collect(preResetTree, el => el?.props?.className === 'dgs-reset-btn')[0]
   check('reset button is enabled when snapshot differs from defaults and guards blur->click race',
     resetBtn?.props?.disabled === false && typeof resetBtn?.props?.onMouseDown === 'function')
   resetBtn.props.onClick()
@@ -695,17 +695,17 @@ section('S7: client module registers the settings.section and writes via configF
   hookKeep()
   const treeToast = slotComponent({ ...slotSpec.inject(), close: () => {} })
   check('reset success shows exactly one 「已恢复默认配置」 toast (role=status) with the 1200ms auto-hide armed',
-    collect(treeToast, el => el?.props?.className === 'tlg-toast' && el.props.children === '已恢复默认配置' && el.props.role === 'status').length === 1
+    collect(treeToast, el => el?.props?.className === 'dgs-toast' && el.props.children === '已恢复默认配置' && el.props.role === 'status').length === 1
     && timers.length === 1 && timers[0].ms === 1200 && timers[0].cleared !== true)
   timers[0].fn()
   hookKeep()
   const treeToastGone = slotComponent({ ...slotSpec.inject(), close: () => {} })
   check('the toast auto-hides once its timer fires (re-render: no toast, no refusal error)',
-    collect(treeToastGone, el => el?.props?.className === 'tlg-toast').length === 0
-    && collect(treeToastGone, el => el?.props?.className === 'tlg-error').length === 0)
+    collect(treeToastGone, el => el?.props?.className === 'dgs-toast').length === 0
+    && collect(treeToastGone, el => el?.props?.className === 'dgs-error').length === 0)
   const model = client.deriveGroups({ envLockDisable: true })
-  check('TLG_DISABLE fact: one banner, every control and master switch disabled',
-    model.allDisabled === true && typeof model.banner === 'string' && model.banner.includes('TLG_DISABLE=1')
+  check('DGS_DISABLE fact: one banner, every control and master switch disabled',
+    model.allDisabled === true && typeof model.banner === 'string' && model.banner.includes('DGS_DISABLE=1')
     && model.groups.every(group =>
       (group.master === null || group.master.disabled === true)
       && group.controls.every(control => control.disabled === true)))
@@ -752,22 +752,22 @@ section('S8: package declaration and boot-time env facts')
     && Array.isArray(pkg.dsh?.client?.inject)
     && pkg.dsh?.client?.inject.includes('@deepseek-ai/dsh-client-ui-settings'))
   const patch = readFileSync(pathJoin(PLUGIN, 'cordis.patch.yml'), 'utf8')
-  check('mount row carries boot-time env-fact expression for TLG_DISABLE only',
+  check('mount row carries boot-time env-fact expression for DGS_DISABLE only',
     patch.includes('envLockDisable:') && !patch.includes('envLockV3:') && !patch.includes('envV3Mode:')
-    && patch.includes("process.env.TLG_DISABLE === '1'") && patch.includes('__jsExpr'))
+    && patch.includes("process.env.DGS_DISABLE === '1'") && patch.includes('__jsExpr'))
   check('env-fact expression evaluates as the host would (new Function + with + eval)',
     (() => {
       const evaluate = new Function('ctx', 'expr', 'with (ctx) { return eval(expr) }')
-      const prevOff = process.env.TLG_DISABLE
+      const prevOff = process.env.DGS_DISABLE
       try {
-        process.env.TLG_DISABLE = '1'
+        process.env.DGS_DISABLE = '1'
         const offExpr = patch.match(/envLockDisable:\s*\n\s*__jsExpr: "(.+)"/)[1]
         const locked = evaluate({}, offExpr) === true
-        process.env.TLG_DISABLE = '0'
+        process.env.DGS_DISABLE = '0'
         return locked && evaluate({}, offExpr) === false
       } finally {
-        if (prevOff === undefined) delete process.env.TLG_DISABLE
-        else process.env.TLG_DISABLE = prevOff
+        if (prevOff === undefined) delete process.env.DGS_DISABLE
+        else process.env.DGS_DISABLE = prevOff
       }
     })())
   check('version bumped to 3.7.0 for single-mode simplification',
@@ -808,7 +808,7 @@ section('S9: same-signature family — every path hot via its page switch, exclu
 
   // (2) 读类窗口回放 off / on 双向：A-B-A 形状随开关真实执行或回放。
   {
-    const tmp = mkdtempSync(pathJoin(tmpdir(), 'tlg-s9-read-'))
+    const tmp = mkdtempSync(pathJoin(tmpdir(), 'dgs-s9-read-'))
     writeFileSync(pathJoin(tmp, 'a.txt'), 'A'); writeFileSync(pathJoin(tmp, 'b.txt'), 'B'); writeFileSync(pathJoin(tmp, 'c.txt'), 'C')
     const refs = live({ replayMode: 'off', readReplayMode: 'replay', sideEffectPolicy: 'off', replayExclude: [] })
     const ctx = stubCtx(tmp)
@@ -839,7 +839,7 @@ section('S9: same-signature family — every path hot via its page switch, exclu
   {
     const refs = live({ replayMode: 'off', readReplayMode: 'off', sideEffectPolicy: 'fold', replayExclude: [] })
     const ctx = guardCtx(refs)
-    const tmp = mkdtempSync(pathJoin(tmpdir(), 'tlg-s9-fold-'))
+    const tmp = mkdtempSync(pathJoin(tmpdir(), 'dgs-s9-fold-'))
     const pipe = new MiniPipeline(ctx, makeTools(tmp))
     await call(pipe, 1, 'bash', { command: 'echo hi' })
     await call(pipe, 2, 'bash', { command: 'echo world' })
@@ -870,7 +870,7 @@ section('S9: same-signature family — every path hot via its page switch, exclu
 
   // (4) 排除名单挡读类窗口回放（链式已在 S4 覆盖）。
   {
-    const tmp = mkdtempSync(pathJoin(tmpdir(), 'tlg-s9-exc-'))
+    const tmp = mkdtempSync(pathJoin(tmpdir(), 'dgs-s9-exc-'))
     writeFileSync(pathJoin(tmp, 'a.txt'), 'A'); writeFileSync(pathJoin(tmp, 'b.txt'), 'B')
     const refs = live({ replayMode: 'off', readReplayMode: 'replay', sideEffectPolicy: 'off', replayExclude: [] })
     const ctx = stubCtx(tmp)
@@ -888,7 +888,7 @@ section('S9: same-signature family — every path hot via its page switch, exclu
 
   // (5) 三条路径全 off：同签名重复调用全部真实执行（无回放/折叠横幅）。
   {
-    const tmp = mkdtempSync(pathJoin(tmpdir(), 'tlg-s9-alloff-'))
+    const tmp = mkdtempSync(pathJoin(tmpdir(), 'dgs-s9-alloff-'))
     writeFileSync(pathJoin(tmp, 'a.txt'), 'A'); writeFileSync(pathJoin(tmp, 'b.txt'), 'B')
     const refs = live({ replayMode: 'off', readReplayMode: 'off', sideEffectPolicy: 'off', replayExclude: [] })
     const ctx = stubCtx(tmp)

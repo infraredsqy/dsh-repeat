@@ -1,4 +1,4 @@
-# plugin/ — @local/tool-ledger-guard 插件本体
+# plugin/ — @local/dsh-gateway-stabilizer 插件本体
 
 > 本文件是路牌，≤15 行（硬上限）。
 

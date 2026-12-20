@@ -522,7 +522,7 @@ section('F8: feature switch and synthesis purity')
     offRun.error === undefined && offRun.out.length === switchOff.length
     && offRun.out.every((chunk, at) => JSON.stringify(chunk) === JSON.stringify(switchOff[at])))
 
-  const callId = 'tlg-continue-3-2-1'
+  const callId = 'dgs-continue-3-2-1'
   const chunks = synthesizeRecoveryCall({ blockIndex: 4, callId })
   check('synthesis: closed block, consistent ids/indexes, tool name only ever the recovery tool',
     chunks.length === 3
@@ -633,7 +633,7 @@ section('F9: bounded session table — churn keeps budgets, dedupe, and other sh
 // 无 logger 与有 logger 两种形态下，guard JSONL 文件都必须落盘。
 section('F10: operator audit reaches the guard file sink (logger-less and logger-hosted)')
 {
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-guardlog-'))
+  const tmp = mkdtempSync(join(tmpdir(), 'dgs-guardlog-'))
   const prevUserProfile = process.env.USERPROFILE
   const prevHome = process.env.HOME
   process.env.USERPROFILE = tmp
@@ -642,7 +642,7 @@ section('F10: operator audit reaches the guard file sink (logger-less and logger
   delete bare.logger // headless 形态：宿主不提供 logger（或无 exporter 等价不可达）
   bare.systemPrompt = { sections: [], section() {} }
   guard.apply(bare, {})
-  const sinkFile = join(tmp, '.dsh', 'logs', 'tool-ledger-guard.log')
+  const sinkFile = join(tmp, '.dsh', 'logs', 'dsh-gateway-stabilizer.log')
   await recordStep(bare, { turn: 1, step: 1 })
   const run = await runFallback(bare, loopRequest(), [text(0, 'incomplete'), stop()])
   const raw = existsSync(sinkFile) ? readFileSync(sinkFile, 'utf8') : ''
@@ -847,8 +847,8 @@ section('F15: a new turn resets only that session; other sessions are untouched'
     rA.error === undefined && rA.out.filter(isSyntheticBlock).length === 1
     && rB1.error === undefined && rB1.out.filter(isSyntheticBlock).length === 1
     && rB2.error === undefined && rB2.out.filter(isSyntheticBlock).length === 1
-    && logs.some(line => line.includes('tlg-continue-2-1-1') && line.includes('(1/3 this turn'))
-    && logs.some(line => line.includes('tlg-continue-5-3-2') && line.includes('(2/3 this turn')))
+    && logs.some(line => line.includes('dgs-continue-2-1-1') && line.includes('(1/3 this turn'))
+    && logs.some(line => line.includes('dgs-continue-5-3-2') && line.includes('(2/3 this turn')))
   check('every state update keeps one bounded table with no timer-based or whole-table reset',
     state.fallbackSessions.size === 2
     && typeof MAX_FALLBACK_SESSIONS === 'number' && MAX_FALLBACK_SESSIONS === 512)

@@ -2,7 +2,7 @@
 
 欢迎来到 **dsh-repeat** 👋
 
-这是 **DSH（DeepSeek Harness）** 稳定性插件 [`@local/tool-ledger-guard`](plugin/README.md) 及其回归测试与本地隔离测试台的维护仓库。
+这是 **DSH（DeepSeek Harness）** 稳定性插件 [`@local/dsh-gateway-stabilizer`](plugin/README.md) 及其回归测试与本地隔离测试台的维护仓库。
 
 一句话目标：**当上游网关不太靠谱时，帮模型保住一个干净、可预测的运行环境——把磕碰吸收在底座，让模型以为自己就在健康环境里干活。**
 
@@ -29,7 +29,7 @@
 - **静默滤嘴（同签名重放族）**：涵盖链式重放、读类窗口回放与副作用折叠（共享排除名单）及并发 in-flight 去重；另配写文件指纹、卡片幂等与答案重放、破坏性近重复拦截与失败写入提示。
 - **缺口看门狗（干净视角）**：以模型本轮实际收到的最终 `llm/stream` 请求（`options.messages`）为对照面判定已结算结果是否缺失，零上下文写入，只做操作者侧遥测与老化告警。
 - **`<<<TURN_END>>>` 协议与 `turn_continue` 兜底**：单一常驻模式，无档位切换。系统提示词教模型收尾打印 `<<<TURN_END>>>`，输出流里跨 chunk 剥除标记；遇到明确残缺步时，合成一次 `turn_continue` 工具调用把模型拉起来，按回合限次且耗尽即交还操作者。
-- **设置页与热更新**：免构建的 DSH 设置页分区（首屏 2 张核心开关卡片 + 默认折叠的「高级」），支持双向即时生效；免装机预览见 [design/settings-preview.html](design/settings-preview.html)；保留 `TLG_DISABLE=1` 作为启动级 A/B 总开关。
+- **设置页与热更新**：免构建的 DSH 设置页分区（首屏 2 张核心开关卡片 + 默认折叠的「高级」），支持双向即时生效；免装机预览见 [design/settings-preview.html](design/settings-preview.html)；保留 `DGS_DISABLE=1` 作为启动级 A/B 总开关。
 - **本地隔离测试台**：内建真 DSH headless + 确定性假模型/假网关，覆盖健康回合与各类故障注入场景。
 
 > 完整设计边界、不变量与取舍请以 [docs/CLEAN-VIEW-WATCHDOG.md](docs/CLEAN-VIEW-WATCHDOG.md) 为准。
@@ -47,7 +47,7 @@
 
 | 路径 | 说明 |
 |---|---|
-| `plugin/` | 插件本体 `@local/tool-ledger-guard`（零依赖、零构建 bundle） |
+| `plugin/` | 插件本体 `@local/dsh-gateway-stabilizer`（零依赖、零构建 bundle） |
 | `tests/` | 离线回归、会话合法性、残缺续走与设置页测试 |
 | `tools/` | 仓库工具，含本地真 DSH 隔离测试台 `tools/testbed/` |
 | `docs/` | 设计正本、历史复盘、部署升级手册与文档规范 |

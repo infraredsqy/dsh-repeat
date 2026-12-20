@@ -1,5 +1,5 @@
 /**
- * tool-ledger-guard — per-agent tool-call ledger with same-signature replay,
+ * dsh-gateway-stabilizer — per-agent gateway stabilizer with same-signature replay,
  * mutation fingerprints, user-card idempotency, answered-card variant replay,
  * destructive-command near-duplicate annotation, and an escalated re-anchor
  * notice.
@@ -69,7 +69,7 @@
  *        component A watches agent/assistant-stream and classifies every
  *        attempt per the SEND-SIDE-20261217 five-silence taxonomy (empty
  *        shell / stream cut / unclosed or orphan blocks / abandoned /
- *        healthy) into ~/.dsh/logs/tool-ledger-guard-stream.log (JSONL);
+ *        healthy) into ~/.dsh/logs/dsh-gateway-stabilizer-stream.log (JSONL);
  *        component B lints the declaration-tail shape (declared action +
  *        zero tool calls — the #290/#295 shapes) at agent/turn-stopping and
  *        steers ONE rate-limited continuation reminder (the documented
@@ -94,10 +94,10 @@
  * protocol), and fallback-continue (turn_continue recovery tool).
  *
  * The settings page (plugin/lib/client.js) edits the volatile Config fields
- * live on the next request/turn with no restart. `TLG_DISABLE=1` remains a
+ * live on the next request/turn with no restart. `DGS_DISABLE=1` remains a
  * boot-time kill-switch for A/B runs.
  *
- * @module @local/tool-ledger-guard
+ * @module @local/dsh-gateway-stabilizer
  */
 
 import { appendFileSync, mkdirSync } from 'node:fs'
@@ -143,7 +143,7 @@ import {
   wrapStreamForFallback,
 } from './lib/fallback-continue.js'
 
-export const name = 'tool-ledger-guard'
+export const name = 'dsh-gateway-stabilizer'
 
 /** Cordis service dependencies. */
 export const inject = ['tools']
@@ -155,7 +155,7 @@ export const inject = ['tools']
 /** The replay banner prepended to a cached result's content. */
 function replayBanner(entry, nowIso) {
   return [
-    '[tool-ledger-guard] replayed: NOT re-executed.',
+    '[dsh-gateway-stabilizer] replayed: NOT re-executed.',
     `first_executed_at: ${entry.firstAtIso} | original_call_id: ${entry.firstCallId} | replayed_at: ${nowIso}`,
     freshnessNote(entry),
     '>> outcome:',
@@ -168,7 +168,7 @@ function replayBanner(entry, nowIso) {
  */
 function sideEffectFoldBanner(entry, nowIso) {
   return [
-    '[tool-ledger-guard] side-effect fold: NOT re-executed — this exact action already ran in this round.',
+    '[dsh-gateway-stabilizer] side-effect fold: NOT re-executed — this exact action already ran in this round.',
     `first_executed_at: ${entry.firstAtIso} | original_call_id: ${entry.firstCallId} | folded_at: ${nowIso}`,
     'The outcome below is the FIRST execution\'s result and stands as the only effect.',
     'Do not re-issue this call; for a genuinely new action change the arguments materially or wait for fresh user input.',
@@ -188,7 +188,7 @@ function answeredReplayBanner(info, nowIso) {
   const mappingParts = mapping.map(item =>
     `"${item.from}" → "${item.to}" (${typeof item.sim === 'number' ? Math.round(item.sim * 100) : '?'}%)`)
   const lines = [
-    '[tool-ledger-guard] answered-replay: NOT re-asked.',
+    '[dsh-gateway-stabilizer] answered-replay: NOT re-asked.',
     `This same question was already answered by the user at ${at}`,
     `(original call ${originalCallId}, intent similarity ${percent}%);`,
     'the answer below is that user\'s actual choice, not a new answer.',
@@ -221,11 +221,11 @@ const cardDenyReason = (tool, pending) => [
  * @param config - validated {@link Config}.
  */
 export function apply(ctx, config) {
-  // v2.3 A/B kill-switch — TLG_DISABLE=1 makes apply() a no-op: no listeners,
+  // v2.3 A/B kill-switch — DGS_DISABLE=1 makes apply() a no-op: no listeners,
   // no receipts, no nudges, no observe writes. Set the env var before DSH
   // starts to A/B the guard's effect on NOEMIT rate (#296 case file).
-  if (process.env.TLG_DISABLE === '1') {
-    console.warn('[tool-ledger-guard] TLG_DISABLE=1 — pass-through: guard not installed (A/B kill-switch)')
+  if (process.env.DGS_DISABLE === '1') {
+    console.warn('[dsh-gateway-stabilizer] DGS_DISABLE=1 — pass-through: guard not installed (A/B kill-switch)')
     return
   }
   const cfg = config ?? {}
@@ -290,70 +290,70 @@ export function apply(ctx, config) {
 
   // Fail-loud validation (mirrors repeat-tool-reminder's contract).
   if (!Number.isInteger(replayAfter) || replayAfter < 2) {
-    throw new Error(`tool-ledger-guard: invalid replayAfter ${replayAfter} — must be an integer >= 2`)
+    throw new Error(`dsh-gateway-stabilizer: invalid replayAfter ${replayAfter} — must be an integer >= 2`)
   }
   if (!['all', 'mutating', 'off'].includes(replayMode)) {
-    throw new Error(`tool-ledger-guard: invalid replayMode "${replayMode}" — must be all | mutating | off`)
+    throw new Error(`dsh-gateway-stabilizer: invalid replayMode "${replayMode}" — must be all | mutating | off`)
   }
   if (!['any', 'same-signature'].includes(cardPendingPolicy)) {
-    throw new Error(`tool-ledger-guard: invalid cardPendingPolicy "${cardPendingPolicy}" — must be any | same-signature`)
+    throw new Error(`dsh-gateway-stabilizer: invalid cardPendingPolicy "${cardPendingPolicy}" — must be any | same-signature`)
   }
   if (!Number.isInteger(reanchorAfter) || reanchorAfter < 3) {
-    throw new Error(`tool-ledger-guard: invalid reanchorAfter ${reanchorAfter} — must be an integer >= 3`)
+    throw new Error(`dsh-gateway-stabilizer: invalid reanchorAfter ${reanchorAfter} — must be an integer >= 3`)
   }
   if (!['off', 'annotate', 'deny'].includes(destructiveGuard)) {
-    throw new Error(`tool-ledger-guard: invalid destructiveGuard "${destructiveGuard}" — must be off | annotate | deny`)
+    throw new Error(`dsh-gateway-stabilizer: invalid destructiveGuard "${destructiveGuard}" — must be off | annotate | deny`)
   }
   if (!Number.isFinite(destructiveSimilarity) || destructiveSimilarity < 0.5 || destructiveSimilarity > 1) {
-    throw new Error(`tool-ledger-guard: invalid destructiveSimilarity ${destructiveSimilarity} — must be within 0.5..1`)
+    throw new Error(`dsh-gateway-stabilizer: invalid destructiveSimilarity ${destructiveSimilarity} — must be within 0.5..1`)
   }
   if (!Number.isInteger(destructiveWindowMs) || destructiveWindowMs < 1) {
-    throw new Error(`tool-ledger-guard: invalid destructiveWindowMs ${destructiveWindowMs} — must be an integer >= 1`)
+    throw new Error(`dsh-gateway-stabilizer: invalid destructiveWindowMs ${destructiveWindowMs} — must be an integer >= 1`)
   }
   if (!Number.isInteger(argumentsPreviewChars) || argumentsPreviewChars < 1) {
-    throw new Error(`tool-ledger-guard: invalid argumentsPreviewChars ${argumentsPreviewChars} — must be an integer >= 1`)
+    throw new Error(`dsh-gateway-stabilizer: invalid argumentsPreviewChars ${argumentsPreviewChars} — must be an integer >= 1`)
   }
   if (!Number.isInteger(ledgerSize) || ledgerSize < 1) {
-    throw new Error(`tool-ledger-guard: invalid ledgerSize ${ledgerSize} — must be an integer >= 1`)
+    throw new Error(`dsh-gateway-stabilizer: invalid ledgerSize ${ledgerSize} — must be an integer >= 1`)
   }
   if (!['off', 'replay', 'annotate'].includes(cardAnswerReplay)) {
-    throw new Error(`tool-ledger-guard: invalid cardAnswerReplay "${cardAnswerReplay}" — must be off | replay | annotate`)
+    throw new Error(`dsh-gateway-stabilizer: invalid cardAnswerReplay "${cardAnswerReplay}" — must be off | replay | annotate`)
   }
   if (!Number.isInteger(cardAnswerWindowMs) || cardAnswerWindowMs < 1000) {
-    throw new Error(`tool-ledger-guard: invalid cardAnswerWindowMs ${cardAnswerWindowMs} — must be an integer >= 1000`)
+    throw new Error(`dsh-gateway-stabilizer: invalid cardAnswerWindowMs ${cardAnswerWindowMs} — must be an integer >= 1000`)
   }
   if (!Number.isFinite(cardAnswerSimilarity) || cardAnswerSimilarity < 0.3 || cardAnswerSimilarity > 1) {
-    throw new Error(`tool-ledger-guard: invalid cardAnswerSimilarity ${cardAnswerSimilarity} — must be within 0.3..1`)
+    throw new Error(`dsh-gateway-stabilizer: invalid cardAnswerSimilarity ${cardAnswerSimilarity} — must be within 0.3..1`)
   }
   if (!['off', 'fuzzy'].includes(cardLabelMapping)) {
-    throw new Error(`tool-ledger-guard: invalid cardLabelMapping "${cardLabelMapping}" — must be off | fuzzy`)
+    throw new Error(`dsh-gateway-stabilizer: invalid cardLabelMapping "${cardLabelMapping}" — must be off | fuzzy`)
   }
   if (!Number.isFinite(cardLabelMapSimilarity) || cardLabelMapSimilarity < 0.05 || cardLabelMapSimilarity > 1) {
-    throw new Error(`tool-ledger-guard: invalid cardLabelMapSimilarity ${cardLabelMapSimilarity} — must be within 0.05..1`)
+    throw new Error(`dsh-gateway-stabilizer: invalid cardLabelMapSimilarity ${cardLabelMapSimilarity} — must be within 0.05..1`)
   }
   if (!['off', 'annotate'].includes(staleWriteHint)) {
-    throw new Error(`tool-ledger-guard: invalid staleWriteHint "${staleWriteHint}" — must be off | annotate`)
+    throw new Error(`dsh-gateway-stabilizer: invalid staleWriteHint "${staleWriteHint}" — must be off | annotate`)
   }
   if (!Number.isInteger(staleWriteWindowMs) || staleWriteWindowMs < 1000) {
-    throw new Error(`tool-ledger-guard: invalid staleWriteWindowMs ${staleWriteWindowMs} — must be an integer >= 1000`)
+    throw new Error(`dsh-gateway-stabilizer: invalid staleWriteWindowMs ${staleWriteWindowMs} — must be an integer >= 1000`)
   }
   if (!['off', 'annotate', 'replay'].includes(readReplayMode)) {
-    throw new Error(`tool-ledger-guard: invalid readReplayMode "${readReplayMode}" — must be off | annotate | replay`)
+    throw new Error(`dsh-gateway-stabilizer: invalid readReplayMode "${readReplayMode}" — must be off | annotate | replay`)
   }
   if (!['off', 'fold'].includes(sideEffectPolicy)) {
-    throw new Error(`tool-ledger-guard: invalid sideEffectPolicy "${sideEffectPolicy}" — must be off | fold`)
+    throw new Error(`dsh-gateway-stabilizer: invalid sideEffectPolicy "${sideEffectPolicy}" — must be off | fold`)
   }
   if (!Number.isInteger(sideEffectFoldWindowMs) || sideEffectFoldWindowMs <= 0) {
-    throw new Error(`tool-ledger-guard: invalid sideEffectFoldWindowMs ${sideEffectFoldWindowMs} — must be a positive integer (ms)`)
+    throw new Error(`dsh-gateway-stabilizer: invalid sideEffectFoldWindowMs ${sideEffectFoldWindowMs} — must be a positive integer (ms)`)
   }
   if (!Number.isInteger(readReplayWindowMs) || readReplayWindowMs < 1000) {
-    throw new Error(`tool-ledger-guard: invalid readReplayWindowMs ${readReplayWindowMs} — must be an integer >= 1000`)
+    throw new Error(`dsh-gateway-stabilizer: invalid readReplayWindowMs ${readReplayWindowMs} — must be an integer >= 1000`)
   }
   if (!['off', 'annotate'].includes(receiptCheck)) {
-    throw new Error(`tool-ledger-guard: invalid receiptCheck "${receiptCheck}" — must be off | annotate`)
+    throw new Error(`dsh-gateway-stabilizer: invalid receiptCheck "${receiptCheck}" — must be off | annotate`)
   }
   if (!Number.isInteger(receiptWindowMs) || receiptWindowMs < 0) {
-    throw new Error(`tool-ledger-guard: invalid receiptWindowMs ${receiptWindowMs} — must be an integer >= 0 (0 = whole session)`)
+    throw new Error(`dsh-gateway-stabilizer: invalid receiptWindowMs ${receiptWindowMs} — must be an integer >= 0 (0 = whole session)`)
   }
 
   const defaultReplayExclude = [
@@ -377,9 +377,9 @@ export function apply(ctx, config) {
   // guard's own JSONL file under ~/.dsh/logs/ is the durable audit copy and
   // is ALWAYS written. The fallback continuation's inject/budget audit lines
   // are operator evidence and must survive logger-void hosts (v3.3.0).
-  const guardLogPath = pathJoin(osHomedir(), '.dsh', 'logs', 'tool-ledger-guard.log')
+  const guardLogPath = pathJoin(osHomedir(), '.dsh', 'logs', 'dsh-gateway-stabilizer.log')
   const log = (level, message) => {
-    const line = `[tool-ledger-guard] ${message}`
+    const line = `[dsh-gateway-stabilizer] ${message}`
     try {
       ctx.logger?.[level]?.(line)
     } catch {
@@ -406,7 +406,7 @@ export function apply(ctx, config) {
     log('warn', `deprecated config key(s) ignored in single-mode v3.7+: ${foundLegacyKeys.join(', ')} (remove them from your profile config; fallbackContinue controls turn_continue injection)`)
   }
   if (process.env.TLG_V3 !== undefined && String(process.env.TLG_V3).trim() !== '') {
-    log('warn', `TLG_V3="${process.env.TLG_V3}" ignored in single-mode v3.7+ (use fallbackContinue in settings or TLG_DISABLE=1 to turn the whole plugin off)`)
+    log('warn', `TLG_V3="${process.env.TLG_V3}" ignored in single-mode v3.7+ (use fallbackContinue in settings or DGS_DISABLE=1 to turn the whole plugin off)`)
   }
 
   // -- Live switch readers (v3.5.0 settings hot update) ---------------------
@@ -1186,14 +1186,14 @@ export function apply(ctx, config) {
       const seconds = Math.max(1, Math.round((Date.now() - readRepeatPrior.settledAtMs) / 1000))
       suffix.push({ type: 'text', text: readRepeatPrior.noAnchor === true
         ? [
-          `[tool-ledger-guard] read-repeat (freshness unanchored): this exact call already ran`,
+          `[dsh-gateway-stabilizer] read-repeat (freshness unanchored): this exact call already ran`,
           `${seconds}s ago (call ${readRepeatPrior.callId}), but that cached outcome carries no file`,
           'anchor, so its freshness could not be verified — the result above is a FRESH read',
           'instead of the cache. If the earlier run returned different data, trust THIS result:',
           'it reflects the file as of now.',
         ].join(' ')
         : [
-          `[tool-ledger-guard] read-repeat: this exact call already ran ${seconds}s ago`,
+          `[dsh-gateway-stabilizer] read-repeat: this exact call already ran ${seconds}s ago`,
           `(call ${readRepeatPrior.callId}) and its outcome is in the ledger.`,
           'The result above is very likely identical — repeated identical reads only',
           'burn context; proceed with what you already have, or change the call',
@@ -1224,7 +1224,7 @@ export function apply(ctx, config) {
         if (prior !== undefined) {
           const currentLine = fingerprintLine(failedTarget) ?? 'unknown'
           suffix.push({ type: 'text', text: [
-            `[tool-ledger-guard] stale-write-suspected: this file was modified by your own`,
+            `[dsh-gateway-stabilizer] stale-write-suspected: this file was modified by your own`,
             `earlier ${prior.tool} at ${prior.firstAtIso} (call ${prior.firstCallId});`,
             'if that result never reached your context, your mental model of this file is',
             'stale — read it back (read) before retrying the edit; do not keep editing',
@@ -1538,8 +1538,8 @@ export function apply(ctx, config) {
   // assistant message — so DSH executes it as a real model action and the
   // fixed protocol result reaches the model in the next request. The
   // original output is passed through untouched; the injection is appended
-  // after it and stays identifiable (tool name, `tlg-continue-` call-id
-  // prefix, `[tlg-continue-turn]` result marker, this operator log).
+  // after it and stays identifiable (tool name, `dgs-continue-` call-id
+  // prefix, `[dgs-continue-turn]` result marker, this operator log).
   //
   // This listener is registered LAST on `llm/stream` ON PURPOSE: cordis
   // waterfall order makes the first-registered listener the outermost
@@ -1688,7 +1688,7 @@ export function apply(ctx, config) {
     log('info', 'reminder: if @deepseek-ai/dsh-repeat-tool-reminder is active, add "turn_continue" to its config.exclude to prevent false repeat warnings (see docs/DEPLOY.md)')
   }
 
-  log('info', `active: replayAfter=${replayAfter} mode=${replayMode} reanchorAfter=${reanchorAfter} destructiveGuard=${destructiveGuard} cardAnswerReplay=${cardAnswerReplay}@${cardAnswerSimilarity} labelMap=${cardLabelMapping}@${cardLabelMapSimilarity} staleWriteHint=${staleWriteHint} readReplay=${readReplayMode}@${readReplayWindowMs} receiptCheck=${receiptCheck}(operator-only) sideEffect=${sideEffectPolicy}@${sideEffectFoldWindowMs}ms turnEnd=on fallback=${fallbackEnabled}@${fallbackMaxPerTurn}/turn envDisable=${process.env.TLG_DISABLE === '1'}`)
+  log('info', `active: replayAfter=${replayAfter} mode=${replayMode} reanchorAfter=${reanchorAfter} destructiveGuard=${destructiveGuard} cardAnswerReplay=${cardAnswerReplay}@${cardAnswerSimilarity} labelMap=${cardLabelMapping}@${cardLabelMapSimilarity} staleWriteHint=${staleWriteHint} readReplay=${readReplayMode}@${readReplayWindowMs} receiptCheck=${receiptCheck}(operator-only) sideEffect=${sideEffectPolicy}@${sideEffectFoldWindowMs}ms turnEnd=on fallback=${fallbackEnabled}@${fallbackMaxPerTurn}/turn envDisable=${process.env.DGS_DISABLE === '1'}`)
 }
 
 /**
@@ -1708,7 +1708,7 @@ function readLive(value, fallback) {
 function StringArray(value, fallback) {
   if (value === undefined) return fallback
   if (!Array.isArray(value) || value.some(item => typeof item !== 'string')) {
-    throw new Error('tool-ledger-guard: expected an array of strings')
+    throw new Error('dsh-gateway-stabilizer: expected an array of strings')
   }
   return value
 }
@@ -1718,7 +1718,7 @@ function WildcardArray(value, fallback) {
   const sources = value === undefined ? fallback : value
   if (sources === undefined || sources === null) return []
   if (!Array.isArray(sources) || sources.some(item => typeof item !== 'string')) {
-    throw new Error('tool-ledger-guard: expected an array of pattern strings')
+    throw new Error('dsh-gateway-stabilizer: expected an array of pattern strings')
   }
   return sources.map(wildcardToRegExp)
 }
@@ -1727,7 +1727,7 @@ function WildcardArray(value, fallback) {
 function PatternArray(value, fallback) {
   const sources = value === undefined ? fallback : value
   if (!Array.isArray(sources) || sources.some(item => typeof item !== 'string')) {
-    throw new Error('tool-ledger-guard: expected an array of regex-source strings')
+    throw new Error('dsh-gateway-stabilizer: expected an array of regex-source strings')
   }
   return sources.map(source => new RegExp(source, 'i'))
 }

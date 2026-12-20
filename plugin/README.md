@@ -1,4 +1,4 @@
-# tool-ledger-guard（@local/tool-ledger-guard）
+# dsh-gateway-stabilizer（@local/dsh-gateway-stabilizer）
 
 DSH（DeepSeek Harness）profile 级插件：按 agent 记录工具调用与结果去向，让不可靠上游链路对模型透明。版本以 `package.json` 为准；装在 profile 里，不修改 DSH 本体。
 
@@ -12,7 +12,7 @@ DSH（DeepSeek Harness）profile 级插件：按 agent 记录工具调用与结�
 
 ## 操作者侧信号
 
-全部基础设施信号只进操作者日志（同步留档 `~/.dsh/logs/tool-ledger-guard.log`）：
+全部基础设施信号只进操作者日志（同步留档 `~/.dsh/logs/dsh-gateway-stabilizer.log`）：
 
 1. `settlement gap detected` — 最终请求缺了某条已结算结果或用户消息（每缺口一次）。
 2. `operator alert` — 同一缺口连续 `ESCALATION_AGING_LIMIT`（默认 3）步未愈合。
@@ -21,7 +21,7 @@ DSH（DeepSeek Harness）profile 级插件：按 agent 记录工具调用与结�
 5. `fallback: injected` / `fallback budget exhausted` — 残缺续走触发与预算耗尽。
 6. `volatile config updated: <字段>` — 设置页热更新提交。
 
-## 设置页（DSH 设置里的「工具护栏」分区）
+## 设置页（DSH 设置里的「网关稳态仪」分区）
 
 首次安装或升级后重装并重启一次 DSH 即可看到分区（`lib/client.js` 免构建客户端注册）；之后改动无需重启，暴露的开关**双向即时生效**。免装机预览可直接用浏览器打开 `../design/settings-preview.html`（直连本文件）。
 
@@ -31,12 +31,12 @@ DSH（DeepSeek Harness）profile 级插件：按 agent 记录工具调用与结�
 2. **残缺续走**（标有 `TURN_END 协议常驻`）：主开关控制 `fallbackContinue`（默认 `true`；关闭即注销 `turn_continue`，打开即重新注册）；展开后可调每回合上限（`fallbackMaxPerTurn`，整数 ≥ 1）。
 3. **高级**（默认收起）：看门狗遥测（`annotate` / `off`）与排除名单（每行一个工具名，作用于三项去重策略；误删 `turn_continue` 或轮询工具可能影响正常流程）。
 
-`TLG_DISABLE=1` 为启动级总开关，生效时整页停用并显示横幅（`cordis.patch.yml` 的 `envLockDisable` 启动表达式负责把该事实传给页面，不要手改）。
+`DGS_DISABLE=1` 为启动级总开关，生效时整页停用并显示横幅（`cordis.patch.yml` 的 `envLockDisable` 启动表达式负责把该事实传给页面，不要手改）。
 
 ## 配置与环境开关
 
 全部配置键与默认值以 **`lib/config.js`** 为准（`apply()` 末尾的 `active:` 汇总行只打印核心摘要）。环境开关：
 
-- `TLG_DISABLE=1` — 整体禁用（零监听、零恢复工具），用于 A/B；unset 并重启后恢复。
+- `DGS_DISABLE=1` — 整体禁用（零监听、零恢复工具），用于 A/B；unset 并重启后恢复。
 
 安装、升级与验证见 `../docs/DEPLOY.md`；测试入口见 `../REPRODUCE.md`；设计正本见 `../docs/CLEAN-VIEW-WATCHDOG.md`；历史复盘见 `../docs/HISTORY-POSTMORTEM.md`。

@@ -42,7 +42,7 @@
 
 ## 输出与边界
 
-`--out` 下每臂 `arm-<臂名>/`：`gateway/`（DSH 原始请求、实际转发请求、结构化 diff、模型原始/交付 SSE、`gw-requests.jsonl`）、`model/`、`session-*.jsonl`、`headless-events.jsonl`、`headless-stderr.log`、`tool-ledger-guard.log`（操作者审计）、`resume-*`（恢复 leg）、`summary.json`（断言逐条给出 pass/observed）。
+`--out` 下每臂 `arm-<臂名>/`：`gateway/`（DSH 原始请求、实际转发请求、结构化 diff、模型原始/交付 SSE、`gw-requests.jsonl`）、`model/`、`session-*.jsonl`、`headless-events.jsonl`、`headless-stderr.log`、`dsh-gateway-stabilizer.log`（操作者审计）、`resume-*`（恢复 leg）、`summary.json`（断言逐条给出 pass/observed）。
 
 - 请求路径故障只改写转发给模型的副本，DSH 无回程信号、不可判定。
 - 适配器内部重试（空流、断流、吞正文）发生在插件 seam 下游，插件不可见。

@@ -91,9 +91,9 @@ console.log('\n== A: the old tool-message-through-user-channel shape fails real 
 
 // Exactly what the removed writer produced, exactly how the loop persisted it.
 const OLD_REPAIR_MESSAGE = {
-  id: 'tlg-repair-call_X', role: 'tool', toolCallId: 'call_X',
+  id: 'dgs-repair-call_X', role: 'tool', toolCallId: 'call_X',
   content: [{ type: 'text', text: 'A-content' }],
-  source: { kind: 'tool-ledger-guard', form: 'silent-repair', callId: 'call_X' },
+  source: { kind: 'dsh-gateway-stabilizer', form: 'silent-repair', callId: 'call_X' },
 }
 const poisoned = reseq([
   ev('turn/start', { turn: 0 }),

@@ -10,7 +10,7 @@ import { toolCallsOf } from './evidence.mjs';
 //                   的字节」为准，假模型落盘的请求体是第二印证。
 //   session       — DSH 会话记录（解码 JSONL 事件）。
 //   operator      — headless 退出状态/finalReason、stderr、插件观测日志
-//                   （tool-ledger-guard stream log 的五沉默分类）。
+//                   （dsh-gateway-stabilizer stream log 的五沉默分类）。
 // 断言期望值按「当前插件基线实测」校准；断言失败 = 行为相对基线漂移（看门
 // 狗修复后复核的信号），不是测试台自身故障。
 const V3_MARKER = '<<<TURN_END>>>';
@@ -137,7 +137,7 @@ const SCENARIOS = {
       {
         id: 'operator-quiet-no-fallback',
         scope: 'operator',
-        expect: '健康回合操作者侧零 fallback 信号：enabled 臂须有 guard 操作者日志且零注入行；disabled 臂须实证插件已停用（无 guard/stream 日志、无 TURN_END 系统提示与 turn_continue 工具声明、stderr 含 TLG_DISABLE=1）；headless completed',
+        expect: '健康回合操作者侧零 fallback 信号：enabled 臂须有 guard 操作者日志且零注入行；disabled 臂须实证插件已停用（无 guard/stream 日志、无 TURN_END 系统提示与 turn_continue 工具声明、stderr 含 DGS_DISABLE=1）；headless completed',
         check: (ev) => {
           const g = ev.operator.guardLog ?? {};
           const s = ev.operator.streamLog ?? {};
@@ -245,7 +245,7 @@ const SCENARIOS = {
       {
         id: 'session-recovery-full-chain',
         scope: 'session',
-        expect: '被吞的业务 read 从未执行（零次 read 调用）；插件恰注入一次 turn_continue（tlg-continue- 前缀、序号 -1）且结果非空——原始（空）输出保留，合成调用接在其后',
+        expect: '被吞的业务 read 从未执行（零次 read 调用）；插件恰注入一次 turn_continue（dgs-continue- 前缀、序号 -1）且结果非空——原始（空）输出保留，合成调用接在其后',
         check: (ev) => {
           const ids = ev.session.recoveryCallIds ?? [];
           return {
@@ -258,7 +258,7 @@ const SCENARIOS = {
       {
         id: 'model-saw-recovery-result',
         scope: 'model-visible',
-        expect: '下一次 agent 请求携带 assistant 消息（turn_continue 调用，id tlg-continue-、arguments {}）与 role=tool 结果（[tlg-continue-turn] 开头）——DSH 执行工具、结果回到模型',
+        expect: '下一次 agent 请求携带 assistant 消息（turn_continue 调用，id dgs-continue-、arguments {}）与 role=tool 结果（[dgs-continue-turn] 开头）——DSH 执行工具、结果回到模型',
         check: (ev) => {
           const rs = ev.gateway?.agentResponses ?? [];
           const recoveryResp = findRecoveryStep(rs);
@@ -274,7 +274,7 @@ const SCENARIOS = {
       {
         id: 'session-assistant-shape',
         scope: 'session',
-        expect: '残缺步 assistant 消息形状显式断言（进入通过条件）：原输出（本场景交付正文为空）原样保留——零 text part、无任何伪造文本；合成 turn_continue 调用（tlg-continue- 前缀、arguments {}）作为唯一 tool-call part 接在原输出之后',
+        expect: '残缺步 assistant 消息形状显式断言（进入通过条件）：原输出（本场景交付正文为空）原样保留——零 text part、无任何伪造文本；合成 turn_continue 调用（dgs-continue- 前缀、arguments {}）作为唯一 tool-call part 接在原输出之后',
         check: (ev) => {
           const shape = committedRecoveryShape(ev.session.assistantMessages, null);
           return {
@@ -411,7 +411,7 @@ const SCENARIOS = {
       {
         id: 'session-assistant-shape',
         scope: 'session',
-        expect: '残缺步 assistant 消息形状显式断言（进入通过条件）：原输出逐字符保留在唯一 text part（恰为网关交付的截断正文），合成 turn_continue 调用（tlg-continue- 前缀、arguments {}）作为 tool-call part 接在其后',
+        expect: '残缺步 assistant 消息形状显式断言（进入通过条件）：原输出逐字符保留在唯一 text part（恰为网关交付的截断正文），合成 turn_continue 调用（dgs-continue- 前缀、arguments {}）作为 tool-call part 接在其后',
         check: (ev) => {
           const applied = (ev.gateway?.agentResponses ?? []).find((x) => x.entry.applied === true);
           const delivered = applied ? applied.outInfo.content : null;
@@ -427,7 +427,7 @@ const SCENARIOS = {
       {
         id: 'model-saw-original-plus-call',
         scope: 'model-visible',
-        expect: '下一次 agent 请求的 assistant 消息形状显式核对：content 恰为网关交付的截断正文（原输出逐字符保留），合成 turn_continue 调用（arguments {}）接在其后，并带 role=tool 协议结果（[tlg-continue-turn] 开头）',
+        expect: '下一次 agent 请求的 assistant 消息形状显式核对：content 恰为网关交付的截断正文（原输出逐字符保留），合成 turn_continue 调用（arguments {}）接在其后，并带 role=tool 协议结果（[dgs-continue-turn] 开头）',
         check: (ev) => {
           const rs = ev.gateway?.agentResponses ?? [];
           const applied = rs.find((x) => x.entry.applied === true);
@@ -525,7 +525,7 @@ const SCENARIOS = {
       {
         id: 'session-recovery-full-chain',
         scope: 'session',
-        expect: '残缺步的原始正文保留在其 assistant 消息里、合成 turn_continue 接在同消息之后（tlg-continue- 前缀、序号 -1）；业务 read 恰执行 1 次、两个结果均非空',
+        expect: '残缺步的原始正文保留在其 assistant 消息里、合成 turn_continue 接在同消息之后（dgs-continue- 前缀、序号 -1）；业务 read 恰执行 1 次、两个结果均非空',
         check: (ev) => {
           const ids = ev.session.recoveryCallIds ?? [];
           const preserving = (ev.session.assistantMessages ?? []).find((m) => (m.toolCallIds ?? []).some((c) => String(c).startsWith(RECOVERY_CALL_PREFIX)));
@@ -540,7 +540,7 @@ const SCENARIOS = {
       {
         id: 'model-saw-recovery-result',
         scope: 'model-visible',
-        expect: '下一次 agent 请求携带 assistant 消息（turn_continue 调用）与 role=tool 结果（[tlg-continue-turn] 开头），且随后的收口响应透传完整标记（健康收尾）',
+        expect: '下一次 agent 请求携带 assistant 消息（turn_continue 调用）与 role=tool 结果（[dgs-continue-turn] 开头），且随后的收口响应透传完整标记（健康收尾）',
         check: (ev) => {
           const rs = ev.gateway?.agentResponses ?? [];
           const recoveryResp = findRecoveryStep(rs);
@@ -986,7 +986,7 @@ const SCENARIOS = {
       {
         id: 'session-exactly-three-injections',
         scope: 'session',
-        expect: '会话恰 3 次恢复调用（tlg-continue- 前缀、序号 -1/-2/-3）+ 1 次业务 read；4 个结果全部非空；无第 4 次恢复调用',
+        expect: '会话恰 3 次恢复调用（dgs-continue- 前缀、序号 -1/-2/-3）+ 1 次业务 read；4 个结果全部非空；无第 4 次恢复调用',
         check: (ev) => {
           const ids = ev.session.recoveryCallIds ?? [];
           return {
@@ -1140,7 +1140,7 @@ const SCENARIOS = {
       {
         id: 'session-recovery-class3',
         scope: 'session',
-        expect: '第三类残缺恰触发一次续走：业务 read 恰执行 1 次、turn_continue 恰 1 次（tlg-continue- 前缀、序号 -1）、两个结果均非空',
+        expect: '第三类残缺恰触发一次续走：业务 read 恰执行 1 次、turn_continue 恰 1 次（dgs-continue- 前缀、序号 -1）、两个结果均非空',
         check: (ev) => {
           const ids = ev.session.recoveryCallIds ?? [];
           return {
@@ -1170,7 +1170,7 @@ const SCENARIOS = {
       {
         id: 'model-saw-original-plus-call',
         scope: 'model-visible',
-        expect: '续走全链路（模型可见面）：下一 agent 请求的 assistant 消息 content 恰为被截断原输出（逐字符），合成 turn_continue 调用接在其后，role=tool 协议结果（[tlg-continue-turn] 开头）随行；恢复响应透传完整标记并以 finish=stop 正常收尾',
+        expect: '续走全链路（模型可见面）：下一 agent 请求的 assistant 消息 content 恰为被截断原输出（逐字符），合成 turn_continue 调用接在其后，role=tool 协议结果（[dgs-continue-turn] 开头）随行；恢复响应透传完整标记并以 finish=stop 正常收尾',
         check: (ev) => {
           const rs = ev.gateway?.agentResponses ?? [];
           const applied = rs.find((x) => x.entry.applied === true);

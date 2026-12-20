@@ -12,7 +12,7 @@ import { fakeUserMessage, fakeToolResult, fakeAssistantMessage, fakeToolUseBlock
 // ---------------------------------------------------------------------------
 {
   section('C34: receipt basis is the final request visible view')
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-c34-'))
+  const tmp = mkdtempSync(join(tmpdir(), 'dgs-c34-'))
   const ctx = stubCtx(tmp)
   guard.apply(ctx, {})
   const sess = makeFakeSession()
@@ -43,7 +43,7 @@ import { fakeUserMessage, fakeToolResult, fakeAssistantMessage, fakeToolUseBlock
 
 section('C34: v2.1.0 window replay downgrade — no freshness anchor means no blind cache')
 {
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-c34-'))
+  const tmp = mkdtempSync(join(tmpdir(), 'dgs-c34-'))
   writeFileSync(join(tmp, 'a.txt'), 'version-1')
   const ctx = stubCtx(tmp)
   guard.apply(ctx, {})
@@ -59,12 +59,12 @@ section('C34: v2.1.0 window replay downgrade — no freshness anchor means no bl
   const r2 = await pipe.run({ callId: 'w2', name: 'read', arguments: args, agent })
   const text2 = (r2.content ?? []).map(block => block.type === 'text' ? block.text : '').join('\n')
   check('window replay: changed file breaks the cache (fresh read sees new content)',
-    !text2.includes('[tool-ledger-guard] replayed') && text2.includes('version-2-longer'))
+    !text2.includes('[dsh-gateway-stabilizer] replayed') && text2.includes('version-2-longer'))
   // Same args again, file unchanged since w2: anchor present → window replay.
   const r3 = await pipe.run({ callId: 'w3', name: 'read', arguments: args, agent })
   const text3 = (r3.content ?? []).map(block => block.type === 'text' ? block.text : '').join('\n')
   check('window replay: unchanged file and valid anchor still replay with the banner',
-    text3.includes('[tool-ledger-guard] replayed') && text3.includes('version-2-longer'))
+    text3.includes('[dsh-gateway-stabilizer] replayed') && text3.includes('version-2-longer'))
   // No-anchor downgrade: an A-B-A read whose arguments carry NO recognized
   // targetPath field has targetPath === undefined, so the window path must
   // run fresh and stamp `freshness unanchored` instead of serving stale cache.
@@ -83,7 +83,7 @@ section('C34: v2.1.0 window replay downgrade — no freshness anchor means no bl
   const textNoAnchor = (rNoAnchor.content ?? []).map(block => block.type === 'text' ? block.text : '').join('\n')
   check('window replay: targetPath === undefined downgrades to fresh read with freshness unanchored stamp',
     pipeNoAnchor.bodyCount('read') === 3
-      && !textNoAnchor.includes('[tool-ledger-guard] replayed')
+      && !textNoAnchor.includes('[dsh-gateway-stabilizer] replayed')
       && textNoAnchor.includes('freshness unanchored'))
   // Vanished anchor target also executes fresh.
   const pipe2 = new MiniPipeline(ctx, makeTools(tmp))
@@ -94,7 +94,7 @@ section('C34: v2.1.0 window replay downgrade — no freshness anchor means no bl
   const r5 = await pipe2.run({ callId: 'w5', name: 'read', arguments: oddArgs, agent })
   const text5 = (r5.content ?? []).map(block => block.type === 'text' ? block.text : '').join('\n')
   check('window replay: vanished target executes fresh (no stale-content serve)',
-    !text5.includes('[tool-ledger-guard] replayed') && text5.includes('MISSING'))
+    !text5.includes('[dsh-gateway-stabilizer] replayed') && text5.includes('MISSING'))
   rmSync(tmp, { recursive: true, force: true })
 }
 
@@ -105,7 +105,7 @@ section('C35b: final-request basis — a request carrying a surfaced result is N
   // receipts). Clean view: the comparison surface is the FULL visible view
   // (deriveMessages ∪ delta) — a delta that drops a result the session still
   // vouches for stays quiet; only a full-view gap is real.
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-c35-'))
+  const tmp = mkdtempSync(join(tmpdir(), 'dgs-c35-'))
   const ctx = stubCtx(tmp)
   guard.apply(ctx, {})
   const sess = makeFakeSession()
@@ -124,7 +124,7 @@ section('C35b: final-request basis — a request carrying a surfaced result is N
 
 section('C36: clean view — a dead receipt seam logs once to the operator, never to the model')
 {
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-c36-'))
+  const tmp = mkdtempSync(join(tmpdir(), 'dgs-c36-'))
   const ctx = stubCtx(tmp)
   guard.apply(ctx, {})
   const brokenSession = { id: 'broken', snapshotEvents: undefined } // seam missing
@@ -149,7 +149,7 @@ section('C37: card answer gaps are operator-side only — the user\'s choice nev
   // fix: the watchdog must NOT push the answer payload into the model view —
   // the pre-step delta is persisted verbatim as user/message events, so any
   // tool-role write there poisons the session. The gap stays operator-side.
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-c37-'))
+  const tmp = mkdtempSync(join(tmpdir(), 'dgs-c37-'))
   const ctx = stubCtx(tmp)
   guard.apply(ctx, {})
   const sess = makeFakeSession()

@@ -1,4 +1,4 @@
-export const V3_SECTION_NAME = 'tool-ledger-guard:turn-end-protocol'
+export const V3_SECTION_NAME = 'dsh-gateway-stabilizer:turn-end-protocol'
 // Between DELIVERABLE_FILE_REFERENCES (9000) and STRUCTURED_OUTPUT (9900) in
 // dsh-system-prompt SECTION_ORDERS; harness tail metadata (>=10000) untouched.
 export const V3_SECTION_ORDER = 9500

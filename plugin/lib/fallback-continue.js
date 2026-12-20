@@ -73,10 +73,10 @@ import { V3_TURN_END_MARKER } from './turn-end.js'
 export const RECOVERY_TOOL_NAME = 'turn_continue'
 
 /** Recognizable prefix of every synthesized call id. */
-export const RECOVERY_CALL_ID_PREFIX = 'tlg-continue-'
+export const RECOVERY_CALL_ID_PREFIX = 'dgs-continue-'
 
 /** Short marker that opens the recovery tool's model-visible result text. */
-export const RECOVERY_RESULT_MARKER = '[tlg-continue-turn]'
+export const RECOVERY_RESULT_MARKER = '[dgs-continue-turn]'
 
 /**
  * The per-session fallback state table's hard cap (one constant, one place).
@@ -342,7 +342,7 @@ export async function* wrapStreamForFallback(inner, env) {
       // model-facing failure narrative.
       shard.judgedSteps.add(shard.step)
       log('warn', `fallback budget exhausted (${used}/${env.maxPerTurn} injections this turn, turn=${shard.turn}) — ending the turn with an error for the operator; no further injection`)
-      throw new FallbackBudgetExhaustedError(`[tool-ledger-guard] turn ended by fallback budget: ${used} incomplete steps this turn received the continuation protocol and still closed without a valid ending; operator attention required (turn=${shard.turn}, last step=${shard.step})`)
+      throw new FallbackBudgetExhaustedError(`[dsh-gateway-stabilizer] turn ended by fallback budget: ${used} incomplete steps this turn received the continuation protocol and still closed without a valid ending; operator attention required (turn=${shard.turn}, last step=${shard.step})`)
     }
     shard.judgedSteps.add(shard.step)
     shard.injections = used + 1

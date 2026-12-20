@@ -1,7 +1,7 @@
 // Suite-level home isolation (review-1 m1): every regular suite drives
 // guard.apply(), and since v3.3.0 the plugin's operator audit is an ALWAYS-ON
 // JSONL file under ~/.dsh/logs/ — without isolation every `node tests/*.mjs`
-// run appends to the REAL user home's tool-ledger-guard.log (the F10 section
+// run appends to the REAL user home's dsh-gateway-stabilizer.log (the F10 section
 // pins the sink behavior but only isolates itself). Importing this module
 // redirects USERPROFILE/HOME to a fresh throwaway home for the whole suite
 // process, so every apply() in every section writes only that temp home and
@@ -12,7 +12,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-const suiteHome = mkdtempSync(join(tmpdir(), 'tlg-suite-home-'))
+const suiteHome = mkdtempSync(join(tmpdir(), 'dgs-suite-home-'))
 process.env.USERPROFILE = suiteHome
 process.env.HOME = suiteHome
 process.on('exit', () => {
