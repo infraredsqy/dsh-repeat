@@ -1,46 +1,42 @@
 # tool-ledger-guard（@local/tool-ledger-guard）
 
-DSH（DeepSeek Harness）插件：按 agent 维护 tool-call 台账——结算回执 + 同签名重放护栏 + 宣告尾检查 + TURN_END 回合收尾协议。当前版本 **v3.0.0**。
+DSH（DeepSeek Harness）profile 级插件：按 agent 记录工具调用与结果去向，让不可靠上游链路对模型透明。版本以 `package.json` 为准；装在 profile 里，不修改 DSH 本体。
 
-## 核心能力
+## 能力（单一模式）
 
-- **结算回执（receipt）**：工具调用结算后，若结果体未进入模型上下文，随下一条消息附回执清单——先对账，再行动。
-- **同签名重放**：对缺失结果体重发「参数完全一致」的调用，护栏返回缓存结果（`replayed: NOT re-executed` + freshness verified），副作用绝不二次执行。
-- **宣告尾检查（declaration lint）**：assistant 消息以「宣告」收尾却无 tool_use 发射时，turn-stopping 检出并（可配置）steer 提醒补发，5min 限频。
-- **TURN_END 回合收尾协议（v3.0.0，Seam 8）**：正向声明替代负向推测——系统提示常驻协议段教模型「计划收手才发 `<<<TURN_END>>>`，计划动手不发」；llm/stream waterfall 把标记从提交历史中剥除（跨分片安全），同时记录标记/工具调用在场性；回合以 completed 收尾且无调用无标记时，shadow 模式只记（遵从率测量仪），active 模式发有界续走 steer（每回合至多 v3MaxSteers=3 次）。
-- **其他护栏**：变更指纹、卡片幂等、破坏性近重复拦截、create 近重复、re-anchor 升级、coveredByHotfix 短前导。
+- **静默滤嘴（同签名重放族）**：链式重放、读类窗口回放与副作用折叠三条路径共享排除名单；并发 in-flight 同签名调用只执行一次；重放返回真实缓存结果（`replayed: NOT re-executed`）。
+- **其他护栏**：写文件变更指纹、卡片待决防重与已答卡片变体回放（含模糊选项映射）、破坏性近重复警告/拦截、re-anchor 升级告警、失败写入 `stale-write-suspected` 提示。
+- **缺口看门狗（干净视角）**：以最终 `llm/stream` 请求的 `options.messages` 为唯一对照面判定已结算结果是否缺失；**零上下文写入**，只做操作者侧日志与连续老化告警。
+- **`<<<TURN_END>>>` 协议（常驻）**：系统提示词注册中性收尾约定，`llm/stream` 跨 chunk 剥除标记，`agent/turn-stopping` 只记录遵从率（不发 user-role steer）。
+- **残缺续走（`turn_continue`）**：步收口明确残缺（无工具调用且无 `TURN_END`、声称有调用但未装配）时，在输出流尾合成一次 `turn_continue` 工具调用，以固定三层中性协议提示拉起下一步；显式 `max-tokens` 截断交还 DSH 原生处理，不被拉起。按回合限次（默认 3），耗尽后以 DSH 错误收场。该工具硬隔离于所有按工具名筛选的护栏之外，会话状态存于有界 LRU 表（512 会话）。设计见 `../docs/CLEAN-VIEW-WATCHDOG.md`。
 
-## v2.3.0 变更
+## 操作者侧信号
 
-1. **`TLG_DISABLE=1` 环境开关**：启动 DSH 前设置该环境变量，`apply()` 直接透传（零监听、零回执、零 nudge、零 observe 写），用于用户侧 A/B 对比。unset 或 `=0` 恢复护栏。
-2. **回执文案纠偏（案卷 #296/#297）**：移除已证伪的「result-delivery channel is wedged: stop retrying」判词，替换为 NOEMIT 教练文案——重放仍只回执 = 模型侧发射缺席（nothing was lost），正确动作是「下一条消息短句（1-2 句）+ 立即调用」；持续则请用户压缩会话（压缩可证复位循环）。
+全部基础设施信号只进操作者日志（同步留档 `~/.dsh/logs/tool-ledger-guard.log`）：
 
-## v3.0.0 变更（PR#3 TURN_END 采纳案，案卷 #301/#302）
+1. `settlement gap detected` — 最终请求缺了某条已结算结果或用户消息（每缺口一次）。
+2. `operator alert` — 同一缺口连续 `ESCALATION_AGING_LIMIT`（默认 3）步未愈合。
+3. `re-anchor signal` — 同签名重放连续超过 `reanchorAfter`（默认 4）次。
+4. `turn-end: marker-compliant stop` / `clean stop WITHOUT marker` — 收尾标记遵从率记录。
+5. `fallback: injected` / `fallback budget exhausted` — 残缺续走触发与预算耗尽。
+6. `volatile config updated: <字段>` — 设置页热更新提交。
 
-1. **协议段注册**：`systemPrompt.section()` 注册常驻协议段（order=9500，落 SECTION_ORDERS 9000–9900 空档），教模型条件标记规则。
-2. **waterfall 剥标记**：`llm/stream` waterfall 只包 chunk 迭代器、不碰深冻结的请求——text-delta 跨分片 holdback + text block-end 全文重写，store/UI 从源头失标记；标记在场性与 tool-call 在场性按 sessionId 记录。
-3. **有界检测处置**：`agent/turn-stopping` 检测「completed 且无调用且无标记」——shadow 只记（`v3 shadow: clean stop WITHOUT marker`），active steer（`buildTurnEndNudgeMessage`，N=3/回合有界，超界 stand down）。
-4. **lint 降级防双 steer**：v3 非 off 时 declaration lint 强制 observe-only（复用既有 `autoNudge=false` 通路）——每回合单一 steer 通道。
-5. **开关**：`TLG_V3=off|shadow|active`（env 优先，非法值告警回落），config `v3Mode` 默认 `shadow`；`TLG_DISABLE=1` 仍然全胜（v3 一并不装）。
+## 设置页（DSH 设置里的「工具护栏」分区）
 
-**生效**：repo==install junction 同址，改完重启 DSH 即生效。**遵从率采集**：shadow 期 grep 日志 `v3: marker-compliant stop`（合规收手）vs `v3 shadow: clean stop WITHOUT marker`（漏报），N≥20 后拍板 `TLG_V3=active`。
+首次安装或升级后重装并重启一次 DSH 即可看到分区（`lib/client.js` 免构建客户端注册）；之后改动无需重启，暴露的开关**双向即时生效**。免装机预览可直接用浏览器打开 `../design/settings-preview.html`（直连本文件）。
 
-## 回执行动协议（模型侧）
+界面采用 3 张默认折叠的卡片（主开关置顶，有覆盖项时头部显示「已自定义 N 项」）：
 
-1. 回执列出已结算但缺结果体的调用 → 先与回执对账。
-2. 缺内容：原样重发该调用（每轮一个）→ 缓存结果随 `replayed` 横幅内联返回。
-3. 要最新盘面：改用实质不同的调用；以结果标志判断成败，勿以「无结果 = 失败」推断。
+1. **重复调用去重**（主开关一键启停三项策略）：展开后可细调链式重放（`all` / `mutating` / `off`）、触发次数（整数 ≥ 2，仅作用于链式重放）、读类窗口回放（`replay` / `annotate` / `off`）、副作用折叠（`fold` / `off`）。
+2. **残缺续走**（标有 `TURN_END 协议常驻`）：主开关控制 `fallbackContinue`（默认 `true`；关闭即注销 `turn_continue`，打开即重新注册）；展开后可调每回合上限（`fallbackMaxPerTurn`，整数 ≥ 1）。
+3. **高级**（默认收起）：看门狗遥测（`annotate` / `off`）与排除名单（每行一个工具名，作用于三项去重策略；误删 `turn_continue` 或轮询工具可能影响正常流程）。
 
-## 配置
+`TLG_DISABLE=1` 为启动级总开关，生效时整页停用并显示横幅（`cordis.patch.yml` 的 `envLockDisable` 启动表达式负责把该事实传给页面，不要手改）。
 
-`replayMode` / `receiptCheck` / `declarationLint` / `autoNudge` / `observe` / `createGuard` / `destructiveGuard` / `v3Mode` / `v3MaxSteers` 等，默认值见 `index.js` 的 `apply()`，设计细节见 `docs/DETAIL.md`。
+## 配置与环境开关
 
-## 案卷
+全部配置键与默认值以 **`lib/config.js`** 为准（`apply()` 末尾的 `active:` 汇总行只打印核心摘要）。环境开关：
 
-[WEDGE-CASE-20261207](../../case/WEDGE-CASE-20261207.md)（#291–#302）：「楔死案」全史——从「tool_use 丢失」误判到 NOEMIT 发射侧定论、v2.3 治理落地、PR#3 TURN_END 方案探测（#299–#301）与 v3.0.0 采纳施工（#302）。
+- `TLG_DISABLE=1` — 整体禁用（零监听、零恢复工具），用于 A/B；unset 并重启后恢复。
 
-## 测试
-
-```bash
-node --test tests/
-```
+安装、升级与验证见 `../docs/DEPLOY.md`；测试入口见 `../REPRODUCE.md`；设计正本见 `../docs/CLEAN-VIEW-WATCHDOG.md`；历史复盘见 `../docs/HISTORY-POSTMORTEM.md`。

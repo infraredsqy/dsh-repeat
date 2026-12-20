@@ -1,0 +1,15 @@
+# @local/tool-ledger-guard bundle layer: mounted by `dsh plugin add` or
+# plugin_manager install_bundle — a profile receives the insert row below on
+# install and can still disable it by id from its own cordis.patch.yml.
+#
+# Declare `inject` explicitly so optional services (`systemPrompt` for the
+# TURN_END protocol section) resolve reliably through the fiber scope.
+# `envLockDisable` is a boot-time diagnostic read by the settings page; do not
+# override it by hand.
+- insert:
+    - id: tool-ledger-guard
+      name: '@local/tool-ledger-guard'
+      inject: [tools, systemPrompt]
+      config:
+        envLockDisable:
+          __jsExpr: "process.env.TLG_DISABLE === '1'"
