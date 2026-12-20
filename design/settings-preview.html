@@ -1,0 +1,1143 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DSH 设置 · 工具护栏（实时预览）</title>
+<!--
+  持续同步的设置页实时预览（免构建、零外部依赖、支持 file:// 直接双击打开）。
+  - 直接加载仓库真实文件 ../plugin/lib/client.js，不复制任何设置项定义、文案或 CSS。
+  - 外壳只模拟 DSH 设置弹窗、主题变量与最小 React / configForms / slots 运行时。
+  - 以后改动 plugin/lib/client.js 后，刷新本页即可看到最新真实界面。
+  - 可选查询参数：?tlg_disable=1（预览 TLG_DISABLE=1 停用横幅）、?theme=light（浅色主题）。
+  - 所有改动仅存在于浏览器内存中，不会写入任何真实配置。
+-->
+<style>
+/* =====================================================================
+ * Preview shell & DSH theme token mappings (dark default + light option)
+ * 插件自身样式由 ../plugin/lib/client.js 注入到 #tlg-settings-style。
+ * ===================================================================== */
+:root,
+html[data-theme="dark"] {
+  color-scheme: dark;
+  --shell-bg: #171719;
+  --shell-rail: #19191b;
+  --shell-top: #151517;
+  --shell-modal: #222325;
+  --shell-surface: #2a2b2e;
+  --shell-surface-hover: #323438;
+  --shell-nav-active: #3a3c40;
+  --shell-border: rgba(255, 255, 255, 0.09);
+  --shell-border-strong: rgba(255, 255, 255, 0.16);
+  --shell-text: #ececef;
+  --shell-text-sec: #a6a8b0;
+  --shell-text-dim: #767880;
+  --shell-mask: rgba(0, 0, 0, 0.54);
+  --shell-shadow: 0 28px 80px rgba(0, 0, 0, 0.58);
+  --shell-scroll: rgba(255, 255, 255, 0.14);
+
+  /* DSH alias tokens consumed by plugin/lib/client.js */
+  --dsw-alias-bg-layer-1: #2a2b2e;
+  --dsw-alias-bg-layer-2: #313236;
+  --dsw-alias-bg-layer-3: #1b1c1e;
+  --dsw-alias-interactive-bg-hover: rgba(255, 255, 255, 0.06);
+  --dsw-alias-interactive-bg-active: rgba(255, 255, 255, 0.1);
+  --dsw-alias-border-l2: rgba(255, 255, 255, 0.09);
+  --dsw-alias-border-l3: rgba(255, 255, 255, 0.15);
+  --dsw-alias-label-primary: #ececef;
+  --dsw-alias-label-secondary: #9b9da6;
+  --dsw-alias-label-tertiary: #787b84;
+  --dsw-alias-link: #3b82f6;
+  --dsw-alias-state-warn-primary: #e8c36a;
+  --dsw-alias-state-warn-tertiary: rgba(230, 184, 76, 0.12);
+  --dsw-alias-state-error-primary: #f06e74;
+  --dsw-alias-state-success-primary: #4cc38a;
+  --dsw-alias-toast-bg: #17181a;
+  --dsw-alias-toast-label: #ececef;
+  --dsw-radius-xs: 6px;
+  --dsw-radius-sm: 7px;
+  --dsw-radius-md: 8px;
+  --dsw-font-family: "Segoe UI", system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+  --ds-font-family-code: "Cascadia Code", "JetBrains Mono", Consolas, ui-monospace, monospace;
+}
+
+html[data-theme="light"] {
+  color-scheme: light;
+  --shell-bg: #f1f2f5;
+  --shell-rail: #f7f8fa;
+  --shell-top: #ffffff;
+  --shell-modal: #ffffff;
+  --shell-surface: #f4f5f7;
+  --shell-surface-hover: #eaecf0;
+  --shell-nav-active: #e8ebf1;
+  --shell-border: rgba(15, 23, 42, 0.09);
+  --shell-border-strong: rgba(15, 23, 42, 0.16);
+  --shell-text: #181a1f;
+  --shell-text-sec: #525866;
+  --shell-text-dim: #7b8190;
+  --shell-mask: rgba(15, 23, 42, 0.28);
+  --shell-shadow: 0 24px 64px rgba(15, 23, 42, 0.18);
+  --shell-scroll: rgba(15, 23, 42, 0.18);
+
+  --dsw-alias-bg-layer-1: #f7f8fa;
+  --dsw-alias-bg-layer-2: #eff1f5;
+  --dsw-alias-bg-layer-3: #f4f5f8;
+  --dsw-alias-interactive-bg-hover: rgba(15, 23, 42, 0.05);
+  --dsw-alias-interactive-bg-active: rgba(15, 23, 42, 0.09);
+  --dsw-alias-border-l2: rgba(15, 23, 42, 0.09);
+  --dsw-alias-border-l3: rgba(15, 23, 42, 0.16);
+  --dsw-alias-label-primary: #181a1f;
+  --dsw-alias-label-secondary: #525866;
+  --dsw-alias-label-tertiary: #7b8190;
+  --dsw-alias-link: #2563eb;
+  --dsw-alias-state-warn-primary: #9a6700;
+  --dsw-alias-state-warn-tertiary: rgba(217, 154, 0, 0.12);
+  --dsw-alias-state-error-primary: #c9333a;
+  --dsw-alias-state-success-primary: #18794e;
+  --dsw-alias-toast-bg: #1f2329;
+  --dsw-alias-toast-label: #f4f5f7;
+}
+
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body {
+  margin: 0;
+  font-family: var(--dsw-font-family);
+  background: var(--shell-bg);
+  color: var(--shell-text);
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+button { font: inherit; color: inherit; }
+
+/* 背景：极简 DSH 主窗口占位 */
+.app { display: flex; flex-direction: column; height: 100vh; }
+.topbar {
+  height: 46px;
+  flex: none;
+  background: var(--shell-top);
+  border-bottom: 1px solid var(--shell-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 14px;
+}
+.session-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--shell-text-sec);
+}
+.session-title .dot { width: 7px; height: 7px; border-radius: 50%; background: #3fae6a; }
+.topbar-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--shell-surface);
+  border: 1px solid var(--shell-border);
+  color: var(--shell-text);
+  border-radius: 8px;
+  padding: 5px 12px;
+  font-size: 13px;
+  cursor: pointer;
+}
+.topbar-btn:hover { background: var(--shell-surface-hover); }
+.app-body { flex: 1; display: flex; min-height: 0; }
+.icon-rail {
+  width: 50px;
+  flex: none;
+  background: var(--shell-rail);
+  border-right: 1px solid var(--shell-border);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 12px 0;
+  gap: 8px;
+}
+.rail-btn {
+  width: 34px;
+  height: 34px;
+  border: none;
+  background: none;
+  border-radius: 8px;
+  color: var(--shell-text-sec);
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+}
+.rail-btn:hover { background: var(--shell-surface); color: var(--shell-text); }
+.chat {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  padding: 24px 36px;
+  min-width: 0;
+}
+.inputbar {
+  max-width: 720px;
+  width: 100%;
+  margin: 0 auto;
+  background: var(--shell-surface);
+  border: 1px solid var(--shell-border);
+  border-radius: 12px;
+  padding: 12px 16px;
+  color: var(--shell-text-dim);
+  font-size: 13px;
+}
+
+/* 设置弹窗壳（对齐 DSH 真实设置弹窗比例与配色） */
+.mask {
+  position: fixed;
+  inset: 0;
+  background: var(--shell-mask);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 100;
+  padding: 20px;
+}
+.mask.hidden { display: none; }
+.modal {
+  width: min(980px, 100%);
+  height: min(740px, 90vh);
+  background: var(--shell-modal);
+  border: 1px solid var(--shell-border);
+  border-radius: 14px;
+  box-shadow: var(--shell-shadow);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.modal-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 18px 22px 14px 28px;
+}
+.modal-title {
+  font-size: 16px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  color: var(--shell-text);
+}
+.head-actions { display: flex; align-items: center; gap: 10px; }
+.ghost-btn {
+  background: transparent;
+  border: 1px solid var(--shell-border-strong);
+  color: var(--shell-text);
+  border-radius: 8px;
+  padding: 5px 12px;
+  font-size: 12.5px;
+  line-height: 18px;
+  cursor: pointer;
+}
+.ghost-btn:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.close-btn {
+  width: 28px;
+  height: 28px;
+  background: transparent;
+  border: none;
+  color: var(--shell-text-sec);
+  border-radius: 6px;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+}
+.close-btn:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--shell-text); }
+
+.modal-body {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+  padding-bottom: 14px;
+}
+
+/* 左侧导航：DSH 内置项 + 插件唯一入口 */
+.settings-nav {
+  width: 220px;
+  flex: none;
+  padding: 14px 12px 18px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  overflow-y: auto;
+}
+.nav-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 8px;
+  color: var(--shell-text-sec);
+  cursor: pointer;
+  background: transparent;
+  border: none;
+  text-align: left;
+  font-size: 13.5px;
+  line-height: 20px;
+  transition: background 120ms ease, color 120ms ease;
+}
+.nav-item:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--shell-text);
+}
+.nav-item.active {
+  background: var(--shell-nav-active);
+  color: var(--shell-text);
+  font-weight: 500;
+}
+.nav-item .ico {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0.85;
+}
+.nav-item.active .ico { opacity: 1; }
+.nav-label {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 右侧内容区 */
+.settings-content {
+  flex: 1;
+  min-width: 0;
+  overflow-y: auto;
+  padding: 14px 36px 28px 28px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--shell-scroll) transparent;
+}
+
+/* DSH 内置项点击占位（非本插件页面） */
+.builtin-placeholder {
+  max-width: 560px;
+  padding: 28px 0;
+  color: var(--shell-text-sec);
+}
+.builtin-placeholder h3 {
+  margin: 0 0 8px;
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--shell-text);
+}
+.builtin-placeholder p {
+  margin: 0 0 18px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--shell-text-dim);
+}
+.builtin-placeholder .back-btn {
+  background: var(--shell-surface);
+  border: 1px solid var(--shell-border-strong);
+  color: var(--shell-text);
+  border-radius: 8px;
+  padding: 6px 14px;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.builtin-placeholder .back-btn:hover { background: var(--shell-surface-hover); }
+
+/* 加载失败提示 */
+.load-error {
+  max-width: 600px;
+  padding: 14px 16px;
+  border: 1px solid var(--dsw-alias-state-error-primary);
+  border-radius: 8px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--dsw-alias-state-error-primary);
+}
+.load-error code {
+  font-family: var(--ds-font-family-code);
+  font-size: 12px;
+}
+
+/* 弹窗外侧：极简预览辅助条（不污染 DSH 设置弹窗内容） */
+.preview-bar {
+  position: fixed;
+  left: 12px;
+  bottom: 8px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  z-index: 150;
+  font-size: 11px;
+  color: var(--shell-text-dim);
+}
+.preview-pill {
+  appearance: none;
+  background: var(--shell-modal);
+  border: 1px solid var(--shell-border);
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--shell-text-sec);
+  cursor: pointer;
+}
+.preview-pill:hover { background: var(--shell-surface-hover); color: var(--shell-text); }
+.preview-pill.is-on {
+  border-color: var(--dsw-alias-state-warn-primary);
+  color: var(--dsw-alias-state-warn-primary);
+}
+.mock-tag {
+  position: fixed;
+  right: 12px;
+  bottom: 10px;
+  font-size: 11px;
+  color: var(--shell-text-dim);
+  z-index: 150;
+  pointer-events: none;
+}
+
+@media (max-width: 720px) {
+  .mask { padding: 8px 8px 34px; }
+  .settings-nav { width: 156px; padding-left: 10px; }
+  .settings-content { padding: 12px 16px 24px; }
+}
+</style>
+</head>
+<body>
+
+<!-- ==================== preview shell：极简 DSH 主窗口 ==================== -->
+<div class="app">
+  <header class="topbar">
+    <div class="session-title"><span class="dot"></span><span>DSH · 设置页实时预览</span></div>
+    <button class="topbar-btn" id="btn-open-settings" type="button">设置</button>
+  </header>
+  <div class="app-body">
+    <nav class="icon-rail" aria-label="侧栏">
+      <button class="rail-btn" type="button" title="会话">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a4 4 0 0 1-4 4H8l-5 3V7a4 4 0 0 1 4-4h10a4 4 0 0 1 4 4z"/></svg>
+      </button>
+      <button class="rail-btn" type="button" title="设置" id="rail-settings">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+      </button>
+    </nav>
+    <main class="chat">
+      <div class="inputbar">发送消息…</div>
+    </main>
+  </div>
+</div>
+
+<!-- ==================== preview shell：DSH 设置弹窗壳 ==================== -->
+<div class="mask" id="settings-mask">
+  <div class="modal" role="dialog" aria-modal="true" aria-label="设置">
+    <div class="modal-head">
+      <div class="modal-title">设置</div>
+      <div class="head-actions">
+        <button class="ghost-btn" id="btn-open-config" type="button">打开配置文件</button>
+        <button class="close-btn" id="btn-close" type="button" aria-label="关闭">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+    </div>
+    <div class="modal-body">
+      <nav class="settings-nav" id="settings-nav" aria-label="设置分类">
+        <button class="nav-item" type="button" data-tab="builtin" data-label="账号与余额">
+          <span class="ico"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M5 20a7 7 0 0 1 14 0"/></svg></span>
+          <span class="nav-label">账号与余额</span>
+        </button>
+        <button class="nav-item" type="button" data-tab="builtin" data-label="通用设置">
+          <span class="ico"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></span>
+          <span class="nav-label">通用设置</span>
+        </button>
+        <button class="nav-item" type="button" data-tab="builtin" data-label="模型">
+          <span class="ico"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="6" rx="7" ry="3"/><path d="M5 6v6c0 1.66 3.13 3 7 3s7-1.34 7-3V6"/><path d="M5 12v6c0 1.66 3.13 3 7 3s7-1.34 7-3v-6"/></svg></span>
+          <span class="nav-label">模型</span>
+        </button>
+        <button class="nav-item" type="button" data-tab="builtin" data-label="Agent 预设">
+          <span class="ico"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="6" r="2.5"/><circle cx="6" cy="17" r="2.5"/><circle cx="18" cy="17" r="2.5"/><path d="M10.4 8.2 7.4 14.8M13.6 8.2l3 6.6M8.5 17h7"/></svg></span>
+          <span class="nav-label">Agent 预设</span>
+        </button>
+        <button class="nav-item" type="button" data-tab="builtin" data-label="远程连接">
+          <span class="ico"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="3" width="10" height="18" rx="2"/><line x1="11" y1="18" x2="13" y2="18"/></svg></span>
+          <span class="nav-label">远程连接</span>
+        </button>
+        <button class="nav-item" type="button" data-tab="builtin" data-label="启动动画">
+          <span class="ico"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></span>
+          <span class="nav-label">启动动画</span>
+        </button>
+        <button class="nav-item active" type="button" data-tab="plugin" id="nav-plugin">
+          <span class="ico"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 5 6v6c0 4.4 3 8.1 7 9 4-.9 7-4.6 7-9V6l-7-3z"/></svg></span>
+          <span class="nav-label" id="nav-plugin-label">工具护栏</span>
+        </button>
+      </nav>
+
+      <div class="settings-content" id="settings-content">
+        <div data-tlg-mount></div>
+        <div class="builtin-placeholder" id="builtin-placeholder" hidden>
+          <h3 id="builtin-title"></h3>
+          <p>这是 DSH 自带的内置设置项，插件不能修改其内容或结构。本插件仅在左侧新增一个入口，右侧内容区直接加载仓库中的 <code>plugin/lib/client.js</code>。</p>
+          <button class="back-btn" id="btn-back-plugin" type="button">返回工具护栏</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 弹窗外侧：仅用于预览状态切换，不属于插件设置页 -->
+<div class="preview-bar" aria-label="预览控制">
+  <button class="preview-pill" id="btn-toggle-disable" type="button">模拟 TLG_DISABLE=1</button>
+  <button class="preview-pill" id="btn-toggle-theme" type="button">切换浅色</button>
+  <span id="preview-source">直连 ../plugin/lib/client.js</span>
+</div>
+<div class="mock-tag">实时预览 · 内存模拟（不写真实配置）</div>
+
+<!-- ==================== 1) 最小 React + ModuleLoader 运行时 ==================== -->
+<script>
+(function (root) {
+  'use strict';
+
+  // --- Minimal keyed/in-place React runtime supporting the hooks used by client.js ---
+  var SVG_NS = 'http://www.w3.org/2000/svg';
+  var SVG_TAGS = { svg: 1, path: 1, circle: 1, ellipse: 1, rect: 1, line: 1, polyline: 1, polygon: 1, g: 1 };
+  var DOM_PROPS = { value: 1, checked: 1, disabled: 1, hidden: 1, readOnly: 1, spellCheck: 1, tabIndex: 1 };
+
+  var currentInstance = null;
+  var hookCursor = 0;
+  var scheduled = false;
+  var rootMount = null;
+  var rootVnode = null;
+  var rootTree = null;
+  var pendingEffects = [];
+
+  function flatten(items, out) {
+    for (var i = 0; i < items.length; i += 1) {
+      var item = items[i];
+      if (item === null || item === undefined || item === false || item === true) continue;
+      if (Array.isArray(item)) flatten(item, out);
+      else out.push(item);
+    }
+    return out;
+  }
+
+  function createElement(type, rawProps) {
+    var props = {};
+    var key = null;
+    if (rawProps !== null && rawProps !== undefined) {
+      for (var k in rawProps) {
+        if (!Object.prototype.hasOwnProperty.call(rawProps, k)) continue;
+        if (k === 'key') key = rawProps[k];
+        else props[k] = rawProps[k];
+      }
+    }
+    var children = [];
+    for (var i = 2; i < arguments.length; i += 1) children.push(arguments[i]);
+    if (children.length > 0) props.children = children.length === 1 ? children[0] : children;
+    return { type: type, key: key, props: props };
+  }
+
+  function depsChanged(prev, next) {
+    if (!prev || !next || prev.length !== next.length) return true;
+    for (var i = 0; i < prev.length; i += 1) {
+      if (!Object.is(prev[i], next[i])) return true;
+    }
+    return false;
+  }
+
+  function scheduleRender() {
+    if (scheduled || !rootMount || !rootVnode) return;
+    scheduled = true;
+    Promise.resolve().then(function () {
+      scheduled = false;
+      renderNow();
+    });
+  }
+
+  function nextHook() {
+    var inst = currentInstance;
+    var index = hookCursor++;
+    if (index >= inst.hooks.length) inst.hooks.push(undefined);
+    return { inst: inst, index: index };
+  }
+
+  function useState(initial) {
+    var h = nextHook();
+    var cell = h.inst.hooks[h.index];
+    if (cell === undefined) {
+      cell = {
+        value: typeof initial === 'function' ? initial() : initial,
+        set: function (next) {
+          var resolved = typeof next === 'function' ? next(cell.value) : next;
+          if (!Object.is(cell.value, resolved)) {
+            cell.value = resolved;
+            scheduleRender();
+          }
+        },
+      };
+      h.inst.hooks[h.index] = cell;
+    }
+    return [cell.value, cell.set];
+  }
+
+  function useMemo(factory, deps) {
+    var h = nextHook();
+    var cell = h.inst.hooks[h.index];
+    if (cell === undefined || depsChanged(cell.deps, deps)) {
+      cell = { value: factory(), deps: deps };
+      h.inst.hooks[h.index] = cell;
+    }
+    return cell.value;
+  }
+
+  function useCallback(fn, deps) {
+    return useMemo(function () { return fn; }, deps);
+  }
+
+  function useEffect(effect, deps) {
+    var h = nextHook();
+    var cell = h.inst.hooks[h.index];
+    if (cell === undefined) {
+      cell = { deps: undefined, cleanup: undefined, effect: effect, hasRun: false };
+      h.inst.hooks[h.index] = cell;
+    }
+    if (!cell.hasRun || depsChanged(cell.deps, deps)) {
+      cell.effect = effect;
+      cell.deps = deps;
+      pendingEffects.push(cell);
+    }
+  }
+
+  function useSyncExternalStore(subscribe, getSnapshot) {
+    var h = nextHook();
+    var value = getSnapshot();
+    var cell = h.inst.hooks[h.index];
+    if (cell === undefined) {
+      cell = { subscribe: null, unsubscribe: null, value: value };
+      h.inst.hooks[h.index] = cell;
+    }
+    cell.value = value;
+    if (cell.subscribe !== subscribe) {
+      if (typeof cell.unsubscribe === 'function') {
+        try { cell.unsubscribe(); } catch (err) { /* ignore cleanup error */ }
+      }
+      cell.subscribe = subscribe;
+      cell.unsubscribe = subscribe(function () {
+        var next = getSnapshot();
+        if (!Object.is(cell.value, next)) {
+          cell.value = next;
+          scheduleRender();
+        }
+      });
+    }
+    return value;
+  }
+
+  function normChildren(props) {
+    if (!props || props.children === undefined || props.children === null) return [];
+    return flatten(Array.isArray(props.children) ? props.children : [props.children], []);
+  }
+
+  function mapEventName(tag, propName) {
+    var lower = propName.slice(2).toLowerCase();
+    if (lower === 'change' && (tag === 'input' || tag === 'textarea')) return 'input';
+    if (lower === 'doubleclick') return 'dblclick';
+    return lower;
+  }
+
+  function setProp(el, tag, name, nextVal, prevVal) {
+    if (name === 'children') return;
+    if (name === 'className') {
+      var cls = nextVal === undefined || nextVal === null ? '' : String(nextVal);
+      if (el.namespaceURI === SVG_NS) el.setAttribute('class', cls);
+      else el.className = cls;
+      return;
+    }
+    if (name === 'style' && nextVal && typeof nextVal === 'object') {
+      if (prevVal && typeof prevVal === 'object') {
+        for (var pk in prevVal) {
+          if (!Object.prototype.hasOwnProperty.call(nextVal, pk)) el.style[pk] = '';
+        }
+      }
+      for (var sk in nextVal) {
+        if (Object.prototype.hasOwnProperty.call(nextVal, sk)) el.style[sk] = nextVal[sk];
+      }
+      return;
+    }
+    if (name.slice(0, 2) === 'on' && name.length > 2) {
+      var ev = mapEventName(tag, name);
+      if (!el.__tlgHandlers) el.__tlgHandlers = {};
+      if (!el.__tlgDispatch) el.__tlgDispatch = {};
+      el.__tlgHandlers[ev] = typeof nextVal === 'function' ? nextVal : null;
+      if (!el.__tlgDispatch[ev]) {
+        el.__tlgDispatch[ev] = function (event) {
+          var handler = el.__tlgHandlers[ev];
+          if (handler) handler(event);
+        };
+        el.addEventListener(ev, el.__tlgDispatch[ev]);
+      }
+      return;
+    }
+    if (DOM_PROPS[name]) {
+      var propValue = name === 'value'
+        ? (nextVal === undefined || nextVal === null ? '' : String(nextVal))
+        : (name === 'tabIndex' ? nextVal : !!nextVal);
+      if (name === 'value' && el.value !== propValue) el.value = propValue;
+      else if (name !== 'value') el[name] = propValue;
+      return;
+    }
+    if (nextVal === undefined || nextVal === null || (nextVal === false && name.indexOf('aria-') !== 0)) {
+      el.removeAttribute(name);
+    } else if (name.indexOf('aria-') === 0) {
+      el.setAttribute(name, String(nextVal));
+    } else if (nextVal === true) {
+      el.setAttribute(name, '');
+    } else {
+      el.setAttribute(name, String(nextVal));
+    }
+  }
+
+  function applyProps(el, tag, prevProps, nextProps) {
+    prevProps = prevProps || {};
+    nextProps = nextProps || {};
+    for (var pk in prevProps) {
+      if (!Object.prototype.hasOwnProperty.call(prevProps, pk)) continue;
+      if (pk === 'children') continue;
+      if (!Object.prototype.hasOwnProperty.call(nextProps, pk)) {
+        setProp(el, tag, pk, undefined, prevProps[pk]);
+      }
+    }
+    for (var nk in nextProps) {
+      if (!Object.prototype.hasOwnProperty.call(nextProps, nk)) continue;
+      if (nk === 'children') continue;
+      if (nk === 'value' || !Object.is(prevProps[nk], nextProps[nk])) {
+        setProp(el, tag, nk, nextProps[nk], prevProps[nk]);
+      }
+    }
+  }
+
+  function unmountTree(node) {
+    if (!node) return;
+    if (node.kind === 'comp') {
+      unmountTree(node.child);
+      for (var i = 0; i < node.hooks.length; i += 1) {
+        var h = node.hooks[i];
+        if (!h) continue;
+        if (typeof h.cleanup === 'function') {
+          try { h.cleanup(); } catch (err) { /* ignore */ }
+          h.cleanup = undefined;
+        }
+        if (typeof h.unsubscribe === 'function') {
+          try { h.unsubscribe(); } catch (err) { /* ignore */ }
+          h.unsubscribe = null;
+        }
+      }
+    } else if (node.kind === 'el') {
+      for (var j = 0; j < node.children.length; j += 1) unmountTree(node.children[j]);
+    }
+  }
+
+  function domOf(node) {
+    if (!node) return null;
+    if (node.kind === 'comp') return domOf(node.child);
+    return node.dom;
+  }
+
+  function matchKey(prevChild, vnode) {
+    if (!prevChild) return false;
+    var isText = typeof vnode === 'string' || typeof vnode === 'number';
+    if (isText) return prevChild.kind === 'text';
+    if (typeof vnode.type === 'function') {
+      return prevChild.kind === 'comp' && prevChild.type === vnode.type && prevChild.key === vnode.key;
+    }
+    return prevChild.kind === 'el' && prevChild.type === vnode.type && prevChild.key === vnode.key;
+  }
+
+  function reconcile(parentDom, prev, vnode, beforeDom) {
+    if (vnode === null || vnode === undefined || vnode === false || vnode === true) {
+      if (prev) {
+        var oldDom = domOf(prev);
+        if (oldDom && oldDom.parentNode === parentDom) parentDom.removeChild(oldDom);
+        unmountTree(prev);
+      }
+      return null;
+    }
+
+    if (typeof vnode === 'string' || typeof vnode === 'number') {
+      var str = String(vnode);
+      if (prev && prev.kind === 'text') {
+        if (prev.dom.nodeValue !== str) prev.dom.nodeValue = str;
+        if (beforeDom && prev.dom.nextSibling !== beforeDom) parentDom.insertBefore(prev.dom, beforeDom);
+        return prev;
+      }
+      if (prev) {
+        var rm = domOf(prev);
+        unmountTree(prev);
+        var txt = document.createTextNode(str);
+        if (rm && rm.parentNode === parentDom) parentDom.replaceChild(txt, rm);
+        else parentDom.insertBefore(txt, beforeDom || null);
+        return { kind: 'text', dom: txt };
+      }
+      var newTxt = document.createTextNode(str);
+      parentDom.insertBefore(newTxt, beforeDom || null);
+      return { kind: 'text', dom: newTxt };
+    }
+
+    if (typeof vnode.type === 'function') {
+      var inst;
+      if (prev && prev.kind === 'comp' && prev.type === vnode.type && prev.key === vnode.key) {
+        inst = prev;
+      } else {
+        if (prev) {
+          var prevRm = domOf(prev);
+          if (prevRm && prevRm.parentNode === parentDom) parentDom.removeChild(prevRm);
+          unmountTree(prev);
+        }
+        inst = { kind: 'comp', type: vnode.type, key: vnode.key, hooks: [], child: null };
+      }
+      var outerInst = currentInstance;
+      var outerCursor = hookCursor;
+      currentInstance = inst;
+      hookCursor = 0;
+      var rendered;
+      try {
+        rendered = vnode.type(vnode.props || {});
+      } finally {
+        currentInstance = outerInst;
+        hookCursor = outerCursor;
+      }
+      inst.child = reconcile(parentDom, inst.child, rendered, beforeDom);
+      return inst;
+    }
+
+    var tag = vnode.type;
+    var node;
+    if (prev && prev.kind === 'el' && prev.type === tag && prev.key === vnode.key) {
+      node = prev;
+      applyProps(node.dom, tag, node.props, vnode.props);
+      node.props = vnode.props;
+    } else {
+      var el = SVG_TAGS[tag] ? document.createElementNS(SVG_NS, tag) : document.createElement(tag);
+      applyProps(el, tag, {}, vnode.props);
+      node = { kind: 'el', type: tag, key: vnode.key, props: vnode.props, dom: el, children: [] };
+      if (prev) {
+        var oldEl = domOf(prev);
+        unmountTree(prev);
+        if (oldEl && oldEl.parentNode === parentDom) parentDom.replaceChild(el, oldEl);
+        else parentDom.insertBefore(el, beforeDom || null);
+      } else {
+        parentDom.insertBefore(el, beforeDom || null);
+      }
+    }
+
+    var nextKids = normChildren(vnode.props);
+    var prevKids = node.children;
+    var prevByKey = {};
+    for (var pi = 0; pi < prevKids.length; pi += 1) {
+      var pk = prevKids[pi];
+      if (pk && pk.key !== null && pk.key !== undefined) prevByKey[String(pk.key)] = pk;
+    }
+    var used = [];
+    var newKids = [];
+    for (var ni = 0; ni < nextKids.length; ni += 1) {
+      var kv = nextKids[ni];
+      var match = null;
+      if (kv && typeof kv === 'object' && kv.key !== null && kv.key !== undefined) {
+        var candidate = prevByKey[String(kv.key)];
+        if (candidate && matchKey(candidate, kv) && used.indexOf(candidate) === -1) match = candidate;
+      } else if (prevKids[ni] && (prevKids[ni].key === null || prevKids[ni].key === undefined) && matchKey(prevKids[ni], kv) && used.indexOf(prevKids[ni]) === -1) {
+        match = prevKids[ni];
+      }
+      if (match) used.push(match);
+      newKids.push(reconcile(node.dom, match, kv, null));
+    }
+    // Remove unmatched old children
+    for (var ri = 0; ri < prevKids.length; ri += 1) {
+      var oldKid = prevKids[ri];
+      if (oldKid && used.indexOf(oldKid) === -1) {
+        var oldKidDom = domOf(oldKid);
+        if (oldKidDom && oldKidDom.parentNode === node.dom) node.dom.removeChild(oldKidDom);
+        unmountTree(oldKid);
+      }
+    }
+    // Ensure DOM order matches newKids without disturbing focused nodes unnecessarily
+    var cursor = null;
+    for (var oi = newKids.length - 1; oi >= 0; oi -= 1) {
+      var kd = domOf(newKids[oi]);
+      if (!kd) continue;
+      if (kd.nextSibling !== cursor) node.dom.insertBefore(kd, cursor);
+      cursor = kd;
+    }
+    node.children = newKids;
+
+    // Re-sync controlled <select> value after option children are attached
+    if (tag === 'select' && vnode.props && Object.prototype.hasOwnProperty.call(vnode.props, 'value')) {
+      var sv = vnode.props.value === undefined || vnode.props.value === null ? '' : String(vnode.props.value);
+      if (node.dom.value !== sv) node.dom.value = sv;
+    }
+    return node;
+  }
+
+  function flushEffects() {
+    var list = pendingEffects;
+    pendingEffects = [];
+    for (var i = 0; i < list.length; i += 1) {
+      var cell = list[i];
+      if (typeof cell.cleanup === 'function') {
+        try { cell.cleanup(); } catch (err) { /* ignore */ }
+      }
+      cell.hasRun = true;
+      var ret = cell.effect();
+      cell.cleanup = typeof ret === 'function' ? ret : undefined;
+    }
+  }
+
+  function renderNow() {
+    if (!rootMount || !rootVnode) return;
+    rootTree = reconcile(rootMount, rootTree, rootVnode, null);
+    flushEffects();
+  }
+
+  var ReactShim = {
+    createElement: createElement,
+    useState: useState,
+    useEffect: useEffect,
+    useCallback: useCallback,
+    useMemo: useMemo,
+    useSyncExternalStore: useSyncExternalStore,
+  };
+
+  var modules = {};
+  root.__ModuleLoader__ = {
+    modules: modules,
+    load: function (entry) {
+      if (!entry || typeof entry.factory !== 'function') return;
+      var exports = entry.factory(function (name) {
+        if (name === 'react') return ReactShim;
+        throw new Error('预览壳未提供的模块依赖: ' + name);
+      });
+      modules[entry.id] = exports;
+    },
+  };
+
+  root.__TLG_PREVIEW_RENDER__ = function (mount, vnode) {
+    rootMount = mount;
+    rootVnode = vnode;
+    renderNow();
+  };
+  root.__TLG_PREVIEW_REACT__ = ReactShim;
+})(window);
+</script>
+
+<!-- ==================== 2) 直接加载仓库真实的设置页模块 ==================== -->
+<script src="../plugin/lib/client.js"></script>
+
+<!-- ==================== 3) 模拟 DSH 宿主壳、configForms 与预览控制 ==================== -->
+<script>
+(function () {
+  'use strict';
+
+  var NS = 'tool-ledger-guard';
+  var mount = document.querySelector('[data-tlg-mount]');
+  var pluginExports = window.__ModuleLoader__ && window.__ModuleLoader__.modules['@local/tool-ledger-guard'];
+
+  if (!pluginExports || typeof pluginExports.apply !== 'function') {
+    mount.innerHTML = '';
+    var err = document.createElement('div');
+    err.className = 'load-error';
+    err.innerHTML = '未能加载真实插件模块 <code>../plugin/lib/client.js</code>。<br>请确保本文件位于仓库的 <code>design/settings-preview.html</code> 且 <code>plugin/lib/client.js</code> 存在。';
+    mount.appendChild(err);
+    return;
+  }
+
+  function clone(val) {
+    return Array.isArray(val) ? val.slice() : val;
+  }
+
+  var defaults = {};
+  var rawDefaults = pluginExports.DEFAULT_CFG || {};
+  Object.keys(rawDefaults).forEach(function (k) { defaults[k] = clone(rawDefaults[k]); });
+
+  var query = new URLSearchParams(window.location.search);
+  var initialDisable = query.get('tlg_disable') === '1';
+  var initialTheme = query.get('theme') === 'light' ? 'light' : 'dark';
+  document.documentElement.setAttribute('data-theme', initialTheme);
+
+  var userOverrides = {};
+  var envLockDisable = initialDisable;
+  var listeners = new Set();
+  var cachedSnapshot = null;
+
+  function buildSnapshot() {
+    var value = {};
+    Object.keys(defaults).forEach(function (k) { value[k] = clone(defaults[k]); });
+    Object.keys(userOverrides).forEach(function (k) { value[k] = clone(userOverrides[k]); });
+    value.envLockDisable = envLockDisable;
+    var user = {};
+    Object.keys(userOverrides).forEach(function (k) { user[k] = clone(userOverrides[k]); });
+    return { status: 'ready', value: value, user: user };
+  }
+
+  cachedSnapshot = buildSnapshot();
+
+  function notify() {
+    cachedSnapshot = buildSnapshot();
+    listeners.forEach(function (fn) {
+      try { fn(); } catch (err) { console.warn(err); }
+    });
+    syncPreviewButtons();
+  }
+
+  var mockForm = {
+    subscribe: function (listener) {
+      listeners.add(listener);
+      return function () { listeners.delete(listener); };
+    },
+    getSnapshot: function () { return cachedSnapshot; },
+    set: function (field, value) {
+      userOverrides[field] = clone(value);
+      notify();
+      return Promise.resolve(true);
+    },
+    unset: function (field) {
+      delete userOverrides[field];
+      notify();
+      return Promise.resolve(true);
+    },
+    mutate: function (ops) {
+      if (Array.isArray(ops)) {
+        ops.forEach(function (op) {
+          if (!op || !Array.isArray(op.path) || op.path.length === 0) return;
+          var field = op.path[0];
+          if (op.op === 'unset') delete userOverrides[field];
+          else if (op.op === 'set') userOverrides[field] = clone(op.value);
+        });
+      }
+      notify();
+      return Promise.resolve(true);
+    },
+  };
+
+  var registeredSection = null;
+  var mockServices = {
+    configForms: {
+      get: function (ns) { return ns === NS ? mockForm : undefined; },
+    },
+    slots: {
+      inject: function (name, fn) { if (name === 'settings.section') return fn(); },
+      register: function (spec, Component) {
+        registeredSection = { spec: spec, Component: Component };
+        return function () { registeredSection = null; };
+      },
+    },
+  };
+
+  var mockCtx = {
+    inject: function (names, wire) {
+      var owner = {
+        get: function (name) { return mockServices[name]; },
+        effect: function (fn) { fn(); },
+      };
+      wire(owner);
+    },
+  };
+
+  pluginExports.apply(mockCtx);
+
+  if (!registeredSection) {
+    mount.innerHTML = '<div class="load-error"><code>plugin/lib/client.js</code> 未注册 <code>settings.section</code> 分区。</div>';
+    return;
+  }
+
+  var labelNode = document.getElementById('nav-plugin-label');
+  var backBtn = document.getElementById('btn-back-plugin');
+  var sectionLabel = typeof registeredSection.spec.label === 'function'
+    ? registeredSection.spec.label()
+    : (pluginExports.SECTION_LABEL || '工具护栏');
+  if (labelNode) labelNode.textContent = sectionLabel;
+  if (backBtn) backBtn.textContent = '返回' + sectionLabel;
+
+  var injectedProps = typeof registeredSection.spec.inject === 'function'
+    ? registeredSection.spec.inject()
+    : {};
+  window.__TLG_PREVIEW_RENDER__(
+    mount,
+    window.__TLG_PREVIEW_REACT__.createElement(registeredSection.Component, injectedProps),
+  );
+
+  // --- Preview controls outside modal ---
+  var btnDisable = document.getElementById('btn-toggle-disable');
+  var btnTheme = document.getElementById('btn-toggle-theme');
+
+  function syncPreviewButtons() {
+    if (btnDisable) {
+      btnDisable.classList.toggle('is-on', envLockDisable);
+      btnDisable.textContent = envLockDisable ? 'TLG_DISABLE=1（点此恢复）' : '模拟 TLG_DISABLE=1';
+    }
+    if (btnTheme) {
+      var light = document.documentElement.getAttribute('data-theme') === 'light';
+      btnTheme.textContent = light ? '切换深色' : '切换浅色';
+    }
+  }
+
+  if (btnDisable) {
+    btnDisable.addEventListener('click', function () {
+      envLockDisable = !envLockDisable;
+      notify();
+    });
+  }
+  if (btnTheme) {
+    btnTheme.addEventListener('click', function () {
+      var next = document.documentElement.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
+      document.documentElement.setAttribute('data-theme', next);
+      syncPreviewButtons();
+    });
+  }
+  syncPreviewButtons();
+
+  // --- Shell modal open/close & nav switching ---
+  var mask = document.getElementById('settings-mask');
+  var navItems = Array.prototype.slice.call(document.querySelectorAll('#settings-nav .nav-item'));
+  var placeholder = document.getElementById('builtin-placeholder');
+  var builtinTitle = document.getElementById('builtin-title');
+
+  function openSettings() { mask.classList.remove('hidden'); }
+  function closeSettings() { mask.classList.add('hidden'); }
+
+  document.getElementById('btn-open-settings').addEventListener('click', openSettings);
+  document.getElementById('rail-settings').addEventListener('click', openSettings);
+  document.getElementById('btn-close').addEventListener('click', closeSettings);
+  mask.addEventListener('click', function (e) { if (e.target === mask) closeSettings(); });
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape' && !mask.classList.contains('hidden')) closeSettings();
+  });
+
+  function selectNav(btn) {
+    navItems.forEach(function (item) { item.classList.toggle('active', item === btn); });
+    var isPlugin = btn.getAttribute('data-tab') === 'plugin';
+    mount.hidden = !isPlugin;
+    placeholder.hidden = isPlugin;
+    if (!isPlugin && builtinTitle) builtinTitle.textContent = btn.getAttribute('data-label') || '';
+  }
+
+  navItems.forEach(function (btn) {
+    btn.addEventListener('click', function () { selectNav(btn); });
+  });
+  if (backBtn) {
+    backBtn.addEventListener('click', function () {
+      var pluginBtn = document.getElementById('nav-plugin');
+      if (pluginBtn) selectNav(pluginBtn);
+    });
+  }
+
+  // Expose tiny inspection handle for automated smoke tests
+  window.__TLG_PREVIEW__ = {
+    form: mockForm,
+    getSnapshot: buildSnapshot,
+    setDisable: function (flag) { envLockDisable = !!flag; notify(); },
+  };
+})();
+</script>
+</body>
+</html>
