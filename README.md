@@ -37,7 +37,7 @@
 ## 从哪看起
 
 - **[docs/CLEAN-VIEW-WATCHDOG.md](docs/CLEAN-VIEW-WATCHDOG.md)** — 当前设计正本：目标、判定标准、现行机制与已知边界
-- **[docs/HISTORY-POSTMORTEM.md](docs/HISTORY-POSTMORTEM.md)** — 事故复盘：从 12-01 真抽风到 12-07 “自己捅爆自己”与回归单一模式（**写给受困于烂网关的后来者与 GLM 看的防踩坑指南**）
+- **[docs/HISTORY-POSTMORTEM.md](docs/HISTORY-POSTMORTEM.md)** — 历史复盘：从网关抖动、早期误判到收敛为单一模式的关键经验
 - **[plugin/README.md](plugin/README.md)** — 插件产品入口：能力清单、操作者侧信号、开关与设置页说明
 - **[docs/DEPLOY.md](docs/DEPLOY.md)** — 安装、升级、运行态核验与 DSH 升级适配手册
 - **[REPRODUCE.md](REPRODUCE.md)** — **唯一测试入口**：环境要求、离线套件、测试台常用入口与可复现边界
