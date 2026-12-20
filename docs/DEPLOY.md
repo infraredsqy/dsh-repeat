@@ -9,6 +9,24 @@
 - 停用：`set_plugin target=include:tool-ledger-guard enabled=false`（不必卸载）；卸载：`remove_bundle`
 - 全部配置键与默认值见 **`plugin/lib/config.js`**
 
+## 必配：避免 `repeat-tool-reminder` 误报 `turn_continue`
+
+启用残缺续走（默认 `fallbackContinue: true`）后，若 profile 同时装有 DSH 基础包的 `@deepseek-ai/dsh-repeat-tool-reminder`，请把 `turn_continue` 加入它的 `config.exclude`（默认阈值 `[3, 5, 8]` 与插件默认 `fallbackMaxPerTurn: 3` 撞点，连救 3 次会注入误导性的重复调用警告）。
+
+- **必须先读现有配置再整块回写**：DSH 的 `cordis.patch.yml` 对 `config` 做**浅层整块替换**，不是数组追加。安装 agent 或操作者必须先读取当前生效的 `repeat-tool-reminder` 配置，保留既有 `thresholds`、`exclude`、`restartCountAfter`、`argumentsPreviewChars`，仅向 `exclude` 追加 `turn_continue`（若缺失字段再回落到当前 DSH 基础包默认值）：
+
+  ```yaml
+  - id: repeat-tool-reminder
+    config:
+      thresholds: [3, 5, 8] # 保留用户/base 现值
+      exclude: [todo_write, team_task_update, update_goal, turn_continue]
+      restartCountAfter: [wait_agent, job_output, ask_user_question] # 保留现值
+      argumentsPreviewChars: 500 # 保留现值
+  ```
+
+- **放 `exclude`，不要放 `restartCountAfter`**：`exclude` 对其他工具的重复链条完全透明；放 `restartCountAfter` 会把正常的 `read A → read A` 死循环计数也清零。
+- **插件无法自动代劳**：bundle 层的 patch 不能读取或合并前序 bundle 的字段，因此由安装者（或负责安装的 agent）在用户 profile 的 `cordis.patch.yml` 里安全合并。修改后重启对应 profile 会话生效。
+
 ## 验证生效
 
 `plugin_manager list_plugins` 找 `include:tool-ledger-guard`：`enabled:true` 且 `fiberPhase: active`；显示 `restart-required` 则重启该 profile 会话。**模块按进程加载一次：盘上有新版 ≠ 进程在跑新版**——重装/改动后必须重启再验证。

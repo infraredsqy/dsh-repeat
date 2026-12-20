@@ -56,7 +56,7 @@
 
 ## 安装、运行与测试
 
-- **安装 / 升级 / 排障**：请看 [docs/DEPLOY.md](docs/DEPLOY.md)。
+- **安装 / 升级 / 排障**：请看 [docs/DEPLOY.md](docs/DEPLOY.md)（装完务必一并核对 `repeat-tool-reminder` 的 `exclude: [..., turn_continue]` 配置，避免默认 3 次续走触发误报）。
 - **跑测试 / 跑本地测试台**：具体命令与预期结果**统一维护在 [REPRODUCE.md](REPRODUCE.md)**。离线测试依赖已随库 vendor 进 `node_modules/`，无需联网安装。
 
 ## 诚实的边界

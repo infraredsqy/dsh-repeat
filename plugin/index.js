@@ -1684,6 +1684,8 @@ export function apply(ctx, config) {
     } else {
       log('info', `fallback continuation inactive: recovery tool not registered (${reasons.join(', ')}) — switching it on re-registers without a remount`)
     }
+  } else {
+    log('info', 'reminder: if @deepseek-ai/dsh-repeat-tool-reminder is active, add "turn_continue" to its config.exclude to prevent false repeat warnings (see docs/DEPLOY.md)')
   }
 
   log('info', `active: replayAfter=${replayAfter} mode=${replayMode} reanchorAfter=${reanchorAfter} destructiveGuard=${destructiveGuard} cardAnswerReplay=${cardAnswerReplay}@${cardAnswerSimilarity} labelMap=${cardLabelMapping}@${cardLabelMapSimilarity} staleWriteHint=${staleWriteHint} readReplay=${readReplayMode}@${readReplayWindowMs} receiptCheck=${receiptCheck}(operator-only) sideEffect=${sideEffectPolicy}@${sideEffectFoldWindowMs}ms turnEnd=on fallback=${fallbackEnabled}@${fallbackMaxPerTurn}/turn envDisable=${process.env.TLG_DISABLE === '1'}`)
