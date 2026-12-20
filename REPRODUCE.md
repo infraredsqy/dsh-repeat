@@ -34,6 +34,6 @@ node tools/testbed/run.mjs --scenario duplicate-calls-not-counted --json
 
 ## 可复现边界
 
-以上测试全部确定性、离线。早期网关病态现场与误判复盘见 `docs/HISTORY-POSTMORTEM.md`（相关旧实现只在 Git 历史里）；当前设计口径见 `docs/CLEAN-VIEW-WATCHDOG.md`。
+以上测试全部确定性、离线；当前设计口径见 `docs/CLEAN-VIEW-WATCHDOG.md`。
 
 核心产物为 Agent 层插件 `plugin/`（静默过滤、在网观测、`TURN_END` 与 `turn_continue`），不修改 DSH 安装树。

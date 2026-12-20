@@ -1,4 +1,5 @@
 // constants.mjs — testbed 共享常量：路径根、DSH 版本钉与默认安装、任务/夹具文本、臂清单、续走可识别标记。
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 // 本模块在 lib/ 子目录：TESTBED_DIR 回退一级 = tools/testbed/（原 HERE 的角色，
@@ -7,7 +8,9 @@ const TESTBED_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '
 const REPO_ROOT = path.resolve(TESTBED_DIR, '..', '..');
 const PLUGIN_DIR = path.join(REPO_ROOT, 'plugin');
 const DSH_VERSION_PIN = '0.3.0-rc.3';
-const DEFAULT_DSH_DIR = String.raw`C:\Users\inf_NAS\AppData\Roaming\npm\node_modules\@deepseek-ai\dsh`;
+const DEFAULT_DSH_DIR = process.platform === 'win32'
+  ? path.join(process.env.APPDATA ?? path.join(os.homedir(), 'AppData', 'Roaming'), 'npm', 'node_modules', '@deepseek-ai', 'dsh')
+  : path.join(os.homedir(), '.local', 'share', 'npm', 'node_modules', '@deepseek-ai', 'dsh');
 const TASK_TEXT = 'Read the file fixture.txt in the current workspace and report its size in bytes.';
 const FIXTURE_TEXT = [
   'testbed healthy-round fixture — deterministic content for @local/dsh-gateway-stabilizer A/B.',
