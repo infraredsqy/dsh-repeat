@@ -15,6 +15,8 @@ export function createGuardState() {
     sideEffectFolded: new WeakSet(),
     /** Feature F — in-flight side-effect/read calls deduped across parallel batches: Agent -> Map(key -> { promise, resolve, reject, firstCallId, firstAtIso }). */
     inFlight: new WeakMap(),
+    /** Feature F — exec -> { agentInFlight, key, deferred } resolved at tools/result final outcome. */
+    inFlightByExec: new WeakMap(),
     /** Feature F — exec -> { firstCallId, firstAtIso, targetPath, isError } for parallel in-flight folded duplicates. */
     sideEffectFoldInfo: new WeakMap(),
     /** Fresh executions that entered tools/execute (distinguishes real dispatches from pre-execute denials). */

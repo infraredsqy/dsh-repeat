@@ -397,6 +397,17 @@ export function apply(ctx, config) {
     && (!Number.isInteger(fallbackMaxPerTurnRaw) || fallbackMaxPerTurnRaw < 1)) {
     log('warn', `fallbackMaxPerTurn "${fallbackMaxPerTurnRaw}" invalid — falling back to ${fallbackMaxPerTurn} (must be an integer >= 1)`)
   }
+  const REMOVED_LEGACY_KEYS = [
+    'v3Mode', 'v3MaxSteers', 'autoNudge', 'observe',
+    'createGuard', 'createGuardSimilarity', 'createGuardWindowMs', 'declarationLint',
+  ]
+  const foundLegacyKeys = REMOVED_LEGACY_KEYS.filter(key => Object.hasOwn(cfg, key) && cfg[key] !== undefined)
+  if (foundLegacyKeys.length > 0) {
+    log('warn', `deprecated config key(s) ignored in single-mode v3.7+: ${foundLegacyKeys.join(', ')} (remove them from your profile config; fallbackContinue controls turn_continue injection)`)
+  }
+  if (process.env.TLG_V3 !== undefined && String(process.env.TLG_V3).trim() !== '') {
+    log('warn', `TLG_V3="${process.env.TLG_V3}" ignored in single-mode v3.7+ (use fallbackContinue in settings or TLG_DISABLE=1 to turn the whole plugin off)`)
+  }
 
   // -- Live switch readers (v3.5.0 settings hot update) ---------------------
   // Every settings-exposed switch reads through these at USE time, so a saved
@@ -515,9 +526,15 @@ export function apply(ctx, config) {
     }
   })
   let disposed = false
-  ctx.on('dispose', () => {
-    disposed = true
-  })
+  if (typeof ctx.effect === 'function') {
+    ctx.effect(() => () => {
+      disposed = true
+    })
+  } else {
+    ctx.on('dispose', () => {
+      disposed = true
+    })
+  }
 
   // v3.4.0 — the recovery tool's registration lives below the TURN_END
   // protocol premises (seam 8/9): the fallback continuation is an extension
@@ -1000,17 +1017,19 @@ export function apply(ctx, config) {
     }
 
     state.dispatched.add(exec)
+    if (deferred !== undefined) {
+      state.inFlightByExec.set(exec, { agentInFlight, key, deferred })
+    }
     let result
     try {
       result = await next()
-      if (deferred !== undefined) deferred.resolve({ ok: true, result })
     } catch (error) {
-      if (deferred !== undefined) deferred.resolve({ ok: false })
-      throw error
-    } finally {
-      if (deferred !== undefined && agentInFlight?.get(key) === deferred) {
-        agentInFlight.delete(key)
+      if (deferred !== undefined) {
+        state.inFlightByExec.delete(exec)
+        if (agentInFlight?.get(key) === deferred) agentInFlight.delete(key)
+        deferred.resolve({ ok: false })
       }
+      throw error
     }
     noteActivity({
       agent: agentTag(exec.agent), tool: exec.name, callId: exec.callId,
@@ -1243,8 +1262,19 @@ export function apply(ctx, config) {
   }
 
   // -- Seam 4: tools/result ------------------------------------------------
-  // Clear the pending card when the card call settles (answered/cancelled/timeout).
-  ctx.on('tools/result', (exec) => {
+  // Settle any in-flight dedup waiters strictly against the FINAL outcome
+  // (after normalizeDispatchResult, caller cancellation checks, and
+  // tools/post-execute), and clear pending cards when a card call settles.
+  ctx.on('tools/result', (exec, finalResult) => {
+    const flight = state.inFlightByExec.get(exec)
+    if (flight !== undefined) {
+      state.inFlightByExec.delete(exec)
+      if (flight.agentInFlight?.get(flight.key) === flight.deferred) {
+        flight.agentInFlight.delete(flight.key)
+      }
+      const ok = finalResult !== undefined && finalResult !== null && finalResult.isError !== true
+      flight.deferred.resolve(ok ? { ok: true, result: finalResult } : { ok: false, result: finalResult })
+    }
     if (exec.agent === undefined || !isCardTool(exec.name)) return
     const pending = state.pendingCards.get(exec.agent)
     if (pending !== undefined && pending.callId === exec.callId) {

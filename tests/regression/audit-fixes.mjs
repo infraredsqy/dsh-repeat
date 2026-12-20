@@ -290,3 +290,47 @@ section('Audit: card-similarity edge cases')
   const parsedCard = guard.parseAnsweredCard({ value: { answers: [{ id: 'q', selected: ['A'] }], meta: 42 }, content: [] })
   check('parseAnsweredCard preserves sibling fields on canonical value', parsedCard?.value?.meta === 42)
 }
+
+section('Audit: in-flight final outcome, legacy config warn, retry watchdog')
+{
+  // When tools/post-execute blocks the leader of a concurrent duplicate batch,
+  // waiters must NOT receive a fake success or fold banner.
+  const ctxBlk = makeEmitCtx()
+  let blkRuns = 0
+  ctxBlk.on('tools/post-execute', async (exec, _res, next) => {
+    if (exec.callId === 'blk-1') return { kind: 'block', feedback: [{ type: 'text', text: 'policy vetoed' }] }
+    return next()
+  })
+  guard.apply(ctxBlk, { receiptCheck: 'off' })
+  const blkTools = new Map([['bash', {
+    name: 'bash',
+    output: { render: (_a, v) => [{ type: 'text', text: String(v) }] },
+    async execute(args) {
+      blkRuns += 1
+      await new Promise((r) => setTimeout(r, 20))
+      return `ran:${args.command}`
+    },
+  }]])
+  const blkPipe = new MiniPipeline(ctxBlk, blkTools)
+  const aBlk = { id: 'audit-inflight-block' }
+  const [b1, b2] = await Promise.all([
+    blkPipe.run({ callId: 'blk-1', name: 'bash', arguments: { command: 'echo veto' }, agent: aBlk }),
+    blkPipe.run({ callId: 'blk-2', name: 'bash', arguments: { command: 'echo veto' }, agent: aBlk }),
+  ])
+  check('in-flight waiter does not fold to success when leader is blocked by post-execute',
+    blkRuns === 2 && b1.isError === true && b2.isError === false && !JSON.stringify(b2).includes('side-effect fold'))
+
+  // Deprecated legacy keys trigger an explicit operator warn at boot.
+  const ctxLegacy = makeEmitCtx()
+  guard.apply(ctxLegacy, { v3Mode: 'shadow', autoNudge: true, receiptCheck: 'off' })
+  check('removed legacy config keys emit a deprecation warning at boot',
+    ctxLegacy.logs.some((line) => line.includes('deprecated config key(s) ignored') && line.includes('v3Mode') && line.includes('autoNudge')))
+
+  // Watchdog indexes human retry messages (source.kind === 'retry').
+  const gap = guard.detectSettlementGaps(
+    [],
+    [{ type: 'user/message', seq: 1, time: 1000, data: { message: { id: 'retry-1', source: { kind: 'retry' } } } }],
+  )
+  check('watchdog detects missing source.kind === "retry" human retry messages',
+    gap !== undefined && gap.allItems.some((item) => item.id === 'retry-1'))
+}

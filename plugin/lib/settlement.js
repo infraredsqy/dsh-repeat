@@ -93,9 +93,9 @@ export function foldSessionLedger(events) {
     if (type === 'user/message') {
       const message = data.message !== null && typeof data.message === 'object' ? data.message : data
       const source = message?.source
-      // Only human user messages belong to the watchdog; plugin/system-injected
-      // messages are excluded.
-      if (source !== undefined && source !== null && source.kind !== 'user') continue
+      // Only human user messages (and user-initiated retries) belong to the
+      // watchdog; plugin/system-injected messages are excluded.
+      if (source !== undefined && source !== null && source.kind !== 'user' && source.kind !== 'retry') continue
       const id = message?.id ?? event.id
       if (typeof id === 'string' && id.length > 0 && !userMessages.has(id)) {
         userMessages.set(id, {
