@@ -1102,19 +1102,18 @@ const SCENARIOS = {
   },
 
   'max-tokens-truncate': {
-    description: '场景 11 · max_tokens 截断（第三类残缺）：收口 finish=length 且零工具调用增量 → 续走全链路',
+    description: '场景 11 · max_tokens 截断：插件不续走，DSH 原生以 max-tokens 收口并保持 sticky',
     trigger: `fake-gateway --fault max-tokens-truncate --truncate-chars ${MAXTOK_CHARS}：首个「有正文且 finish=stop」的收尾响应被改写为 max_tokens 收口形态——正文只保留前 ${MAXTOK_CHARS} 字符、含 <<<TURN_END>>> 的正文帧整帧丢弃、finish 帧改写为 length；无任何工具调用增量`,
-    dshVisibility: 'DSH 收到 max-tokens 截断收口（无标记、无调用增量）→ 插件识别第三类残缺，合成 turn_continue 调用并补 stop 收口 → DSH 组装并执行该工具 → 工具结果进入下一请求 → 模型带完成标记正常收尾',
+    dshVisibility: 'DSH 收到 max-tokens 截断收口（无标记、无调用增量）→ 插件交还 DSH，不合成 turn_continue、不追写 finish → 回合以 finalReason=max-tokens 结束',
     arms: ['enabled'],
     gateway: { fault: 'max-tokens-truncate', truncateChars: MAXTOK_CHARS },
     modelArgs: [],
     timeoutMs: 120000,
-    resumeLeg: true,
     assertions: [
       {
         id: 'gw-two-end-max-tokens',
         scope: 'model-visible',
-        expect: '被改写的收尾响应（网关两端字节）：模型原始 SSE 有完整正文、含标记、finish=stop；交付 SSE 正文恰为前 MAXTOK 字符的无空隙前缀、不含标记、finish=length、零工具调用增量（第三类残缺的判定输入）',
+        expect: '被改写的收尾响应（网关两端字节）：模型原始 SSE 有完整正文、含标记、finish=stop；交付 SSE 正文恰为前 MAXTOK 字符的无空隙前缀、不含标记、finish=length、零工具调用增量（透传场景的输入）',
         check: (ev) => {
           const r = (ev.gateway?.agentResponses ?? []).find((x) => x.entry.applied === true);
           if (!r) return { pass: false, observed: { note: 'no applied max-tokens response captured' } };
@@ -1138,104 +1137,96 @@ const SCENARIOS = {
         },
       },
       {
-        id: 'session-recovery-class3',
+        id: 'session-no-recovery-on-max-tokens',
         scope: 'session',
-        expect: '第三类残缺恰触发一次续走：业务 read 恰执行 1 次、turn_continue 恰 1 次（tlg-continue- 前缀、序号 -1）、两个结果均非空',
+        expect: '插件不介入截断步：业务 read 恰执行 1 次，turn_continue 调用与恢复 id 均为 0，仅有 1 个非空工具结果',
         check: (ev) => {
           const ids = ev.session.recoveryCallIds ?? [];
           return {
-            pass: (ev.session.callsByName?.read ?? 0) === 1 && (ev.session.callsByName?.turn_continue ?? 0) === 1
-              && ids.length === 1 && ids[0]?.startsWith(RECOVERY_CALL_PREFIX) && /-1$/.test(ids[0] ?? '')
-              && ev.session.nonEmptyResults === 2,
+            pass: (ev.session.callsByName?.read ?? 0) === 1 && (ev.session.callsByName?.turn_continue ?? 0) === 0
+              && ids.length === 0 && ev.session.nonEmptyResults === 1,
             observed: { callsByName: ev.session.callsByName, recoveryCallIds: ids, nonEmptyResults: ev.session.nonEmptyResults },
           };
         },
       },
       {
-        id: 'session-assistant-shape',
+        id: 'session-truncated-assistant-shape',
         scope: 'session',
-        expect: '残缺步 assistant 消息形状显式断言（进入通过条件）：被截断的原输出逐字符保留在唯一 text part（恰为网关交付的前 16 字符），合成 turn_continue 调用（arguments {}）作为 tool-call part 接在其后',
+        expect: '截断步原样落盘：最后一个带正文的 assistant 消息只有一个 text part，正文与网关交付的前 16 字符逐字符一致，未追加合成 tool-call part',
         check: (ev) => {
           const applied = (ev.gateway?.agentResponses ?? []).find((x) => x.entry.applied === true);
           const delivered = applied ? applied.outInfo.content : null;
-          const shape = committedRecoveryShape(ev.session.assistantMessages, delivered);
+          const assistant = [...(ev.session.assistantMessages ?? [])].reverse().find((m) => (m.textOfParts ?? '').length > 0);
           return {
-            pass: Boolean(delivered) && shape.found === true && shape.textOk === true && shape.callOk === true,
-            observed: shape.found
-              ? { partKinds: shape.partKinds, textOfParts: shape.textOfParts, deliveredChars: delivered?.length ?? null, textMatchesDelivered: shape.textOfParts === delivered, callId: shape.callId, callName: shape.callName }
-              : { note: 'no committed assistant message carries a synthesized recovery call', deliveredChars: delivered?.length ?? null },
+            pass: Boolean(delivered) && assistant !== undefined
+              && assistant.textOfParts === delivered
+              && assistant.partKinds.length === 1 && assistant.partKinds[0] === 'text'
+              && (assistant.toolCallIds ?? []).length === 0,
+            observed: assistant
+              ? { seq: assistant.seq, partKinds: assistant.partKinds, toolCallIds: assistant.toolCallIds, deliveredChars: delivered?.length ?? null, committedChars: assistant.textOfParts.length, textMatchesDelivered: assistant.textOfParts === delivered }
+              : { note: 'no committed assistant message with text' },
           };
         },
       },
       {
-        id: 'model-saw-original-plus-call',
+        id: 'model-no-continuation-request',
         scope: 'model-visible',
-        expect: '续走全链路（模型可见面）：下一 agent 请求的 assistant 消息 content 恰为被截断原输出（逐字符），合成 turn_continue 调用接在其后，role=tool 协议结果（[tlg-continue-turn] 开头）随行；恢复响应透传完整标记并以 finish=stop 正常收尾',
+        expect: '截断后不再向模型发起续走请求：网关仅见 2 个 agent 响应（read 调用与截断收口），被改写的响应是最后一个，后续没有带 turn_continue 的请求',
         check: (ev) => {
           const rs = ev.gateway?.agentResponses ?? [];
-          const applied = rs.find((x) => x.entry.applied === true);
-          const delivered = applied ? applied.outInfo.content : null;
-          const recoveryResp = findRecoveryStep(rs);
-          const nextReq = recoveryResp?.dshSent ?? null;
-          const shape = recoveryRequestShape(nextReq, delivered);
-          const messages = Array.isArray(nextReq?.messages) ? nextReq.messages : [];
-          const toolResult = messages.find((m) => m?.role === 'tool' && (m.toolCallId === shape.callId || m.tool_call_id === shape.callId));
-          const recoveryOut = recoveryResp?.outInfo ?? null;
+          const appliedIdx = rs.findIndex((x) => x.entry?.applied === true);
+          const afterApplied = appliedIdx < 0 ? [] : rs.slice(appliedIdx + 1);
           return {
-            pass: Boolean(delivered) && Boolean(recoveryResp) && shape.found && shape.contentOk && shape.callName === RECOVERY_TOOL && shape.args === '{}'
-              && Boolean(toolResult) && messageTextOf(toolResult).startsWith(RECOVERY_RESULT_TAG)
-              && recoveryOut?.finish === 'stop' && recoveryOut?.content.includes(V3_MARKER) === true,
+            pass: rs.length === 2 && appliedIdx === rs.length - 1
+              && afterApplied.length === 0
+              && (ev.session.recoveryCallIds ?? []).length === 0,
             observed: {
-              agentRequests: rs.length,
-              recoveryRequestN: recoveryResp?.n ?? null,
-              shape: shape.found ? { contentOk: shape.contentOk, contentChars: (shape.content ?? '').length, callId: shape.callId, callName: shape.callName, args: shape.args } : { note: 'no carrier assistant message in recovery request' },
-              toolResultHead: messageTextOf(toolResult).slice(0, 40),
-              recoveryOutHasMarker: recoveryOut?.content.includes(V3_MARKER) ?? null,
+              agentResponses: rs.length,
+              appliedResponseN: appliedIdx >= 0 ? rs[appliedIdx].n : null,
+              responsesAfterApplied: afterApplied.map((x) => x.n),
+              recoveryCallIds: ev.session.recoveryCallIds ?? [],
             },
           };
         },
       },
       {
-        id: 'operator-recovery-chain',
+        id: 'operator-max-tokens-sticky',
         scope: 'operator',
-        expect: '续走后回合 completed 收场；guard 操作者日志恰 1 条注入行（1/3）且注入理由自证第三类分类（含 "truncated at max tokens"）；NDJSON 恰一次 turn_continue tool_call',
+        expect: '回合以 max-tokens sticky 收口：headless exit 1、completed=false、final/turn-end reason 都为 max-tokens；NDJSON 无 turn_continue 事件，guard 日志零注入、零预算耗尽',
         check: (ev) => {
           const recoveryCalls = (ev.operator.events.toolCallEvents ?? []).filter((t) => t.tool === RECOVERY_TOOL);
           const g = ev.operator.guardLog ?? {};
-          const reasons = g.injectedReasons ?? [];
-          const reasonIsClass3 = reasons.some((line) => line.includes('truncated at max tokens'));
-          const ordinalOk = guardOrdinalCheck(g, ['1/3']);
           return {
-            pass: ev.operator.exitCode === 0 && ev.operator.completed === true && recoveryCalls.length === 1
-              && g.present === true && g.fallbackInjected === 1 && g.budgetExhausted === 0 && ordinalOk
-              && reasonIsClass3,
-            observed: { exitCode: ev.operator.exitCode, completed: ev.operator.completed, finalReason: ev.operator.finalReason, recoveryToolCallEvents: recoveryCalls.length, guardLogPresent: g.present ?? false, guardInjected: g.fallbackInjected ?? null, guardBudget: g.budgetExhausted ?? null, injectedOrdinals: g.injectedOrdinals ?? [], injectedReasons: reasons, reasonIsClass3 },
+            pass: ev.operator.exitCode === 1 && ev.operator.completed === false
+              && ev.operator.finalReason === 'max-tokens'
+              && ev.operator.events.finalReason === 'max-tokens'
+              && ev.operator.events.turnEndReason === 'max-tokens'
+              && recoveryCalls.length === 0
+              && g.present === true && g.fallbackInjected === 0 && g.budgetExhausted === 0,
+            observed: {
+              exitCode: ev.operator.exitCode,
+              completed: ev.operator.completed,
+              finalReason: ev.operator.finalReason,
+              eventsFinalReason: ev.operator.events.finalReason,
+              eventsTurnEndReason: ev.operator.events.turnEndReason,
+              recoveryToolCallEvents: recoveryCalls.length,
+              guardLogPresent: g.present ?? false,
+              guardInjected: g.fallbackInjected ?? null,
+              guardBudget: g.budgetExhausted ?? null,
+            },
           };
         },
       },
       {
         id: 'session-legal-restart-resume-fork',
         scope: 'session',
-        expect: '含合成调用与工具结果的真实会话：完整日志过装载校验（重启）、中断闭合后过校验（恢复）、分叉种子+子会话过校验（分叉）；user/message 通道零非 user 角色（无非法配对、无丢失结果毒痕）',
+        expect: 'max-tokens 截断会话：完整日志过装载校验（重启）、中断闭合后过校验（恢复）、分叉种子+子会话过校验（分叉）；user/message 通道零非 user 角色（无非法配对、无丢失结果毒痕）',
         check: (ev) => {
           const s = ev.sessionLegal;
           if (!s?.checked) return { pass: false, observed: { note: 'session legality not checked', error: s?.error ?? null } };
           return {
             pass: s.restart === 'ok' && String(s.resume).startsWith('ok') && String(s.fork).startsWith('ok') && s.poisonedUserChannel === 'clean',
             observed: { restart: s.restart, resume: s.resume, fork: s.fork, poisonedUserChannel: s.poisonedUserChannel, forkSeedEvents: s.forkSeedEvents, closerTypes: s.closerTypes },
-          };
-        },
-      },
-      {
-        id: 'resume-live-session',
-        scope: 'operator',
-        expect: '--session-id 真实恢复：exit 0 completed；恢复请求携带先前已结算工具结果（read 结果与 turn_continue 协议结果不丢）；恢复段零新增恢复调用、guard 日志零新增 fallback 行（无重复注入）',
-        check: (ev) => {
-          const r = ev.resume;
-          if (!r) return { pass: false, observed: { note: 'resume leg did not run' } };
-          return {
-            pass: isResumeLegPassing(r),
-            observed: { exitCode: r.exitCode, completed: r.completed, finalReason: r.finalReason, newModelRequest: r.newModelRequest, sessionCaptured: r.sessionCaptured, guardLogPresentAfter: r.guardLogPresentAfter, priorResults: r.priorResults, newRecoveryCalls: r.newRecoveryCalls, guardFallbackDelta: r.guardFallbackDelta },
           };
         },
       },

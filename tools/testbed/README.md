@@ -12,7 +12,7 @@
 | `swallow-tool-call` | 首个含调用帧响应丢全部 tool_calls（finish 仍称 tool_calls） | 残缺续走来源 B 全链路 |
 | `swallow-content` | 首个带正文 stop 响应丢全部正文 | 适配器内部重试吸收，插件零注入 |
 | `truncate-content` | 正文只转发前 16 字符 | 截断步续走，原始输出保留 |
-| `max-tokens-truncate` | 收尾响应改写为 max_tokens 收口：正文只保留前 16 字符、丢完成标记帧、finish 帧改写 `length`（零工具调用增量） | 第三类残缺（max-tokens 截断且无工具调用增量）续走全链路：插件合成 turn_continue 并补 stop 收口 → DSH 执行 → 结果进下一请求 → 带标记收尾 |
+| `max-tokens-truncate` | 收尾响应改写为 max_tokens 收口：正文只保留前 16 字符、丢完成标记帧、finish 帧改写 `length`（零工具调用增量） | 插件不介入、不续走，DSH 原样以 `max-tokens` sticky 收口（另验截断原输出完整保留且无合成调用） |
 | `swallow-turn-end` | 丢含 `<<<TURN_END>>>` 的帧 | 残缺续走来源 A 全链路 |
 | `filter-history-tool-calls` | 转发前删除带 tool_calls 的历史 assistant 消息 | 请求路径缺口，DSH 不可见 |
 | `empty-tool-result-body` | 转发前清空 tool 消息正文 | 同上 |
@@ -28,17 +28,17 @@
 
 `max-tokens-truncate` 的边界口径：网关动作只改写「有正文且 finish=stop」的响应（与 `drop-content`/`truncate-content` 同一触发族），不设 hasToolCalls 闸门——带调用增量的正常收尾因 finish 非 stop 天然不命中触发，「带调用增量的截断步不注入」这一文档化边界保持原样（见 `docs/CLEAN-VIEW-WATCHDOG.md`），本场景不为它新增断言；若出现「正文+stop 同时带调用增量」的畸形形态（本测试台假模型不会产出，也没有针对它的专项场景），动作仍会改写（调用帧原样保留、finish 改写 `length`、`zeroToolCallDeltas` 如实记 false）；此时能拦住它的只有 `gw-two-end-max-tokens` 断言中的零调用增量检查（原始与交付两侧 `hasToolCalls` 须为 false），网关两端留痕供事后核对——这是条件性兜底，不夸大为当场保证。
 
-## 基线读数（实测校准 2026-12-19；断言期望按「当前插件基线」校准，详见 `lib/scenarios.mjs`）
+## 基线读数（实测校准 2026-12-20；断言期望按「当前插件基线」校准，详见 `lib/scenarios.mjs`）
 
 | 场景 | 网关 agent 请求 | 模型侧记录 | turn_continue 注入 | 终态 |
 |---|---|---|---|---|
 | `healthy` | 无网关（直连假模型） | 每臂 3 个请求文件（工具轮/标题轮/收尾轮）+ 恢复 leg 再 1 个（enabled），read 结果全程模型可见 | 0 | 两臂 exit 0 completed |
 | `swallow-tool-call` | 3（序数 1 应用故障） | 交付流零调用帧、finish=tool_calls 保留 | 1 | exit 0 completed |
 | `truncate-content` | 3 | 交付正文 16 字符前缀 | 1 | exit 0 completed |
-| `max-tokens-truncate` | 4（序数 2 应用故障） | 交付正文 16 字符前缀、finish=`length`、无标记、零调用增量 | 1（guard 理由含 "truncated at max tokens"） | exit 0 completed |
+| `max-tokens-truncate` | 2（响应序 3 应用故障） | 交付正文 16 字符前缀、finish=`length`、无标记、零调用增量；随后不再发续走请求 | 0 | exit 1、`finalReason=max-tokens`（无后续请求） |
 | `transport-retry-exhausted` | 6（全部 503、不上游） | 1 个标题请求（旁路），agent 请求 0 | 0 | exit 1 error；stderr 带 retry-exhausted 错误文本 |
 
-断言口径（全部为进入通过条件的实测基线，期望值见 `lib/scenarios.mjs`）：`healthy` 的三类证据含模型可见面——模型实际收到 read 结果（按假模型请求记录核对），零恢复调用要求不变；`transport-retry-exhausted` 断言模型侧零 agent 请求（标题等旁路请求不计）且 stderr 带 retry-exhausted 错误文本；`swallow-tool-call`/`truncate-content`/`max-tokens-truncate` 断言残缺步 assistant 消息形状——原输出保留（会话 text part 与网关交付正文逐字符一致）+ 合成调用接在其后（part 顺序与下一请求 content/tool_calls 双面核对）。
+断言口径（全部为进入通过条件的实测基线，期望值见 `lib/scenarios.mjs`）：`healthy` 的三类证据含模型可见面——模型实际收到 read 结果（按假模型请求记录核对），零恢复调用要求不变；`transport-retry-exhausted` 断言模型侧零 agent 请求（标题等旁路请求不计）且 stderr 带 retry-exhausted 错误文本；`swallow-tool-call`/`truncate-content` 断言残缺步 assistant 消息形状——原输出保留（会话 text part 与网关交付正文逐字符一致）+ 合成调用接在其后（part 顺序与下一请求 content/tool_calls 双面核对）；`max-tokens-truncate` 单独断言透传边界——截断的 assistant 只有唯一 text part 且等于交付前缀、无合成调用，NDJSON 与 headless 终态均为 `max-tokens`，网关不再出现后续续走请求。
 
 ## 输出与边界
 

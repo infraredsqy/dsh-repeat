@@ -22,10 +22,10 @@
  *                          正文只保留前 --truncate-chars 字符、含 <<<TURN_END>>>
  *                          的正文帧整帧丢弃（截断先于标记发生）、finish 帧改写
  *                          为 finish_reason=length——模型响应以 max_tokens 收口
- *                          且不含任何工具调用增量的第三类残缺形态（插件残缺续
- *                          走的判定输入；无 hasToolCalls 闸门——带调用增量的收
- *                          尾因 finish 非 stop 天然不命中，「正文+stop 带调用增
- *                          量」的畸形形态仍会被改写，由两端留痕与场景断言兜住）。
+ *                          且不含任何工具调用增量。插件不得续走或改写 finish，
+ *                          DSH 应以 max-tokens sticky 终态结束（无 hasToolCalls
+ *                          闸门；「正文+stop 带调用增量」的畸形形态仍会被改写，
+ *                          由两端留痕与场景断言兜住）。
  *     drop-turn-end        首个正文含 <<<TURN_END>>> 的 agent 响应：丢含标记
  *                          的整帧（假模型把标记放在独立帧里）。
  *     drop-turn-end-every  每个正文含 <<<TURN_END>>> 的 agent 响应都丢含标记
