@@ -40,3 +40,8 @@ DSH（DeepSeek Harness）profile 级插件：按 agent 记录工具调用与结�
 - `DGS_DISABLE=1` — 整体禁用（零监听、零恢复工具），用于 A/B；unset 并重启后恢复。
 
 安装、升级与验证见 `../docs/DEPLOY.md`；测试入口见 `../REPRODUCE.md`；设计正本见 `../docs/CLEAN-VIEW-WATCHDOG.md`。
+
+## 联系与许可
+
+- **联系邮箱**：[infraredsaw@gmail.com](mailto:infraredsaw@gmail.com)
+- **开源协议**：[MIT](LICENSE)
