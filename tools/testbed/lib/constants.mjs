@@ -10,15 +10,15 @@ const DSH_VERSION_PIN = '0.3.0-rc.3';
 const DEFAULT_DSH_DIR = String.raw`C:\Users\inf_NAS\AppData\Roaming\npm\node_modules\@deepseek-ai\dsh`;
 const TASK_TEXT = 'Read the file fixture.txt in the current workspace and report its size in bytes.';
 const FIXTURE_TEXT = [
-  'testbed healthy-round fixture — deterministic content for @local/tool-ledger-guard A/B.',
+  'testbed healthy-round fixture — deterministic content for @local/dsh-gateway-stabilizer A/B.',
   'The watchdog receipt is expected to name this read as settled-but-unseen when it misfires;',
   'the model-visible request and the session log must prove the result was settled and visible.',
 ].join('\n');
 const ARMS = ['enabled', 'disabled'];
 // v3.3.0 续走（第三解）的可识别标记，与 plugin/lib/fallback-continue.js 对齐。
 const RECOVERY_TOOL = 'turn_continue';
-const RECOVERY_CALL_PREFIX = 'tlg-continue-';
-const RECOVERY_RESULT_TAG = '[tlg-continue-turn]';
+const RECOVERY_CALL_PREFIX = 'dgs-continue-';
+const RECOVERY_RESULT_TAG = '[dgs-continue-turn]';
 
 export {
   TESTBED_DIR,

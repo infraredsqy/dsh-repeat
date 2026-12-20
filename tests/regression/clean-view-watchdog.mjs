@@ -10,7 +10,7 @@ import { fakeUserMessage, fakeToolResult, fakeAssistantMessage, fakeToolUseBlock
 
 section('C31: clean-view watchdog end-to-end on the pre-step + final request (Feature A)')
 {
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-c31a-'))
+  const tmp = mkdtempSync(join(tmpdir(), 'dgs-c31a-'))
   const ctx = stubCtx(tmp)
   guard.apply(ctx, {})
   const sess = makeFakeSession()
@@ -72,7 +72,7 @@ section('C31: clean-view watchdog end-to-end on the pre-step + final request (Fe
   rmSync(tmp, { recursive: true, force: true })
 }
 {
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-c31b-'))
+  const tmp = mkdtempSync(join(tmpdir(), 'dgs-c31b-'))
   const ctx = stubCtx(tmp)
   guard.apply(ctx, {})
   const sess = makeFakeSession()
@@ -114,7 +114,7 @@ section('C31: clean-view watchdog end-to-end on the pre-step + final request (Fe
   rmSync(tmp, { recursive: true, force: true })
 }
 {
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-c31c-'))
+  const tmp = mkdtempSync(join(tmpdir(), 'dgs-c31c-'))
   const ctx = stubCtx(tmp)
   guard.apply(ctx, {})
   const sess = makeFakeSession()
@@ -137,7 +137,7 @@ section('C31: clean-view watchdog end-to-end on the pre-step + final request (Fe
   rmSync(tmp, { recursive: true, force: true })
 }
 {
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-c31d-'))
+  const tmp = mkdtempSync(join(tmpdir(), 'dgs-c31d-'))
   // off mode: gaps exist but the check is disabled entirely.
   const ctxOff = stubCtx(tmp)
   guard.apply(ctxOff, { receiptCheck: 'off' })
@@ -163,7 +163,7 @@ section('C31: clean-view watchdog end-to-end on the pre-step + final request (Fe
 
 section('C31e: final request is the watchdog authority (v3.6.1)')
 {
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-c31e-'))
+  const tmp = mkdtempSync(join(tmpdir(), 'dgs-c31e-'))
   // (a) The session still carries the result (old pre-step union would have
   // carried it too), but the FINAL request omits it — this is a real gap and
   // must now be reported. Pre-step alone no longer decides.
@@ -206,7 +206,7 @@ section('C31e: final request is the watchdog authority (v3.6.1)')
 
 section('C31f: aging counts consecutive observed steps and resets on visibility; retries count once')
 {
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-c31f-'))
+  const tmp = mkdtempSync(join(tmpdir(), 'dgs-c31f-'))
   const ctx = stubCtx(tmp)
   guard.apply(ctx, {})
   const sess = makeFakeSession()

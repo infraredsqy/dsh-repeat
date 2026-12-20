@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * tool-ledger-guard regression suite + native P0 pairing assertions.
+ * dsh-gateway-stabilizer regression suite + native P0 pairing assertions.
  *
  * Run: node tests/regression.mjs   (exit 0 = all green; non-zero = red)
  *

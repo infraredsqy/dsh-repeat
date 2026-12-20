@@ -117,7 +117,7 @@ function sessionFacts(result) {
       facts.resultChars += text.length;
       if (text.trim().length > 0) {
         facts.nonEmptyResults += 1;
-        if (/\[tool-ledger-guard\] replayed:/.test(text)) facts.replayedResults += 1;
+        if (/\[dsh-gateway-stabilizer\] replayed:/.test(text)) facts.replayedResults += 1;
         else facts.executedResults += 1;
       }
     } else if (event.type === 'assistant/message') {
@@ -153,7 +153,7 @@ function operatorLogFacts(result) {
     const message = typeof rec?.message === 'string' ? rec.message : line;
     if (message.includes('fallback: injected')) {
       facts.fallbackInjected += 1;
-      const match = message.match(/tlg-continue-[\w-]+/);
+      const match = message.match(/dgs-continue-[\w-]+/);
       if (match) facts.injectedCallIds.push(match[0]);
       const ordMatch = message.match(/\((\d+\/\d+) this turn/);
       facts.injectedOrdinals.push(ordMatch ? ordMatch[1] : null);
@@ -286,7 +286,7 @@ function buildEvidence(result) {
       stderrTail: tailLines(stderrFull, 12),
       stderrLines: stderrLinesList.length,
       stderrHasRetryExhausted: stderrFull.includes('retry-exhausted fault'),
-      stderrHasDisableBanner: stderrFull.includes('TLG_DISABLE=1'),
+      stderrHasDisableBanner: stderrFull.includes('DGS_DISABLE=1'),
       stderrHasError,
       streamLog: streamLogFacts(result),
       guardLog: operatorLogFacts(result),

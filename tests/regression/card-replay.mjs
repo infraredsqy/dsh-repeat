@@ -148,7 +148,7 @@ async function settleWithin(promise, ms = 2000) {
 // C12 — P2-A: answered card + variant re-ask ⇒ answer replayed, body not re-run.
 {
   section('C12: P2-A answered-replay of a variant re-ask (the incident loop)')
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-c12-'))
+  const tmp = mkdtempSync(join(tmpdir(), 'dgs-c12-'))
   const ctx = stubCtx(tmp)
   guard.apply(ctx, {})
   const tools = makeTools(tmp)
@@ -163,7 +163,7 @@ async function settleWithin(promise, ms = 2000) {
   holdA.resolve({ answers: [{ id: 'direction', selected: ['两线并行（推荐）'] }, { id: 'test_tier', selected: ['minimal（推荐）'] }] })
   const resultA = await runA
   check('first card settles normally', resultA.isError === false
-    && !JSON.stringify(resultA.content).includes('tool-ledger-guard'))
+    && !JSON.stringify(resultA.content).includes('dsh-gateway-stabilizer'))
 
   const runB = pipe.run({ callId: 'q2', name: 'ask_user_question', arguments: CARD_V2, agent })
   const resultB = await settleWithin(runB)
@@ -174,7 +174,7 @@ async function settleWithin(promise, ms = 2000) {
       && JSON.stringify(resultB.value).includes('两线并行（推荐）'))
   check('answered-replay banner leads the result',
     resultB !== REPLAY_TIMEOUT && resultB.content[0]?.type === 'text'
-      && resultB.content[0].text.startsWith('[tool-ledger-guard] answered-replay: NOT re-asked.'))
+      && resultB.content[0].text.startsWith('[dsh-gateway-stabilizer] answered-replay: NOT re-asked.'))
   check('banner names first_answered_at and original_call_id',
     resultB !== REPLAY_TIMEOUT && resultB.content[0].text.includes('first_answered_at:')
       && resultB.content[0].text.includes('original_call_id: q1'))
@@ -185,7 +185,7 @@ async function settleWithin(promise, ms = 2000) {
 // C13 — P2-A window expiry: an old answered card does not hijack a fresh ask.
 {
   section('C13: P2-A window expiry returns the card to normal execution')
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-c13-'))
+  const tmp = mkdtempSync(join(tmpdir(), 'dgs-c13-'))
   const ctx = stubCtx(tmp)
   guard.apply(ctx, { cardAnswerWindowMs: 1200 })
   const tools = makeTools(tmp)
@@ -226,7 +226,7 @@ async function settleWithin(promise, ms = 2000) {
 // C14 — P2-A different intent: direction answered, plan card asks fresh.
 {
   section('C14: P2-A does not replay across materially different questions')
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-c14-'))
+  const tmp = mkdtempSync(join(tmpdir(), 'dgs-c14-'))
   const ctx = stubCtx(tmp)
   guard.apply(ctx, {})
   const tools = makeTools(tmp)
@@ -255,7 +255,7 @@ async function settleWithin(promise, ms = 2000) {
 // C15 — P2-A safety gate: the chosen label must exist in the new card's options.
 {
   section('C15: P2-A skips replay when the answered label is not among the new options')
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-c15-'))
+  const tmp = mkdtempSync(join(tmpdir(), 'dgs-c15-'))
   const ctx = stubCtx(tmp)
   guard.apply(ctx, {})
   const tools = makeTools(tmp)
@@ -296,7 +296,7 @@ async function settleWithin(promise, ms = 2000) {
 // C16 — P2-A intervening dispatch: work between settle and re-ask ⇒ no replay.
 {
   section('C16: P2-A intervening-activity gate (deliberate re-ask after work)')
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-c16-'))
+  const tmp = mkdtempSync(join(tmpdir(), 'dgs-c16-'))
   const ctx = stubCtx(tmp)
   guard.apply(ctx, {})
   const tools = makeTools(tmp)
@@ -328,7 +328,7 @@ async function settleWithin(promise, ms = 2000) {
 // C17 — P2-A annotate mode: the card issues, but the result carries the warning.
 {
   section('C17: P2-A annotate mode stamps card-answer-near-duplicate')
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-c17-'))
+  const tmp = mkdtempSync(join(tmpdir(), 'dgs-c17-'))
   const ctx = stubCtx(tmp)
   guard.apply(ctx, { cardAnswerReplay: 'annotate' })
   const tools = makeTools(tmp)
@@ -358,7 +358,7 @@ async function settleWithin(promise, ms = 2000) {
 // C18 — P2-A off mode: fully inert.
 {
   section('C18: P2-A off mode is fully inert')
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-c18-'))
+  const tmp = mkdtempSync(join(tmpdir(), 'dgs-c18-'))
   const ctx = stubCtx(tmp)
   guard.apply(ctx, { cardAnswerReplay: 'off' })
   const tools = makeTools(tmp)
@@ -388,7 +388,7 @@ async function settleWithin(promise, ms = 2000) {
 // the "your own earlier write changed this" annotation.
 {
   section("C19: stale-write hint on failed edit of a recently-written file")
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-c19-'))
+  const tmp = mkdtempSync(join(tmpdir(), 'dgs-c19-'))
   const ctx = stubCtx(tmp)
   guard.apply(ctx, {})
   const tools = makeTools(tmp)
@@ -410,7 +410,7 @@ async function settleWithin(promise, ms = 2000) {
   const e = await pipe.run({ callId: 'x2', name: 'edit', arguments: { file_path: 'g.txt', old_string: 'ghost text' }, agent })
   check('stale edit fails as expected', e.isError === true)
   check('failed edit carries the stale-write hint',
-    e.content.some(block => block.type === 'text' && block.text.startsWith('[tool-ledger-guard] stale-write-suspected')))
+    e.content.some(block => block.type === 'text' && block.text.startsWith('[dsh-gateway-stabilizer] stale-write-suspected')))
   check('hint names the prior write call and reads back advice',
     e.content.some(block => block.type === 'text'
       && block.text.includes('prior_call_id: x1') && block.text.includes('read it back')))
@@ -426,7 +426,7 @@ async function settleWithin(promise, ms = 2000) {
 // C20 — P2-A' off mode: failed edits carry no hint.
 {
   section("C20: stale-write hint off mode is inert")
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-c20-'))
+  const tmp = mkdtempSync(join(tmpdir(), 'dgs-c20-'))
   const ctx = stubCtx(tmp)
   guard.apply(ctx, { staleWriteHint: 'off' })
   const tools = makeTools(tmp)
@@ -521,7 +521,7 @@ check('mapAnsweredCard refuses mismatched question counts and unknown answer ids
 // still passes through.
 {
   section('C22: ambiguous mapping does not replay; a true new question passes')
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-c22-'))
+  const tmp = mkdtempSync(join(tmpdir(), 'dgs-c22-'))
   const ctx = stubCtx(tmp)
   guard.apply(ctx, {})
   const tools = makeTools(tmp)
@@ -577,7 +577,7 @@ check('mapAnsweredCard refuses mismatched question counts and unknown answer ids
 {
   section("C23: cardLabelMapping 'off' keeps exact-label replay")
   {
-    const tmp = mkdtempSync(join(tmpdir(), 'tlg-c23b-'))
+    const tmp = mkdtempSync(join(tmpdir(), 'dgs-c23b-'))
     const ctx = stubCtx(tmp)
     guard.apply(ctx, { cardLabelMapping: 'off' })
     const tools = makeTools(tmp)

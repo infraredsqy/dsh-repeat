@@ -3,19 +3,19 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>DSH 设置 · 工具护栏（实时预览）</title>
+<title>DSH 设置 · 网关稳态仪（实时预览）</title>
 <!--
   持续同步的设置页实时预览（免构建、零外部依赖、支持 file:// 直接双击打开）。
   - 直接加载仓库真实文件 ../plugin/lib/client.js，不复制任何设置项定义、文案或 CSS。
   - 外壳只模拟 DSH 设置弹窗、主题变量与最小 React / configForms / slots 运行时。
   - 以后改动 plugin/lib/client.js 后，刷新本页即可看到最新真实界面。
-  - 可选查询参数：?tlg_disable=1（预览 TLG_DISABLE=1 停用横幅）、?theme=light（浅色主题）。
+  - 可选查询参数：?dgs_disable=1（预览 DGS_DISABLE=1 停用横幅）、?theme=light（浅色主题）。
   - 所有改动仅存在于浏览器内存中，不会写入任何真实配置。
 -->
 <style>
 /* =====================================================================
  * Preview shell & DSH theme token mappings (dark default + light option)
- * 插件自身样式由 ../plugin/lib/client.js 注入到 #tlg-settings-style。
+ * 插件自身样式由 ../plugin/lib/client.js 注入到 #dgs-settings-style。
  * ===================================================================== */
 :root,
 html[data-theme="dark"] {
@@ -470,16 +470,16 @@ button { font: inherit; color: inherit; }
         </button>
         <button class="nav-item active" type="button" data-tab="plugin" id="nav-plugin">
           <span class="ico"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 5 6v6c0 4.4 3 8.1 7 9 4-.9 7-4.6 7-9V6l-7-3z"/></svg></span>
-          <span class="nav-label" id="nav-plugin-label">工具护栏</span>
+          <span class="nav-label" id="nav-plugin-label">网关稳态仪</span>
         </button>
       </nav>
 
       <div class="settings-content" id="settings-content">
-        <div data-tlg-mount></div>
+        <div data-dgs-mount></div>
         <div class="builtin-placeholder" id="builtin-placeholder" hidden>
           <h3 id="builtin-title"></h3>
           <p>这是 DSH 自带的内置设置项，插件不能修改其内容或结构。本插件仅在左侧新增一个入口，右侧内容区直接加载仓库中的 <code>plugin/lib/client.js</code>。</p>
-          <button class="back-btn" id="btn-back-plugin" type="button">返回工具护栏</button>
+          <button class="back-btn" id="btn-back-plugin" type="button">返回网关稳态仪</button>
         </div>
       </div>
     </div>
@@ -488,7 +488,7 @@ button { font: inherit; color: inherit; }
 
 <!-- 弹窗外侧：仅用于预览状态切换，不属于插件设置页 -->
 <div class="preview-bar" aria-label="预览控制">
-  <button class="preview-pill" id="btn-toggle-disable" type="button">模拟 TLG_DISABLE=1</button>
+  <button class="preview-pill" id="btn-toggle-disable" type="button">模拟 DGS_DISABLE=1</button>
   <button class="preview-pill" id="btn-toggle-theme" type="button">切换浅色</button>
   <span id="preview-source">直连 ../plugin/lib/client.js</span>
 </div>
@@ -921,12 +921,12 @@ button { font: inherit; color: inherit; }
     },
   };
 
-  root.__TLG_PREVIEW_RENDER__ = function (mount, vnode) {
+  root.__DGS_PREVIEW_RENDER__ = function (mount, vnode) {
     rootMount = mount;
     rootVnode = vnode;
     renderNow();
   };
-  root.__TLG_PREVIEW_REACT__ = ReactShim;
+  root.__DGS_PREVIEW_REACT__ = ReactShim;
 })(window);
 </script>
 
@@ -938,9 +938,9 @@ button { font: inherit; color: inherit; }
 (function () {
   'use strict';
 
-  var NS = 'tool-ledger-guard';
-  var mount = document.querySelector('[data-tlg-mount]');
-  var pluginExports = window.__ModuleLoader__ && window.__ModuleLoader__.modules['@local/tool-ledger-guard'];
+  var NS = 'dsh-gateway-stabilizer';
+  var mount = document.querySelector('[data-dgs-mount]');
+  var pluginExports = window.__ModuleLoader__ && window.__ModuleLoader__.modules['@local/dsh-gateway-stabilizer'];
 
   if (!pluginExports || typeof pluginExports.apply !== 'function') {
     mount.innerHTML = '';
@@ -960,7 +960,7 @@ button { font: inherit; color: inherit; }
   Object.keys(rawDefaults).forEach(function (k) { defaults[k] = clone(rawDefaults[k]); });
 
   var query = new URLSearchParams(window.location.search);
-  var initialDisable = query.get('tlg_disable') === '1';
+  var initialDisable = query.get('dgs_disable') === '1';
   var initialTheme = query.get('theme') === 'light' ? 'light' : 'dark';
   document.documentElement.setAttribute('data-theme', initialTheme);
 
@@ -1054,16 +1054,16 @@ button { font: inherit; color: inherit; }
   var backBtn = document.getElementById('btn-back-plugin');
   var sectionLabel = typeof registeredSection.spec.label === 'function'
     ? registeredSection.spec.label()
-    : (pluginExports.SECTION_LABEL || '工具护栏');
+    : (pluginExports.SECTION_LABEL || '网关稳态仪');
   if (labelNode) labelNode.textContent = sectionLabel;
   if (backBtn) backBtn.textContent = '返回' + sectionLabel;
 
   var injectedProps = typeof registeredSection.spec.inject === 'function'
     ? registeredSection.spec.inject()
     : {};
-  window.__TLG_PREVIEW_RENDER__(
+  window.__DGS_PREVIEW_RENDER__(
     mount,
-    window.__TLG_PREVIEW_REACT__.createElement(registeredSection.Component, injectedProps),
+    window.__DGS_PREVIEW_REACT__.createElement(registeredSection.Component, injectedProps),
   );
 
   // --- Preview controls outside modal ---
@@ -1073,7 +1073,7 @@ button { font: inherit; color: inherit; }
   function syncPreviewButtons() {
     if (btnDisable) {
       btnDisable.classList.toggle('is-on', envLockDisable);
-      btnDisable.textContent = envLockDisable ? 'TLG_DISABLE=1（点此恢复）' : '模拟 TLG_DISABLE=1';
+      btnDisable.textContent = envLockDisable ? 'DGS_DISABLE=1（点此恢复）' : '模拟 DGS_DISABLE=1';
     }
     if (btnTheme) {
       var light = document.documentElement.getAttribute('data-theme') === 'light';
@@ -1132,7 +1132,7 @@ button { font: inherit; color: inherit; }
   }
 
   // Expose tiny inspection handle for automated smoke tests
-  window.__TLG_PREVIEW__ = {
+  window.__DGS_PREVIEW__ = {
     form: mockForm,
     getSnapshot: buildSnapshot,
     setDisable: function (flag) { envLockDisable = !!flag; notify(); },

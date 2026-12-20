@@ -10,7 +10,7 @@
  *
  * A/B 两臂其余配置逐字节一致，唯一差异：
  *   enabled  — 插件安装并启用；
- *   disabled — 同一安装，仅 env TLG_DISABLE=1（插件自带 v2.3.0 A/B 总开关，
+ *   disabled — 同一安装，仅 env DGS_DISABLE=1（插件自带 v2.3.0 A/B 总开关，
  *              apply() 变 no-op）。
  * 可选第三臂 prefix（--arms enabled,disabled,prefix）：安装指定 git 修订打包
  * 的插件 tgz（--plugin-tgz），用于把已知会误报的旧版当作检测器的阳性对照。
@@ -223,7 +223,7 @@ async function main() {
     tgz: primaryTgz,
     perArmTgz: armPluginTgz,
     installedVersion: installedVersions.length <= 1 ? (installedVersions[0] ?? null) : installedVersions,
-    versionSource: 'read back from each arm profile node_modules/@local/tool-ledger-guard/package.json after `dsh plugin add`',
+    versionSource: 'read back from each arm profile node_modules/@local/dsh-gateway-stabilizer/package.json after `dsh plugin add`',
   };
   if (hasPrefixArm && hasRepoArms) {
     Object.assign(pluginSection, pluginMeta);

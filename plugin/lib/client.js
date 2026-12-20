@@ -1,4 +1,4 @@
-/* @local/tool-ledger-guard — 设置页客户端半侧（v3.7.0）。
+/* @local/dsh-gateway-stabilizer — 设置页客户端半侧（v3.7.0）。
  *
  * 手写、免构建、零新增运行时依赖的 DSH client 模块：lazy-CJS factory 格式
  * （注册进 window.__ModuleLoader__，页面按需物化），React 取自 DSH 共享模块
@@ -10,15 +10,15 @@
  * 卡片头部亮起「已自定义 N 项」角标，避免隐藏状态。`envLockDisable` 由挂载行
  * 启动表达式维护。纯函数（deriveGroups 等）单独导出供离线测试驱动，不依赖 DOM。
  */
-window.__ModuleLoader__.load({ id: "@local/tool-ledger-guard", factory: (require) => {
+window.__ModuleLoader__.load({ id: "@local/dsh-gateway-stabilizer", factory: (require) => {
 var module = { exports: {} }; var exports = module.exports;
 Object.defineProperty(exports, Symbol.toStringTag, { value: "Module" });
 const react = require("react");
 
-const NS = "tool-ledger-guard";
+const NS = "dsh-gateway-stabilizer";
 const SECTION_SLOT = "settings.section";
 const SECTION_ORDER = 70;
-const SECTION_LABEL = "工具护栏";
+const SECTION_LABEL = "网关稳态仪";
 
 const REPLAY_MODES = ["all", "mutating", "off"];
 const READ_REPLAY_MODES = ["replay", "annotate", "off"];
@@ -69,7 +69,7 @@ const REPLAY_POLICY_FIELDS = ["replayMode", "readReplayMode", "sideEffectPolicy"
 
 function report(what, error) {
   const message = error instanceof Error ? error.message : String(error);
-  console.warn(`@local/tool-ledger-guard: ${what}：${message}`);
+  console.warn(`@local/dsh-gateway-stabilizer: ${what}：${message}`);
 }
 
 /** Read one service off a client context owner without throwing. */
@@ -215,7 +215,7 @@ function deriveGroups(value, userLayer, opts) {
   return {
     allDisabled: locked,
     banner: allOff
-      ? "TLG_DISABLE=1 已停用插件，本页改动暂不生效；取消该环境变量并重启后恢复。"
+      ? "DGS_DISABLE=1 已停用插件，本页改动暂不生效；取消该环境变量并重启后恢复。"
       : (readOnly ? "当前配置只读，暂无法在此页修改。" : null),
     groups: [
       {
@@ -366,82 +366,82 @@ function deriveGroups(value, userLayer, opts) {
 // Styles — DSH theme aliases only so light and dark themes both match.
 // ---------------------------------------------------------------------------
 
-const STYLE_ID = "tlg-settings-style";
+const STYLE_ID = "dgs-settings-style";
 const CSS = [
-  ".tlg-settings{display:flex;flex-direction:column;max-width:760px;padding:8px 0;font-family:inherit;font-size:14px;line-height:22px;color:var(--dsw-alias-label-primary)}",
-  ".tlg-settings .tlg-banner{margin:0 0 16px;padding:10px 14px;border:0.5px solid color-mix(in srgb,var(--dsw-alias-state-warn-primary) 42%,transparent);border-radius:var(--dsw-radius-md);background:var(--dsw-alias-state-warn-tertiary);font-size:12.5px;line-height:19px;color:var(--dsw-alias-state-warn-primary)}",
+  ".dgs-settings{display:flex;flex-direction:column;max-width:760px;padding:8px 0;font-family:inherit;font-size:14px;line-height:22px;color:var(--dsw-alias-label-primary)}",
+  ".dgs-settings .dgs-banner{margin:0 0 16px;padding:10px 14px;border:0.5px solid color-mix(in srgb,var(--dsw-alias-state-warn-primary) 42%,transparent);border-radius:var(--dsw-radius-md);background:var(--dsw-alias-state-warn-tertiary);font-size:12.5px;line-height:19px;color:var(--dsw-alias-state-warn-primary)}",
 
   /* 折叠卡片：参考工坊 CollapseCard，标题右侧放主开关，点击标题不误触开关 */
-  ".tlg-settings .tlg-cards{display:flex;flex-direction:column;gap:12px}",
-  ".tlg-settings .tlg-card{border:0.5px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-layer-1);overflow:hidden}",
-  ".tlg-settings .tlg-card.is-advanced{margin-top:6px;background:transparent}",
-  ".tlg-settings .tlg-card-head{display:flex;align-items:center;justify-content:space-between;gap:20px;padding:15px 18px;transition:background 120ms ease}",
-  ".tlg-settings .tlg-card-head:hover{background:var(--dsw-alias-interactive-bg-hover)}",
-  ".tlg-settings .tlg-card-toggle{display:flex;align-items:flex-start;gap:10px;flex:1 1 auto;min-width:0;cursor:pointer;outline:none;border-radius:var(--dsw-radius-xs)}",
-  ".tlg-settings .tlg-card-toggle:focus-visible{box-shadow:0 0 0 2px color-mix(in srgb,var(--dsw-alias-link) 55%,transparent)}",
-  ".tlg-settings .tlg-chevron{flex:none;width:12px;height:12px;margin-top:4px;color:var(--dsw-alias-label-tertiary);transition:transform 140ms ease,color 120ms ease}",
-  ".tlg-settings .tlg-chevron.is-open{transform:rotate(90deg);color:var(--dsw-alias-label-secondary)}",
-  ".tlg-settings .tlg-card-meta{display:flex;flex-direction:column;flex:1 1 auto;min-width:0}",
-  ".tlg-settings .tlg-card-title{font-size:14px;line-height:20px;font-weight:500;color:var(--dsw-alias-label-primary)}",
-  ".tlg-settings .tlg-card-desc{margin-top:3px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary)}",
-  ".tlg-settings .tlg-card-body{padding:0 18px 4px 40px;border-top:0.5px solid var(--dsw-alias-border-l2)}",
-  ".tlg-settings .tlg-card-body.is-muted .tlg-row{opacity:0.52}",
-  ".tlg-settings .tlg-card-note{margin:12px 0 2px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}",
-  ".tlg-settings .tlg-card-master{flex:none;display:flex;align-items:center}",
-  ".tlg-settings .tlg-card-master.is-disabled{opacity:0.45}",
+  ".dgs-settings .dgs-cards{display:flex;flex-direction:column;gap:12px}",
+  ".dgs-settings .dgs-card{border:0.5px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-layer-1);overflow:hidden}",
+  ".dgs-settings .dgs-card.is-advanced{margin-top:6px;background:transparent}",
+  ".dgs-settings .dgs-card-head{display:flex;align-items:center;justify-content:space-between;gap:20px;padding:15px 18px;transition:background 120ms ease}",
+  ".dgs-settings .dgs-card-head:hover{background:var(--dsw-alias-interactive-bg-hover)}",
+  ".dgs-settings .dgs-card-toggle{display:flex;align-items:flex-start;gap:10px;flex:1 1 auto;min-width:0;cursor:pointer;outline:none;border-radius:var(--dsw-radius-xs)}",
+  ".dgs-settings .dgs-card-toggle:focus-visible{box-shadow:0 0 0 2px color-mix(in srgb,var(--dsw-alias-link) 55%,transparent)}",
+  ".dgs-settings .dgs-chevron{flex:none;width:12px;height:12px;margin-top:4px;color:var(--dsw-alias-label-tertiary);transition:transform 140ms ease,color 120ms ease}",
+  ".dgs-settings .dgs-chevron.is-open{transform:rotate(90deg);color:var(--dsw-alias-label-secondary)}",
+  ".dgs-settings .dgs-card-meta{display:flex;flex-direction:column;flex:1 1 auto;min-width:0}",
+  ".dgs-settings .dgs-card-title{font-size:14px;line-height:20px;font-weight:500;color:var(--dsw-alias-label-primary)}",
+  ".dgs-settings .dgs-card-desc{margin-top:3px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary)}",
+  ".dgs-settings .dgs-card-body{padding:0 18px 4px 40px;border-top:0.5px solid var(--dsw-alias-border-l2)}",
+  ".dgs-settings .dgs-card-body.is-muted .dgs-row{opacity:0.52}",
+  ".dgs-settings .dgs-card-note{margin:12px 0 2px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}",
+  ".dgs-settings .dgs-card-master{flex:none;display:flex;align-items:center}",
+  ".dgs-settings .dgs-card-master.is-disabled{opacity:0.45}",
 
   /* 卡片内行 */
-  ".tlg-settings .tlg-row{display:flex;align-items:center;justify-content:space-between;gap:24px;padding:13px 0;border-bottom:0.5px solid var(--dsw-alias-border-l2)}",
-  ".tlg-settings .tlg-row:last-child{border-bottom:0}",
-  ".tlg-settings .tlg-row.is-stack{flex-direction:column;align-items:stretch;gap:10px;padding-bottom:14px}",
-  ".tlg-settings .tlg-row.is-disabled .tlg-control-wrap{opacity:0.48}",
-  ".tlg-settings .tlg-text{display:flex;flex-direction:column;flex:1 1 auto;min-width:0}",
-  ".tlg-settings .tlg-label-line{display:flex;align-items:center;gap:8px;flex-wrap:wrap}",
-  ".tlg-settings .tlg-label{font-size:13.5px;line-height:20px;font-weight:500;color:var(--dsw-alias-label-primary)}",
-  ".tlg-settings .tlg-tag{display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;font-size:11px;line-height:16px;color:var(--dsw-alias-label-secondary);background:var(--dsw-alias-bg-layer-2);border:0.5px solid var(--dsw-alias-border-l2)}",
-  ".tlg-settings .tlg-tag.is-accent{color:color-mix(in srgb,var(--dsw-alias-link) 82%,var(--dsw-alias-label-primary));background:color-mix(in srgb,var(--dsw-alias-link) 12%,transparent);border-color:color-mix(in srgb,var(--dsw-alias-link) 32%,transparent)}",
-  ".tlg-settings .tlg-desc{margin-top:2px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary)}",
-  ".tlg-settings .tlg-control-wrap{flex:none;display:flex;align-items:center;gap:8px}",
-  ".tlg-settings .tlg-row.is-stack .tlg-control-wrap{width:100%;display:block}",
-  ".tlg-settings .tlg-field-err{margin-top:4px;font-size:12px;line-height:16px;color:var(--dsw-alias-state-error-primary);text-align:right}",
+  ".dgs-settings .dgs-row{display:flex;align-items:center;justify-content:space-between;gap:24px;padding:13px 0;border-bottom:0.5px solid var(--dsw-alias-border-l2)}",
+  ".dgs-settings .dgs-row:last-child{border-bottom:0}",
+  ".dgs-settings .dgs-row.is-stack{flex-direction:column;align-items:stretch;gap:10px;padding-bottom:14px}",
+  ".dgs-settings .dgs-row.is-disabled .dgs-control-wrap{opacity:0.48}",
+  ".dgs-settings .dgs-text{display:flex;flex-direction:column;flex:1 1 auto;min-width:0}",
+  ".dgs-settings .dgs-label-line{display:flex;align-items:center;gap:8px;flex-wrap:wrap}",
+  ".dgs-settings .dgs-label{font-size:13.5px;line-height:20px;font-weight:500;color:var(--dsw-alias-label-primary)}",
+  ".dgs-settings .dgs-tag{display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;font-size:11px;line-height:16px;color:var(--dsw-alias-label-secondary);background:var(--dsw-alias-bg-layer-2);border:0.5px solid var(--dsw-alias-border-l2)}",
+  ".dgs-settings .dgs-tag.is-accent{color:color-mix(in srgb,var(--dsw-alias-link) 82%,var(--dsw-alias-label-primary));background:color-mix(in srgb,var(--dsw-alias-link) 12%,transparent);border-color:color-mix(in srgb,var(--dsw-alias-link) 32%,transparent)}",
+  ".dgs-settings .dgs-desc{margin-top:2px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary)}",
+  ".dgs-settings .dgs-control-wrap{flex:none;display:flex;align-items:center;gap:8px}",
+  ".dgs-settings .dgs-row.is-stack .dgs-control-wrap{width:100%;display:block}",
+  ".dgs-settings .dgs-field-err{margin-top:4px;font-size:12px;line-height:16px;color:var(--dsw-alias-state-error-primary);text-align:right}",
 
   /* 控件 */
-  ".tlg-settings .tlg-switch{position:relative;flex:none;display:inline-flex;align-items:center;width:36px;height:20px;padding:2px;border:0;border-radius:999px;background:var(--dsw-alias-border-l3);cursor:pointer;transition:background 140ms ease}",
-  ".tlg-settings .tlg-switch[aria-checked='true']{background:var(--dsw-alias-link)}",
-  ".tlg-settings .tlg-switch::after{content:'';width:16px;height:16px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,0.22);transition:transform 140ms ease}",
-  ".tlg-settings .tlg-switch[aria-checked='true']::after{transform:translateX(16px)}",
-  ".tlg-settings .tlg-switch:disabled{cursor:not-allowed}",
-  ".tlg-settings .tlg-pick{position:relative;display:inline-flex;align-items:center}",
-  ".tlg-settings .tlg-pick::after{content:'\\25BE';position:absolute;right:9px;top:50%;transform:translateY(-50%);font-size:9px;line-height:1;color:var(--dsw-alias-label-tertiary);pointer-events:none}",
-  ".tlg-settings .tlg-select{appearance:none;-webkit-appearance:none;min-width:128px;height:30px;padding:0 26px 0 10px;border-radius:var(--dsw-radius-xs);border:0.5px solid var(--dsw-alias-border-l3);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);font:inherit;font-size:12.5px;cursor:pointer;outline:none}",
-  ".tlg-settings .tlg-select:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}",
-  ".tlg-settings .tlg-select:focus-visible{border-color:var(--dsw-alias-link)}",
-  ".tlg-settings .tlg-select:disabled{cursor:not-allowed}",
-  ".tlg-settings .tlg-select option{background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}",
-  ".tlg-settings .tlg-stepper{display:inline-flex;align-items:stretch;height:30px;border-radius:var(--dsw-radius-xs);border:0.5px solid var(--dsw-alias-border-l3);background:var(--dsw-alias-bg-layer-2);overflow:hidden}",
-  ".tlg-settings .tlg-stepper.is-invalid{border-color:var(--dsw-alias-state-error-primary)}",
-  ".tlg-settings .tlg-step-btn{width:26px;padding:0;border:0;background:transparent;color:var(--dsw-alias-label-secondary);font-size:14px;line-height:1;cursor:pointer;display:grid;place-items:center}",
-  ".tlg-settings .tlg-step-btn:first-child{border-right:0.5px solid var(--dsw-alias-border-l2)}",
-  ".tlg-settings .tlg-step-btn:last-child{border-left:0.5px solid var(--dsw-alias-border-l2)}",
-  ".tlg-settings .tlg-step-btn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}",
-  ".tlg-settings .tlg-step-btn:disabled{cursor:not-allowed;opacity:0.4}",
-  ".tlg-settings .tlg-num-input{width:46px;padding:0 4px;border:0;background:transparent;color:var(--dsw-alias-label-primary);font-family:var(--ds-font-family-code);font-size:13px;font-variant-numeric:tabular-nums;text-align:center;outline:none}",
-  ".tlg-settings .tlg-num-input:disabled{cursor:not-allowed}",
-  ".tlg-settings .tlg-unit{font-size:12px;color:var(--dsw-alias-label-tertiary);margin-left:2px}",
-  ".tlg-settings .tlg-textlist{width:100%;min-height:112px;padding:10px 12px;border-radius:var(--dsw-radius-md);border:0.5px solid var(--dsw-alias-border-l3);background:var(--dsw-alias-bg-layer-3);color:var(--dsw-alias-label-primary);font-family:var(--ds-font-family-code);font-size:12.5px;line-height:1.65;resize:vertical;outline:none;box-sizing:border-box}",
-  ".tlg-settings .tlg-textlist:focus{border-color:var(--dsw-alias-link)}",
-  ".tlg-settings .tlg-textlist:disabled{cursor:not-allowed}",
+  ".dgs-settings .dgs-switch{position:relative;flex:none;display:inline-flex;align-items:center;width:36px;height:20px;padding:2px;border:0;border-radius:999px;background:var(--dsw-alias-border-l3);cursor:pointer;transition:background 140ms ease}",
+  ".dgs-settings .dgs-switch[aria-checked='true']{background:var(--dsw-alias-link)}",
+  ".dgs-settings .dgs-switch::after{content:'';width:16px;height:16px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,0.22);transition:transform 140ms ease}",
+  ".dgs-settings .dgs-switch[aria-checked='true']::after{transform:translateX(16px)}",
+  ".dgs-settings .dgs-switch:disabled{cursor:not-allowed}",
+  ".dgs-settings .dgs-pick{position:relative;display:inline-flex;align-items:center}",
+  ".dgs-settings .dgs-pick::after{content:'\\25BE';position:absolute;right:9px;top:50%;transform:translateY(-50%);font-size:9px;line-height:1;color:var(--dsw-alias-label-tertiary);pointer-events:none}",
+  ".dgs-settings .dgs-select{appearance:none;-webkit-appearance:none;min-width:128px;height:30px;padding:0 26px 0 10px;border-radius:var(--dsw-radius-xs);border:0.5px solid var(--dsw-alias-border-l3);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);font:inherit;font-size:12.5px;cursor:pointer;outline:none}",
+  ".dgs-settings .dgs-select:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}",
+  ".dgs-settings .dgs-select:focus-visible{border-color:var(--dsw-alias-link)}",
+  ".dgs-settings .dgs-select:disabled{cursor:not-allowed}",
+  ".dgs-settings .dgs-select option{background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}",
+  ".dgs-settings .dgs-stepper{display:inline-flex;align-items:stretch;height:30px;border-radius:var(--dsw-radius-xs);border:0.5px solid var(--dsw-alias-border-l3);background:var(--dsw-alias-bg-layer-2);overflow:hidden}",
+  ".dgs-settings .dgs-stepper.is-invalid{border-color:var(--dsw-alias-state-error-primary)}",
+  ".dgs-settings .dgs-step-btn{width:26px;padding:0;border:0;background:transparent;color:var(--dsw-alias-label-secondary);font-size:14px;line-height:1;cursor:pointer;display:grid;place-items:center}",
+  ".dgs-settings .dgs-step-btn:first-child{border-right:0.5px solid var(--dsw-alias-border-l2)}",
+  ".dgs-settings .dgs-step-btn:last-child{border-left:0.5px solid var(--dsw-alias-border-l2)}",
+  ".dgs-settings .dgs-step-btn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}",
+  ".dgs-settings .dgs-step-btn:disabled{cursor:not-allowed;opacity:0.4}",
+  ".dgs-settings .dgs-num-input{width:46px;padding:0 4px;border:0;background:transparent;color:var(--dsw-alias-label-primary);font-family:var(--ds-font-family-code);font-size:13px;font-variant-numeric:tabular-nums;text-align:center;outline:none}",
+  ".dgs-settings .dgs-num-input:disabled{cursor:not-allowed}",
+  ".dgs-settings .dgs-unit{font-size:12px;color:var(--dsw-alias-label-tertiary);margin-left:2px}",
+  ".dgs-settings .dgs-textlist{width:100%;min-height:112px;padding:10px 12px;border-radius:var(--dsw-radius-md);border:0.5px solid var(--dsw-alias-border-l3);background:var(--dsw-alias-bg-layer-3);color:var(--dsw-alias-label-primary);font-family:var(--ds-font-family-code);font-size:12.5px;line-height:1.65;resize:vertical;outline:none;box-sizing:border-box}",
+  ".dgs-settings .dgs-textlist:focus{border-color:var(--dsw-alias-link)}",
+  ".dgs-settings .dgs-textlist:disabled{cursor:not-allowed}",
 
   /* 底部 */
-  ".tlg-settings .tlg-footer{margin-top:20px;padding-top:14px;display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;border-top:0.5px solid var(--dsw-alias-border-l2)}",
-  ".tlg-settings .tlg-note{margin:0;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary);flex:1 1 260px}",
-  ".tlg-settings .tlg-reset-btn{flex:none;appearance:none;background:transparent;border:0.5px solid var(--dsw-alias-border-l3);border-radius:var(--dsw-radius-xs);color:var(--dsw-alias-label-secondary);padding:5px 12px;font-family:inherit;font-size:12px;line-height:18px;cursor:pointer}",
-  ".tlg-settings .tlg-reset-btn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}",
-  ".tlg-settings .tlg-reset-btn:disabled{opacity:0.35;cursor:default}",
-  ".tlg-settings .tlg-toast{position:fixed;left:50%;bottom:30px;transform:translate(-50%,0);margin:0;padding:7px 16px;border-radius:999px;background:var(--dsw-alias-toast-bg);color:var(--dsw-alias-toast-label);font-size:12.5px;line-height:19px;z-index:200;box-shadow:0 8px 24px rgba(0,0,0,0.4);pointer-events:none}",
-  ".tlg-settings .tlg-error{margin:12px 0 0;font-size:12px;line-height:18px;color:var(--dsw-alias-state-error-primary)}",
+  ".dgs-settings .dgs-footer{margin-top:20px;padding-top:14px;display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;border-top:0.5px solid var(--dsw-alias-border-l2)}",
+  ".dgs-settings .dgs-note{margin:0;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary);flex:1 1 260px}",
+  ".dgs-settings .dgs-reset-btn{flex:none;appearance:none;background:transparent;border:0.5px solid var(--dsw-alias-border-l3);border-radius:var(--dsw-radius-xs);color:var(--dsw-alias-label-secondary);padding:5px 12px;font-family:inherit;font-size:12px;line-height:18px;cursor:pointer}",
+  ".dgs-settings .dgs-reset-btn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}",
+  ".dgs-settings .dgs-reset-btn:disabled{opacity:0.35;cursor:default}",
+  ".dgs-settings .dgs-toast{position:fixed;left:50%;bottom:30px;transform:translate(-50%,0);margin:0;padding:7px 16px;border-radius:999px;background:var(--dsw-alias-toast-bg);color:var(--dsw-alias-toast-label);font-size:12.5px;line-height:19px;z-index:200;box-shadow:0 8px 24px rgba(0,0,0,0.4);pointer-events:none}",
+  ".dgs-settings .dgs-error{margin:12px 0 0;font-size:12px;line-height:18px;color:var(--dsw-alias-state-error-primary)}",
 
-  "@media (prefers-reduced-motion: reduce){.tlg-settings .tlg-switch,.tlg-settings .tlg-switch::after,.tlg-settings .tlg-chevron,.tlg-settings .tlg-card-head{transition:none}}",
+  "@media (prefers-reduced-motion: reduce){.dgs-settings .dgs-switch,.dgs-settings .dgs-switch::after,.dgs-settings .dgs-chevron,.dgs-settings .dgs-card-head{transition:none}}",
 ].join("\n");
 
 function ensureStyle() {
@@ -463,7 +463,7 @@ function ensureStyle() {
 
 function ChevronMark(props) {
   return react.createElement("svg", {
-    className: props.open ? "tlg-chevron is-open" : "tlg-chevron",
+    className: props.open ? "dgs-chevron is-open" : "dgs-chevron",
     viewBox: "0 0 12 12",
     fill: "none",
     stroke: "currentColor",
@@ -477,7 +477,7 @@ function ChevronMark(props) {
 function SwitchControl(props) {
   return react.createElement("button", {
     type: "button",
-    className: "tlg-switch",
+    className: "dgs-switch",
     role: "switch",
     "aria-checked": props.checked === true,
     "aria-label": props.label,
@@ -561,11 +561,11 @@ function NumberControl(props) {
     if (next !== props.value) dispatchWrite(next);
   };
   const stepper = react.createElement("div", {
-    className: invalid ? "tlg-stepper is-invalid" : "tlg-stepper",
+    className: invalid ? "dgs-stepper is-invalid" : "dgs-stepper",
   },
   react.createElement("button", {
     type: "button",
-    className: "tlg-step-btn",
+    className: "dgs-step-btn",
     tabIndex: -1,
     "aria-label": `减少${props.label}`,
     disabled: disabled || !currentValid || props.value <= props.min,
@@ -575,7 +575,7 @@ function NumberControl(props) {
   react.createElement("input", {
     type: "text",
     inputMode: "numeric",
-    className: "tlg-num-input",
+    className: "dgs-num-input",
     value: draft,
     "aria-label": props.label,
     "aria-invalid": invalid ? "true" : undefined,
@@ -599,7 +599,7 @@ function NumberControl(props) {
   }),
   react.createElement("button", {
     type: "button",
-    className: "tlg-step-btn",
+    className: "dgs-step-btn",
     tabIndex: -1,
     "aria-label": `增加${props.label}`,
     disabled,
@@ -607,14 +607,14 @@ function NumberControl(props) {
     onClick: () => step(1),
   }, "+"));
 
-  const wrap = react.createElement("div", { className: "tlg-control-wrap" },
+  const wrap = react.createElement("div", { className: "dgs-control-wrap" },
     stepper,
-    props.unit ? react.createElement("span", { className: "tlg-unit" }, props.unit) : null);
+    props.unit ? react.createElement("span", { className: "dgs-unit" }, props.unit) : null);
 
   if (!invalid) return wrap;
   return react.createElement("div", null,
     wrap,
-    react.createElement("div", { className: "tlg-field-err" }, `请输入不小于 ${props.min} 的整数`));
+    react.createElement("div", { className: "dgs-field-err" }, `请输入不小于 ${props.min} 的整数`));
 }
 
 function TextListControl(props) {
@@ -637,7 +637,7 @@ function TextListControl(props) {
     }
   };
   return react.createElement("textarea", {
-    className: "tlg-textlist",
+    className: "dgs-textlist",
     value: draft,
     "aria-label": props.label,
     spellCheck: false,
@@ -653,9 +653,9 @@ function TextListControl(props) {
 
 function SelectControl(props) {
   const labels = OPTION_LABELS[props.field] || {};
-  return react.createElement("div", { className: "tlg-pick" },
+  return react.createElement("div", { className: "dgs-pick" },
     react.createElement("select", {
-      className: "tlg-select",
+      className: "dgs-select",
       value: props.value,
       "aria-label": props.label,
       disabled: props.disabled === true,
@@ -666,7 +666,7 @@ function SelectControl(props) {
 function renderTag(text, tone, key) {
   return react.createElement("span", {
     key,
-    className: tone === "accent" ? "tlg-tag is-accent" : "tlg-tag",
+    className: tone === "accent" ? "dgs-tag is-accent" : "dgs-tag",
   }, text);
 }
 
@@ -834,13 +834,13 @@ function SettingsSection(props) {
   }, [form, failWrite, toastState]);
 
   if (binds === null || snapshot === null || snapshot.status === "loading") {
-    return react.createElement("div", { className: "tlg-settings" },
-      react.createElement("p", { className: "tlg-note" }, "正在读取配置…"));
+    return react.createElement("div", { className: "dgs-settings" },
+      react.createElement("p", { className: "dgs-note" }, "正在读取配置…"));
   }
   if (snapshot.status === "unavailable") {
-    return react.createElement("div", { className: "tlg-settings" },
-      react.createElement("p", { className: "tlg-note" },
-        "当前 DSH 未暴露工具护栏配置，请确认插件已安装并在重装后重启过。"));
+    return react.createElement("div", { className: "dgs-settings" },
+      react.createElement("p", { className: "dgs-note" },
+        "当前 DSH 未暴露网关稳态仪配置，请确认插件已安装并在重装后重启过。"));
   }
 
   const model = deriveGroups(snapshot.value, snapshot.user, { writable: snapshot.writable });
@@ -858,23 +858,23 @@ function SettingsSection(props) {
   const children = [];
 
   if (model.banner !== null) {
-    children.push(react.createElement("p", { key: "banner", className: "tlg-banner", role: "status" }, model.banner));
+    children.push(react.createElement("p", { key: "banner", className: "dgs-banner", role: "status" }, model.banner));
   }
 
   const cards = model.groups.map((group) => {
     const isOpen = Object.prototype.hasOwnProperty.call(openMap, group.key)
       ? openMap[group.key] === true
       : group.defaultOpen === true;
-    const bodyId = `tlg-card-body-${group.key}`;
+    const bodyId = `dgs-card-body-${group.key}`;
     const toggleOpen = () => setOpenMap(prev => ({ ...prev, [group.key]: !isOpen }));
 
-    const titleKids = [react.createElement("span", { key: "title", className: "tlg-card-title" }, group.title)];
+    const titleKids = [react.createElement("span", { key: "title", className: "dgs-card-title" }, group.title)];
     if (group.tag) titleKids.push(renderTag(group.tag, group.tagTone, "tag"));
     if (group.extraTag) titleKids.push(renderTag(group.extraTag, "accent", "extra"));
 
     const toggleZone = react.createElement("div", {
       key: "toggle",
-      className: "tlg-card-toggle",
+      className: "dgs-card-toggle",
       role: "button",
       tabIndex: 0,
       "aria-expanded": isOpen,
@@ -888,9 +888,9 @@ function SettingsSection(props) {
       },
     },
     react.createElement(ChevronMark, { open: isOpen }),
-    react.createElement("div", { className: "tlg-card-meta" },
-      react.createElement("div", { className: "tlg-label-line" }, ...titleKids),
-      group.desc ? react.createElement("div", { className: "tlg-card-desc" }, group.desc) : null));
+    react.createElement("div", { className: "dgs-card-meta" },
+      react.createElement("div", { className: "dgs-label-line" }, ...titleKids),
+      group.desc ? react.createElement("div", { className: "dgs-card-desc" }, group.desc) : null));
 
     const headKids = [toggleZone];
     if (group.master !== null) {
@@ -906,7 +906,7 @@ function SettingsSection(props) {
         : (nextOn) => write(m.field, nextOn);
       headKids.push(react.createElement("div", {
         key: "master",
-        className: m.disabled ? "tlg-card-master is-disabled" : "tlg-card-master",
+        className: m.disabled ? "dgs-card-master is-disabled" : "dgs-card-master",
       }, react.createElement(SwitchControl, {
         key: m.kind === "batch-switch" ? `${group.key}-master` : m.field,
         checked: m.checked === true,
@@ -918,7 +918,7 @@ function SettingsSection(props) {
 
     const bodyKids = [];
     if (group.bodyNote) {
-      bodyKids.push(react.createElement("p", { key: "note", className: "tlg-card-note" }, group.bodyNote));
+      bodyKids.push(react.createElement("p", { key: "note", className: "dgs-card-note" }, group.bodyNote));
     }
     for (const control of group.controls) {
       const onWrite = (value) => write(control.field, value);
@@ -930,61 +930,61 @@ function SettingsSection(props) {
             ? react.createElement(TextListControl, { key: control.field, value: control.value, current: control.current, label: control.label, disabled: control.disabled, resetTick, onWrite })
             : react.createElement(SelectControl, { key: control.field, field: control.field, value: control.value, options: control.options, label: control.label, disabled: control.disabled, onWrite });
 
-      const labelKids = [react.createElement("span", { key: "label", className: "tlg-label" }, control.label)];
+      const labelKids = [react.createElement("span", { key: "label", className: "dgs-label" }, control.label)];
       if (control.tag) labelKids.push(renderTag(control.tag, null, "tag"));
-      const textCol = react.createElement("div", { key: "text", className: "tlg-text" },
-        react.createElement("div", { key: "line", className: "tlg-label-line" }, ...labelKids),
-        control.desc ? react.createElement("div", { key: "desc", className: "tlg-desc" }, control.desc) : null);
+      const textCol = react.createElement("div", { key: "text", className: "dgs-text" },
+        react.createElement("div", { key: "line", className: "dgs-label-line" }, ...labelKids),
+        control.desc ? react.createElement("div", { key: "desc", className: "dgs-desc" }, control.desc) : null);
       const ctrlWrap = control.kind === "number"
         ? body
-        : react.createElement("div", { key: "ctrl", className: "tlg-control-wrap" }, body);
+        : react.createElement("div", { key: "ctrl", className: "dgs-control-wrap" }, body);
 
-      const rowClass = "tlg-row"
+      const rowClass = "dgs-row"
         + (control.kind === "textlist" ? " is-stack" : "")
         + (control.disabled ? " is-disabled" : "");
       bodyKids.push(react.createElement("div", { key: control.field, className: rowClass }, textCol, ctrlWrap));
     }
 
-    const cardKids = [react.createElement("div", { key: "head", className: "tlg-card-head" }, ...headKids)];
+    const cardKids = [react.createElement("div", { key: "head", className: "dgs-card-head" }, ...headKids)];
     if (isOpen) {
       cardKids.push(react.createElement("div", {
         key: "body",
         id: bodyId,
-        className: group.bodyMuted ? "tlg-card-body is-muted" : "tlg-card-body",
+        className: group.bodyMuted ? "dgs-card-body is-muted" : "dgs-card-body",
       }, ...bodyKids));
     }
 
     return react.createElement("section", {
       key: group.key,
-      className: group.key === "advanced" ? "tlg-card is-advanced" : "tlg-card",
+      className: group.key === "advanced" ? "dgs-card is-advanced" : "dgs-card",
       "data-section": group.key,
     }, ...cardKids);
   });
 
-  children.push(react.createElement("div", { key: "cards", className: "tlg-cards" }, ...cards));
+  children.push(react.createElement("div", { key: "cards", className: "dgs-cards" }, ...cards));
 
   if (refused) {
-    children.push(react.createElement("p", { key: "refused", className: "tlg-error", role: "alert" },
+    children.push(react.createElement("p", { key: "refused", className: "dgs-error", role: "alert" },
       "保存失败：设置服务拒绝了此次修改，已恢复为当前值。"));
   }
 
-  children.push(react.createElement("div", { key: "footer", className: "tlg-footer" },
-    react.createElement("p", { key: "note", className: "tlg-note" },
-      "改动立即生效；TLG_DISABLE=1 环境变量优先于此页。"),
+  children.push(react.createElement("div", { key: "footer", className: "dgs-footer" },
+    react.createElement("p", { key: "note", className: "dgs-note" },
+      "改动立即生效；DGS_DISABLE=1 环境变量优先于此页。"),
     react.createElement("button", {
       key: "reset",
       type: "button",
-      className: "tlg-reset-btn",
+      className: "dgs-reset-btn",
       disabled: model.allDisabled || resetFields.length === 0,
       onMouseDown: preventBlur,
       onClick: () => resetAll(resetFields),
     }, "恢复默认")));
 
   if (toast !== null) {
-    children.push(react.createElement("p", { key: "toast", className: "tlg-toast", role: "status" }, toast));
+    children.push(react.createElement("p", { key: "toast", className: "dgs-toast", role: "status" }, toast));
   }
 
-  return react.createElement("div", { className: "tlg-settings" }, ...children);
+  return react.createElement("div", { className: "dgs-settings" }, ...children);
 }
 
 // ---------------------------------------------------------------------------
@@ -1004,7 +1004,7 @@ function apply(ctx) {
       return () => {
         if (formRef.current === next) formRef.set(undefined);
       };
-    }, "tool-ledger-guard 配置镜像");
+    }, "dsh-gateway-stabilizer 配置镜像");
   });
   injectAt(ctx, ["slots"], "设置分区未挂载", (owner) => {
     const slots = serviceAt(owner, "slots");
@@ -1015,7 +1015,7 @@ function apply(ctx) {
       order: SECTION_ORDER,
       label: () => SECTION_LABEL,
       inject: () => ({ formRef }),
-    }, SettingsSection)), "tool-ledger-guard 设置分区");
+    }, SettingsSection)), "dsh-gateway-stabilizer 设置分区");
   });
 }
 

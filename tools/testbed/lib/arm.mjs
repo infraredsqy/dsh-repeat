@@ -55,10 +55,10 @@ async function runArm(arm, scenarioCfg, { runRoot, scenario, pluginTgz, dshDir, 
       isolatedEnv.HOMEPATH = homeDir.slice(drive.length) || '\\';
     }
   }
-  if (arm === 'disabled') isolatedEnv.TLG_DISABLE = '1';
+  if (arm === 'disabled') isolatedEnv.DGS_DISABLE = '1';
   if (arm === 'prefix') {
-    // 阳性对照臂：安装的旧版插件没有 TLG_DISABLE 之外的差异。
-    delete isolatedEnv.TLG_DISABLE;
+    // 阳性对照臂：安装的旧版插件没有 DGS_DISABLE 之外的差异。
+    delete isolatedEnv.DGS_DISABLE;
   }
 
   const result = {
@@ -121,13 +121,13 @@ async function runArm(arm, scenarioCfg, { runRoot, scenario, pluginTgz, dshDir, 
       // 断言包操作真的进了 profile（依赖 + 装好的 bundle 自带挂载层）。
       const profilePkgPath = path.join(profileDir, 'package.json');
       const profilePkg = readJsonSafe(profilePkgPath);
-      const installedDir = path.join(profileDir, 'node_modules', '@local', 'tool-ledger-guard');
+      const installedDir = path.join(profileDir, 'node_modules', '@local', 'dsh-gateway-stabilizer');
       const installedPkg = readJsonSafe(path.join(installedDir, 'package.json'));
       const bundleLayerFile = path.join(installedDir, 'cordis.patch.yml');
-      result.install.wroteDependency = Boolean(profilePkg?.dependencies?.['@local/tool-ledger-guard']);
+      result.install.wroteDependency = Boolean(profilePkg?.dependencies?.['@local/dsh-gateway-stabilizer']);
       result.install.bundleLayerPackaged = fs.existsSync(bundleLayerFile) && Boolean(installedPkg?.dsh?.bundle?.patch);
       result.install.bundleLayerHasInsertRow = fs.existsSync(bundleLayerFile)
-        && fs.readFileSync(bundleLayerFile, 'utf8').includes('tool-ledger-guard');
+        && fs.readFileSync(bundleLayerFile, 'utf8').includes('dsh-gateway-stabilizer');
       result.install.installedVersion = installedPkg?.version ?? null;
       if (!result.install.wroteDependency || !result.install.bundleLayerPackaged || !result.install.bundleLayerHasInsertRow) {
         result.install.error = 'install exited 0 but profile artifacts are incomplete';
@@ -135,17 +135,17 @@ async function runArm(arm, scenarioCfg, { runRoot, scenario, pluginTgz, dshDir, 
       }
       // selectBundle(enable)：bundle 名追加到 bundles 列表末尾（服务同规则）。
       if (!Array.isArray(profilePkg.dsh.profile.bundles)) profilePkg.dsh.profile.bundles = [];
-      if (!profilePkg.dsh.profile.bundles.includes('@local/tool-ledger-guard')) {
-        profilePkg.dsh.profile.bundles.push('@local/tool-ledger-guard');
+      if (!profilePkg.dsh.profile.bundles.includes('@local/dsh-gateway-stabilizer')) {
+        profilePkg.dsh.profile.bundles.push('@local/dsh-gateway-stabilizer');
         fs.writeFileSync(profilePkgPath, `${JSON.stringify(profilePkg, null, 2)}\n`);
       }
-      result.install.bundleListed = profilePkg.dsh.profile.bundles.includes('@local/tool-ledger-guard');
+      result.install.bundleListed = profilePkg.dsh.profile.bundles.includes('@local/dsh-gateway-stabilizer');
 
       // ---- headless 健康回合 ---------------------------------------------
       const eventsFile = fs.openSync(path.join(outDir, 'headless-events.jsonl'), 'w');
       const stderrFile = fs.openSync(path.join(outDir, 'headless-stderr.log'), 'w');
       const cmd = [path.join(dshDir, 'lib', 'bin.js'), '--profile', 'testbed', '--json', taskText];
-      fs.writeFileSync(path.join(outDir, 'headless-cmd.txt'), `cwd=${workspace}\n$ node ${cmd.join(' ')}\nTLG_DISABLE=${isolatedEnv.TLG_DISABLE ?? '(unset)'}\nscenario=${scenario} gatewayFault=${scenarioCfg.gateway?.fault ?? '(none)'}\n`);
+      fs.writeFileSync(path.join(outDir, 'headless-cmd.txt'), `cwd=${workspace}\n$ node ${cmd.join(' ')}\nDGS_DISABLE=${isolatedEnv.DGS_DISABLE ?? '(unset)'}\nscenario=${scenario} gatewayFault=${scenarioCfg.gateway?.fault ?? '(none)'}\n`);
       let headless;
       try {
         headless = await runStreaming(process.execPath, cmd, {
@@ -175,15 +175,15 @@ async function runArm(arm, scenarioCfg, { runRoot, scenario, pluginTgz, dshDir, 
       result.headless.completed = headless.code === 0 && result.headless.finalReason === 'completed';
 
       // ---- 采集：会话记录 / 插件观测日志 / guard 操作者日志 ----------------
-      const guardLogExpected = path.join(homeDir, '.dsh', 'logs', 'tool-ledger-guard.log');
+      const guardLogExpected = path.join(homeDir, '.dsh', 'logs', 'dsh-gateway-stabilizer.log');
       result.sessionLog = captureSessionLog(dshHome, result.headless.sessionId, outDir);
       result.streamLog = captureOptional(
-        path.join(homeDir, '.dsh', 'logs', 'tool-ledger-guard-stream.log'),
-        path.join(outDir, 'tool-ledger-guard-stream.log'),
+        path.join(homeDir, '.dsh', 'logs', 'dsh-gateway-stabilizer-stream.log'),
+        path.join(outDir, 'dsh-gateway-stabilizer-stream.log'),
       );
       result.guardLog = captureOptional(
         guardLogExpected,
-        path.join(outDir, 'tool-ledger-guard.log'),
+        path.join(outDir, 'dsh-gateway-stabilizer.log'),
       );
       result.sessionLegal = analyzeSessionLegality(result.sessionLog?.copied);
 
@@ -210,7 +210,7 @@ async function runArm(arm, scenarioCfg, { runRoot, scenario, pluginTgz, dshDir, 
         result.sessionLog = captureSessionLog(dshHome, result.headless.sessionId, outDir);
         result.guardLog = captureOptional(
           guardLogExpected,
-          path.join(outDir, 'tool-ledger-guard.log'),
+          path.join(outDir, 'dsh-gateway-stabilizer.log'),
         );
         result.sessionLegal = analyzeSessionLegality(result.sessionLog?.copied);
       }

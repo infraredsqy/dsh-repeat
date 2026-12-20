@@ -84,7 +84,7 @@ check('parseAnsweredCard returns undefined for unreadable answers',
   guard.parseAnsweredCard({ value: { choice: 'blue' }, content: [{ type: 'text', text: 'answer: not-json' }] }) === undefined)
 
 {
-  const dir = mkdtempSync(join(tmpdir(), 'tlg-'))
+  const dir = mkdtempSync(join(tmpdir(), 'dgs-'))
   const file = join(dir, 'f.txt')
   writeFileSync(file, 'alpha\nbeta\n')
   const fp = JSON.parse(guard.fingerprintFileSync(file))

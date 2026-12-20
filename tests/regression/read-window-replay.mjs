@@ -10,7 +10,7 @@ import { runPreStep } from './fixtures.mjs'
 
 section('C24: Feature B — read-class window replay across a broken chain (A-B-A)')
 {
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-c24-'))
+  const tmp = mkdtempSync(join(tmpdir(), 'dgs-c24-'))
   writeFileSync(join(tmp, 'a.txt'), 'A'); writeFileSync(join(tmp, 'b.txt'), 'B')
   const ctx = stubCtx(tmp)
   guard.apply(ctx, {})
@@ -21,7 +21,7 @@ section('C24: Feature B — read-class window replay across a broken chain (A-B-
   check('read A-B-A: the third call replays WITHOUT re-executing (the 09:37 scene)',
     pipe.bodyCount('read') === 2)
   check('window replay carries the standard banner first',
-    r3.content[0]?.type === 'text' && r3.content[0].text.startsWith('[tool-ledger-guard] replayed: NOT re-executed.'))
+    r3.content[0]?.type === 'text' && r3.content[0].text.startsWith('[dsh-gateway-stabilizer] replayed: NOT re-executed.'))
   check('banner names the original settlement and stays faithful to its content',
     r3.content[0].text.includes('original_call_id: w1') && JSON.stringify(r3.content).includes('A'))
   rmSync(tmp, { recursive: true, force: true })
@@ -29,7 +29,7 @@ section('C24: Feature B — read-class window replay across a broken chain (A-B-
 
 section('C25: Feature B — window expiry forces a fresh execution')
 {
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-c25-'))
+  const tmp = mkdtempSync(join(tmpdir(), 'dgs-c25-'))
   writeFileSync(join(tmp, 'a.txt'), 'A'); writeFileSync(join(tmp, 'b.txt'), 'B')
   const ctx = stubCtx(tmp)
   guard.apply(ctx, { readReplayWindowMs: 1000 })
@@ -52,7 +52,7 @@ section('C25: Feature B — window expiry forces a fresh execution')
 
 section('C26: Feature B — freshness gate holds on the window path')
 {
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-c26-'))
+  const tmp = mkdtempSync(join(tmpdir(), 'dgs-c26-'))
   writeFileSync(join(tmp, 'a.txt'), 'v1'); writeFileSync(join(tmp, 'b.txt'), 'B')
   const ctx = stubCtx(tmp)
   guard.apply(ctx, {})
@@ -71,7 +71,7 @@ section('C26: Feature B — freshness gate holds on the window path')
 
 section('C27: Feature B — red lines: mutating-class exclusion and replayExclude priority')
 {
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-c27a-'))
+  const tmp = mkdtempSync(join(tmpdir(), 'dgs-c27a-'))
   const ctx = stubCtx(tmp)
   guard.apply(ctx, { readReplayTools: ['bash'], sideEffectPolicy: 'off' })
   const pipe = new MiniPipeline(ctx, makeTools(tmp))
@@ -86,7 +86,7 @@ section('C27: Feature B — red lines: mutating-class exclusion and replayExclud
 {
   // Shipped default: the bash A-B-A shape folds via the Feature F side-effect
   // window (shell is side-effect class) — one execution per intent.
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-c27a2-'))
+  const tmp = mkdtempSync(join(tmpdir(), 'dgs-c27a2-'))
   const ctx = stubCtx(tmp)
   guard.apply(ctx, {})
   const pipe = new MiniPipeline(ctx, makeTools(tmp))
@@ -100,7 +100,7 @@ section('C27: Feature B — red lines: mutating-class exclusion and replayExclud
   rmSync(tmp, { recursive: true, force: true })
 }
 {
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-c27b-'))
+  const tmp = mkdtempSync(join(tmpdir(), 'dgs-c27b-'))
   writeFileSync(join(tmp, 'a.txt'), 'A'); writeFileSync(join(tmp, 'b.txt'), 'B')
   const ctx = stubCtx(tmp)
   guard.apply(ctx, { replayExclude: ['read'] })
@@ -116,7 +116,7 @@ section('C27: Feature B — red lines: mutating-class exclusion and replayExclud
 
 section('C28: Feature B — off mode restores consecutive-chain-only semantics')
 {
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-c28-'))
+  const tmp = mkdtempSync(join(tmpdir(), 'dgs-c28-'))
   writeFileSync(join(tmp, 'a.txt'), 'A'); writeFileSync(join(tmp, 'b.txt'), 'B')
   const ctx = stubCtx(tmp)
   guard.apply(ctx, { readReplayMode: 'off' })
@@ -132,7 +132,7 @@ section('C28: Feature B — off mode restores consecutive-chain-only semantics')
 
 section('C29: Feature B — annotate mode stamps the read-repeat warning without replaying')
 {
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-c29-'))
+  const tmp = mkdtempSync(join(tmpdir(), 'dgs-c29-'))
   writeFileSync(join(tmp, 'a.txt'), 'A'); writeFileSync(join(tmp, 'b.txt'), 'B')
   const ctx = stubCtx(tmp)
   guard.apply(ctx, { readReplayMode: 'annotate' })
@@ -142,7 +142,7 @@ section('C29: Feature B — annotate mode stamps the read-repeat warning without
   const r3 = await pipe.run({ callId: 'ac3', name: 'read', arguments: { file_path: 'a.txt' }, agent })
   check('annotate mode still executes the read fresh', pipe.bodyCount('read') === 3)
   check('the repeated read result carries the read-repeat stamp',
-    r3.content.some(block => block.type === 'text' && block.text.includes('[tool-ledger-guard] read-repeat:')))
+    r3.content.some(block => block.type === 'text' && block.text.includes('[dsh-gateway-stabilizer] read-repeat:')))
   check('the stamp names the original call and warns against identical re-reads',
     JSON.stringify(r3.content).includes('ac1') && !JSON.stringify(r2.content).includes('read-repeat'))
   rmSync(tmp, { recursive: true, force: true })
@@ -150,7 +150,7 @@ section('C29: Feature B — annotate mode stamps the read-repeat warning without
 
 section('C30: Feature B — user interjection gates the window path')
 {
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-c30-'))
+  const tmp = mkdtempSync(join(tmpdir(), 'dgs-c30-'))
   writeFileSync(join(tmp, 'a.txt'), 'A'); writeFileSync(join(tmp, 'b.txt'), 'B')
   const ctx = stubCtx(tmp)
   guard.apply(ctx, {})

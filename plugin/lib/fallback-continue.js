@@ -73,10 +73,10 @@ import { V3_TURN_END_MARKER } from './turn-end.js'
 export const RECOVERY_TOOL_NAME = 'turn_continue'
 
 /** Recognizable prefix of every synthesized call id. */
-export const RECOVERY_CALL_ID_PREFIX = 'tlg-continue-'
+export const RECOVERY_CALL_ID_PREFIX = 'dgs-continue-'
 
 /** Short marker that opens the recovery tool's model-visible result text. */
-export const RECOVERY_RESULT_MARKER = '[tlg-continue-turn]'
+export const RECOVERY_RESULT_MARKER = '[dgs-continue-turn]'
 
 /**
  * The per-session fallback state table's hard cap (one constant, one place).
@@ -134,19 +134,21 @@ export function recordLoopStep(state, sessionId, { turn, step }) {
  * tool returns and that it does nothing else. No故障叙事, no coaching.
  */
 export const RECOVERY_TOOL_DESCRIPTION =
-  'Continuation protocol handshake for this session. Returns one fixed reminder of how to close or continue the turn; it performs no action and changes no state.'
+  'Internal continuation-protocol handshake channel (system-invoked only). Do NOT call this tool yourself; it performs no action and changes no state.'
 
 /**
  * The FIXED three-layer protocol text carried by the recovery tool's result:
- * (1) the previous output did not end with the turn-end marker; (2) if the
- * work is complete, print the marker alone on its own final line; (3) if
- * tools are still needed, emit the needed calls directly, batching allowed.
+ * (1) the previous output did not end with the turn-end marker; (2) do NOT
+ * call turn_continue directly; (3) if the work is complete, print the marker
+ * alone on its own final line; (4) if tools are still needed, emit the needed
+ * calls directly, batching allowed.
  * Wording freeze (docs spec): no "try again", no gateway/retry/attempt/
  * fallback counting, no infrastructure fault nouns.
  */
 export function recoveryProtocolText() {
   return [
     'Protocol reminder: the previous output ended without a valid closing — it did not end with the turn-end marker.',
+    `Do NOT call ${RECOVERY_TOOL_NAME} directly.`,
     `If the work is complete, print ${V3_TURN_END_MARKER} alone on its own final line.`,
     'If tools are still needed, emit the required tool calls directly now; several calls may be emitted together in one batch.',
   ].join(' ')
@@ -340,7 +342,7 @@ export async function* wrapStreamForFallback(inner, env) {
       // model-facing failure narrative.
       shard.judgedSteps.add(shard.step)
       log('warn', `fallback budget exhausted (${used}/${env.maxPerTurn} injections this turn, turn=${shard.turn}) — ending the turn with an error for the operator; no further injection`)
-      throw new FallbackBudgetExhaustedError(`[tool-ledger-guard] turn ended by fallback budget: ${used} incomplete steps this turn received the continuation protocol and still closed without a valid ending; operator attention required (turn=${shard.turn}, last step=${shard.step})`)
+      throw new FallbackBudgetExhaustedError(`[dsh-gateway-stabilizer] turn ended by fallback budget: ${used} incomplete steps this turn received the continuation protocol and still closed without a valid ending; operator attention required (turn=${shard.turn}, last step=${shard.step})`)
     }
     shard.judgedSteps.add(shard.step)
     shard.injections = used + 1

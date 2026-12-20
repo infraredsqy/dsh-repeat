@@ -21,7 +21,7 @@ section('Tier A: clean-view watchdog pure helpers (foldSessionLedger, detectSett
   const pluginMsg = {
     id: 'r1', role: 'user',
     content: [{ type: 'text', text: 'internal notice' }],
-    source: { kind: 'tool-ledger-guard', form: 'notice', summary: 's' },
+    source: { kind: 'dsh-gateway-stabilizer', form: 'notice', summary: 's' },
   }
   const ledger = guard.foldSessionLedger([{ type: 'user/message', seq: 5, time: 2000, data: pluginMsg }])
   check('fold scopes the user-message table to source kind user only', ledger.userMessages.size === 0)

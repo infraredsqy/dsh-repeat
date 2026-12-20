@@ -157,7 +157,7 @@ export const Config = z.object({
   sideEffectFoldWindowMs: z.number().default(600000),
   /**
    * Settings-page env fact (read-only diagnostic, never a user control). true
-   * when TLG_DISABLE=1 held at boot: apply() installed nothing, so no form edit
+   * when DGS_DISABLE=1 held at boot: apply() installed nothing, so no form edit
    * can change effective behavior until the variable is unset and DSH restarts.
    */
   envLockDisable: z.boolean().default(false).volatile(),

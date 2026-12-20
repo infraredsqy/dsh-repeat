@@ -13,7 +13,7 @@ section('Tier C: replay, freshness, fingerprint, cards, destructive guard, re-an
 // C1 — replay: 2nd identical call is served from the ledger, body not re-run.
 {
   section('C1: same-signature replay without re-execution')
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-c1-'))
+  const tmp = mkdtempSync(join(tmpdir(), 'dgs-c1-'))
   writeFileSync(join(tmp, 'a.txt'), 'hello')
   const ctx = stubCtx(tmp)
   guard.apply(ctx, {})
@@ -22,12 +22,12 @@ section('Tier C: replay, freshness, fingerprint, cards, destructive guard, re-an
   const r1 = await pipe.run({ callId: 'c1', name: 'read', arguments: args, agent })
   const r2 = await pipe.run({ callId: 'c2', name: 'read', arguments: args, agent })
   check('first call executes the body once', pipe.bodyCount('read') === 1)
-  check('first call has no banner', !JSON.stringify(r1.content).includes('tool-ledger-guard'))
+  check('first call has no banner', !JSON.stringify(r1.content).includes('dsh-gateway-stabilizer'))
   check('second call does NOT re-execute the body', pipe.bodyCount('read') === 1)
   console.log('DBG-C1-r2:', JSON.stringify(r2))
   check('second call isError=false with same rendered content', r2.isError === false && JSON.stringify(r2.content).includes('hello'))
   check('second call carries the replay banner first',
-    r2.content[0]?.type === 'text' && r2.content[0].text.startsWith('[tool-ledger-guard] replayed: NOT re-executed.'))
+    r2.content[0]?.type === 'text' && r2.content[0].text.startsWith('[dsh-gateway-stabilizer] replayed: NOT re-executed.'))
   check('banner names first_executed_at and original_call_id',
     r2.content[0].text.includes('first_executed_at:') && r2.content[0].text.includes('original_call_id: c1'))
   rmSync(tmp, { recursive: true, force: true })
@@ -36,7 +36,7 @@ section('Tier C: replay, freshness, fingerprint, cards, destructive guard, re-an
 // C2 — freshness: target changed on disk ⇒ re-execute instead of replay.
 {
   section('C2: freshness escape on changed target')
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-c2-'))
+  const tmp = mkdtempSync(join(tmpdir(), 'dgs-c2-'))
   writeFileSync(join(tmp, 'b.txt'), 'v1')
   const ctx = stubCtx(tmp)
   guard.apply(ctx, {})
@@ -48,14 +48,14 @@ section('Tier C: replay, freshness, fingerprint, cards, destructive guard, re-an
   check('changed target re-executes the body', pipe.bodyCount('read') === 2)
   check('re-executed call sees fresh content, no banner',
     r2.isError === false && JSON.stringify(r2.content).includes('v2-longer')
-      && !JSON.stringify(r2.content).includes('tool-ledger-guard'))
+      && !JSON.stringify(r2.content).includes('dsh-gateway-stabilizer'))
   rmSync(tmp, { recursive: true, force: true })
 }
 
 // C3 — fingerprint: mutating tool result carries md5/bytes/lines.
 {
   section('C3: mutation fingerprint stamp')
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-c3-'))
+  const tmp = mkdtempSync(join(tmpdir(), 'dgs-c3-'))
   const ctx = stubCtx(tmp)
   guard.apply(ctx, {})
   const pipe = new MiniPipeline(ctx, makeTools(tmp))
@@ -71,7 +71,7 @@ section('Tier C: replay, freshness, fingerprint, cards, destructive guard, re-an
   const r2 = await pipe.run({ callId: 'e2', name: 'write', arguments: args, agent })
   check('identical write is replayed, not re-executed', pipe.bodyCount('write') === 1)
   check('replayed write keeps the fingerprint line after the banner',
-    r2.content[0].text.startsWith('[tool-ledger-guard] replayed')
+    r2.content[0].text.startsWith('[dsh-gateway-stabilizer] replayed')
       && r2.content.some(block => block.type === 'text' && block.text.startsWith('[fingerprint]')))
   rmSync(tmp, { recursive: true, force: true })
 }
@@ -84,7 +84,7 @@ section('Tier C: replay, freshness, fingerprint, cards, destructive guard, re-an
 {
   section('C4: write-class A-B-A — read-window red line holds; side-effect fold applies')
   {
-    const tmp = mkdtempSync(join(tmpdir(), 'tlg-c4-'))
+    const tmp = mkdtempSync(join(tmpdir(), 'dgs-c4-'))
     writeFileSync(join(tmp, 'a.txt'), 'A'); writeFileSync(join(tmp, 'b.txt'), 'B')
     const ctx = stubCtx(tmp)
     guard.apply(ctx, { readReplayTools: ['read', 'write'], sideEffectPolicy: 'off' })
@@ -97,7 +97,7 @@ section('Tier C: replay, freshness, fingerprint, cards, destructive guard, re-an
     rmSync(tmp, { recursive: true, force: true })
   }
   {
-    const tmp = mkdtempSync(join(tmpdir(), 'tlg-c4b-'))
+    const tmp = mkdtempSync(join(tmpdir(), 'dgs-c4b-'))
     writeFileSync(join(tmp, 'a.txt'), 'A'); writeFileSync(join(tmp, 'b.txt'), 'B')
     const ctx = stubCtx(tmp)
     guard.apply(ctx, {})
@@ -116,7 +116,7 @@ section('Tier C: replay, freshness, fingerprint, cards, destructive guard, re-an
 // C5 — polling tools excluded: identical repeats always re-execute.
 {
   section('C5: replayExclude keeps polling/control tools live')
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-c5-'))
+  const tmp = mkdtempSync(join(tmpdir(), 'dgs-c5-'))
   const ctx = stubCtx(tmp)
   guard.apply(ctx, {})
   const pipe = new MiniPipeline(ctx, makeTools(tmp))
@@ -129,7 +129,7 @@ section('Tier C: replay, freshness, fingerprint, cards, destructive guard, re-an
 // C6 — card idempotency: a pending card suppresses a second issue.
 {
   section('C6: pending ask_user_question card is not double-issued')
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-c6-'))
+  const tmp = mkdtempSync(join(tmpdir(), 'dgs-c6-'))
   const ctx = stubCtx(tmp)
   guard.apply(ctx, {})
   const tools = makeTools(tmp)
@@ -170,7 +170,7 @@ section('Tier C: replay, freshness, fingerprint, cards, destructive guard, re-an
 {
   section('C7: destructive near-duplicate guard')
   {
-    const tmp = mkdtempSync(join(tmpdir(), 'tlg-c7a-'))
+    const tmp = mkdtempSync(join(tmpdir(), 'dgs-c7a-'))
     const ctx = stubCtx(tmp)
     guard.apply(ctx, { destructiveGuard: 'annotate' })
     const pipe = new MiniPipeline(ctx, makeTools(tmp))
@@ -186,7 +186,7 @@ section('Tier C: replay, freshness, fingerprint, cards, destructive guard, re-an
     rmSync(tmp, { recursive: true, force: true })
   }
   {
-    const tmp = mkdtempSync(join(tmpdir(), 'tlg-c7b-'))
+    const tmp = mkdtempSync(join(tmpdir(), 'dgs-c7b-'))
     const ctx = stubCtx(tmp)
     guard.apply(ctx, { destructiveGuard: 'deny' })
     const pipe = new MiniPipeline(ctx, makeTools(tmp))
@@ -204,7 +204,7 @@ section('Tier C: replay, freshness, fingerprint, cards, destructive guard, re-an
 // the replayed outcomes (no re-anchor notice in additionalContexts).
 {
   section('C8: re-anchor signal stays in the operator log (model context clean)')
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-c8-'))
+  const tmp = mkdtempSync(join(tmpdir(), 'dgs-c8-'))
   writeFileSync(join(tmp, 'c.txt'), 'stable')
   const ctx = stubCtx(tmp)
   guard.apply(ctx, { reanchorAfter: 4 })
@@ -226,7 +226,7 @@ section('Tier C: replay, freshness, fingerprint, cards, destructive guard, re-an
 // C9 — user interjection resets the chain.
 {
   section('C9: user interjection resets the repetition chain')
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-c9-'))
+  const tmp = mkdtempSync(join(tmpdir(), 'dgs-c9-'))
   writeFileSync(join(tmp, 'd.txt'), 'data')
   const ctx = stubCtx(tmp)
   guard.apply(ctx, {})
@@ -242,14 +242,14 @@ section('Tier C: replay, freshness, fingerprint, cards, destructive guard, re-an
   }
   const r3 = await pipe.run({ callId: 'l3', name: 'read', arguments: args, agent })
   check('after user interjection the same call executes fresh', pipe.bodyCount('read') === 2)
-  check('post-interjection result has no banner', !JSON.stringify(r3.content).includes('tool-ledger-guard'))
+  check('post-interjection result has no banner', !JSON.stringify(r3.content).includes('dsh-gateway-stabilizer'))
   rmSync(tmp, { recursive: true, force: true })
 }
 
 // C10 — agentless calls bypass the guard entirely.
 {
   section('C10: agent-less dispatches are untouched')
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-c10-'))
+  const tmp = mkdtempSync(join(tmpdir(), 'dgs-c10-'))
   writeFileSync(join(tmp, 'e.txt'), 'x')
   const ctx = stubCtx(tmp)
   guard.apply(ctx, {})
@@ -258,14 +258,14 @@ section('Tier C: replay, freshness, fingerprint, cards, destructive guard, re-an
   await pipe.run({ callId: 'n1', name: 'read', arguments: args })
   const r2 = await pipe.run({ callId: 'n2', name: 'read', arguments: args })
   check('agent-less repeats execute normally', pipe.bodyCount('read') === 2)
-  check('agent-less results carry no banner', !JSON.stringify(r2.content).includes('tool-ledger-guard'))
+  check('agent-less results carry no banner', !JSON.stringify(r2.content).includes('dsh-gateway-stabilizer'))
   rmSync(tmp, { recursive: true, force: true })
 }
 
 // C11 — variant replay through the ledger: different args ⇒ different key.
 {
   section('C11: variant arguments are never served from the ledger')
-  const tmp = mkdtempSync(join(tmpdir(), 'tlg-c11-'))
+  const tmp = mkdtempSync(join(tmpdir(), 'dgs-c11-'))
   writeFileSync(join(tmp, 'f1.txt'), 'one')
   const ctx = stubCtx(tmp)
   guard.apply(ctx, {})

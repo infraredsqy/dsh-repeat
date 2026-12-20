@@ -1,4 +1,4 @@
-export const V3_SECTION_NAME = 'tool-ledger-guard:turn-end-protocol'
+export const V3_SECTION_NAME = 'dsh-gateway-stabilizer:turn-end-protocol'
 // Between DELIVERABLE_FILE_REFERENCES (9000) and STRUCTURED_OUTPUT (9900) in
 // dsh-system-prompt SECTION_ORDERS; harness tail metadata (>=10000) untouched.
 export const V3_SECTION_ORDER = 9500
@@ -13,31 +13,63 @@ export const V3_SECTION_TEXT = [
   '- The marker is machine-readable, stripped before the user sees it, and only means "this turn is complete".',
 ].join('\n')
 
-/** Remove every marker occurrence from a complete text (block-end rewrite). */
-function stripMarkerAll(text) {
-  if (typeof text !== 'string' || text.indexOf(V3_MARKER) === -1) return text
-  return text.split(V3_MARKER).join('')
+/** Remove one trailing marker (plus any trailing whitespace after it). */
+function stripTrailingMarker(text) {
+  if (typeof text !== 'string') return text
+  const trimmedEnd = text.trimEnd()
+  if (!trimmedEnd.endsWith(V3_MARKER)) return text
+  return trimmedEnd.slice(0, trimmedEnd.length - V3_MARKER.length)
 }
 
 /**
- * Wrap one stream: withhold text-delta tails that could form the marker
- * across chunk boundaries, flush any non-marker tail BEFORE `block-end` so
- * delta-only consumers (live UI, stats, TTS) never miss short or trailing
- * text, rewrite text block-ends from the original full text, and record
- * marker/tool-call presence on `record`. All other chunks pass through
- * untouched.
+ * Split one delta buffer into a guaranteed-safe prefix to emit immediately,
+ * a held tail (either a partial marker prefix or a complete trailing marker
+ * plus optional whitespace), and whether that held tail is a complete marker.
+ */
+function splitSafePrefix(buffer) {
+  if (!buffer) return { emit: '', hold: '', markerAtTail: false }
+  const at = buffer.lastIndexOf(V3_MARKER)
+  if (at !== -1 && /^\s*$/.test(buffer.slice(at + V3_MARKER.length))) {
+    return {
+      emit: buffer.slice(0, at),
+      hold: buffer.slice(at),
+      markerAtTail: true,
+    }
+  }
+  const maxPrefix = Math.min(buffer.length, V3_MARKER.length - 1)
+  for (let len = maxPrefix; len >= 1; len--) {
+    if (V3_MARKER.startsWith(buffer.slice(buffer.length - len))) {
+      return {
+        emit: buffer.slice(0, buffer.length - len),
+        hold: buffer.slice(buffer.length - len),
+        markerAtTail: false,
+      }
+    }
+  }
+  return { emit: buffer, hold: '', markerAtTail: false }
+}
+
+/**
+ * Wrap one stream: withhold text-delta tails that could form a trailing
+ * marker across chunk boundaries (leaving mid-text marker mentions intact),
+ * drop only a trailing closing marker at `block-end` / `finish`, flush any
+ * non-marker tail BEFORE `block-end` so delta-only consumers (live UI, stats,
+ * TTS) never miss short or trailing text, and record marker/tool-call presence
+ * on `record`. All other chunks pass through untouched.
  */
 export async function* wrapStreamForMarker(inner, record) {
-  const holds = new Map() // block index -> withheld tail (possible partial marker)
+  const holds = new Map() // block index -> withheld tail (partial prefix or trailing marker)
   let markerAtTail = false
   const noteEmit = (text) => {
     if (/\S/.test(text)) markerAtTail = false
   }
   const flushHolds = function* () {
     for (const [index, tail] of holds) {
-      if (tail) {
-        noteEmit(tail)
-        yield { type: 'text-delta', index, text: tail }
+      if (!tail) continue
+      const cleanTail = stripTrailingMarker(tail)
+      if (cleanTail) {
+        noteEmit(cleanTail)
+        yield { type: 'text-delta', index, text: cleanTail }
       }
     }
     holds.clear()
@@ -51,38 +83,22 @@ export async function* wrapStreamForMarker(inner, record) {
       yield chunk
     } else if (chunk.type === 'text-delta') {
       const delta = typeof chunk.text === 'string' ? chunk.text : ''
-      let buffer = (holds.get(chunk.index) ?? '') + delta
+      const buffer = (holds.get(chunk.index) ?? '') + delta
       holds.delete(chunk.index)
-      let emit = ''
-      for (;;) {
-        const at = buffer.indexOf(V3_MARKER)
-        if (at === -1) break
-        const before = buffer.slice(0, at)
-        emit += before
-        buffer = buffer.slice(at + V3_MARKER.length)
-        markerAtTail = true
-      }
-      if (buffer.length > V3_MARKER.length - 1) {
-        const flushed = buffer.slice(0, buffer.length - (V3_MARKER.length - 1))
-        emit += flushed
-        noteEmit(flushed)
-        buffer = buffer.slice(buffer.length - (V3_MARKER.length - 1))
-      } else if (emit && /\S/.test(emit)) {
-        // Text emitted before a marker does not invalidate the marker just
-        // stripped; only text AFTER the final marker invalidates it.
-        if (!markerAtTail) noteEmit(emit)
-      }
-      if (buffer) holds.set(chunk.index, buffer)
-      record.hadMarker = markerAtTail && (!buffer || !/\S/.test(buffer))
-      if (emit) yield { ...chunk, text: emit }
+      const split = splitSafePrefix(buffer)
+      if (split.hold) holds.set(chunk.index, split.hold)
+      markerAtTail = split.markerAtTail
+      record.hadMarker = markerAtTail
+      if (split.emit) yield { ...chunk, text: split.emit }
     } else if (chunk.type === 'block-end' && chunk.block && chunk.block.type === 'text') {
       const held = holds.get(chunk.index)
       holds.delete(chunk.index)
       const full = typeof chunk.block.text === 'string' ? chunk.block.text : ''
-      const clean = stripMarkerAll(full)
+      const fullEndsWithMarker = full.trimEnd().endsWith(V3_MARKER)
+      const clean = fullEndsWithMarker ? stripTrailingMarker(full) : full
       if (held) {
-        let cleanHeld = stripMarkerAll(held)
-        if (full.trimEnd().endsWith(V3_MARKER)) {
+        let cleanHeld = fullEndsWithMarker ? stripTrailingMarker(held) : held
+        if (fullEndsWithMarker && cleanHeld) {
           // If the authoritative block-end ends with the marker while the
           // delta stream only delivered a partial suffix of it, drop that
           // trailing marker prefix before emitting.
@@ -100,7 +116,7 @@ export async function* wrapStreamForMarker(inner, record) {
         }
       }
       if (full.trim().length > 0) {
-        markerAtTail = full.trimEnd().endsWith(V3_MARKER)
+        markerAtTail = fullEndsWithMarker
       }
       record.hadMarker = markerAtTail
       yield { ...chunk, block: { ...chunk.block, text: clean } }

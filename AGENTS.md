@@ -4,7 +4,7 @@
 
 - `README.md` — 项目是什么、从哪看起（入口）
 - `REPRODUCE.md` — 唯一测试入口：环境、测试命令、可复现边界
-- `plugin/` — 插件本体 @local/tool-ledger-guard（能力与开关见其 README）
+- `plugin/` — 插件本体 @local/dsh-gateway-stabilizer（能力与开关见其 README）
 - `tests/` — 离线回归与对抗性测试（运行方式见 REPRODUCE.md）
 - `docs/` — 设计方向、部署手册、文档规矩
 - `design/` — 设置页实时预览（`settings-preview.html`，直连 `plugin/lib/client.js`）

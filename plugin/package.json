@@ -1,5 +1,5 @@
 {
-  "name": "@local/tool-ledger-guard",
+  "name": "@local/dsh-gateway-stabilizer",
   "version": "3.7.0",
   "private": true,
   "type": "module",

@@ -12,8 +12,8 @@ const REAL_FILE_PROBES = [
   'profiles/default/package.json',
   'profiles/testbed/cordis.patch.yml',
   'profiles/testbed/package.json',
-  'logs/tool-ledger-guard-stream.log',
-  'logs/tool-ledger-guard.log',
+  'logs/dsh-gateway-stabilizer-stream.log',
+  'logs/dsh-gateway-stabilizer.log',
 ];
 
 const REAL_DIR_PROBES = [
