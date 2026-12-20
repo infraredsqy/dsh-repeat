@@ -67,3 +67,7 @@
 ## 参与维护的小提示
 
 改动任何 `.md` 文档前，麻烦先读一下 [docs/DOC-CONVENTIONS.md](docs/DOC-CONVENTIONS.md)。
+
+## 许可
+
+本项目基于 [MIT License](LICENSE) 开源（Copyright © 2026 Infrareds, legndy）。

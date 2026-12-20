@@ -2,6 +2,11 @@
   "name": "@local/dsh-gateway-stabilizer",
   "version": "3.7.0",
   "private": true,
+  "license": "MIT",
+  "author": "Infrareds <infraredsaw@gmail.com>",
+  "contributors": [
+    "legndy"
+  ],
   "type": "module",
   "description": "Clean-view gateway shock absorber for DeepSeek Harness: silent same-signature deduplication/replay/fold, write fingerprints, card idempotency, destructive near-duplicate guard, operator-only settlement gap watchdog on final llm/stream requests, and the always-on <<<TURN_END>>> protocol with turn_continue fallback continuation.",
   "exports": {
@@ -12,7 +17,8 @@
     "index.js",
     "lib",
     "cordis.patch.yml",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "dsh": {
     "client": {
