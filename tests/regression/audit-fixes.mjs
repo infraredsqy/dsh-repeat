@@ -204,11 +204,82 @@ section('Audit: streams, turn-end isolation, volatile guards')
   check('wrapStreamForMarker detects tool-call blocks without tool-call-delta', recTc.hadToolCall === true)
 
   const recProse = { hadMarker: false, hadToolCall: false }
-  await drain(wrapStreamForMarker((async function* () {
-    yield { type: 'text-delta', index: 0, text: 'print <<<TURN_END>>> when finished' }
+  const proseRun = await drain(wrapStreamForMarker((async function* () {
+    yield { type: 'text-delta', index: 0, text: 'print `<<<TURN_END>>>` when finished' }
+    yield { type: 'block-end', index: 0, block: { type: 'text', text: 'print `<<<TURN_END>>>` when finished' } }
     yield { type: 'finish', reason: { kind: 'stop' } }
   })(), recProse))
+  const proseDeltas = proseRun.out.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+  const proseEnd = proseRun.out.find((c) => c.type === 'block-end')?.block?.text
   check('wrapStreamForMarker rejects mid-prose marker mention as stop closing', recProse.hadMarker === false)
+  check('wrapStreamForMarker preserves mid-prose backticked marker in deltas and block-end',
+    proseDeltas === 'print `<<<TURN_END>>>` when finished'
+    && proseEnd === 'print `<<<TURN_END>>>` when finished')
+
+  const recSplitProse = { hadMarker: false, hadToolCall: false }
+  const splitProseRun = await drain(wrapStreamForMarker((async function* () {
+    yield { type: 'text-delta', index: 0, text: '没带 `<<<TURN_END>>>' }
+    yield { type: 'text-delta', index: 0, text: '` 时会注入 turn_continue' }
+    yield { type: 'block-end', index: 0, block: { type: 'text', text: '没带 `<<<TURN_END>>>` 时会注入 turn_continue' } }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })(), recSplitProse))
+  const splitProseDeltas = splitProseRun.out.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+  check('wrapStreamForMarker preserves marker when split right before closing backtick',
+    recSplitProse.hadMarker === false
+    && splitProseDeltas === '没带 `<<<TURN_END>>>` 时会注入 turn_continue'
+    && splitProseRun.out.find((c) => c.type === 'block-end')?.block?.text === '没带 `<<<TURN_END>>>` 时会注入 turn_continue')
+
+  const recBoth = { hadMarker: false, hadToolCall: false }
+  const bothRun = await drain(wrapStreamForMarker((async function* () {
+    yield { type: 'text-delta', index: 0, text: '结尾请写 `<<<TURN_END>>>`。\n<<<TURN_END>>>' }
+    yield { type: 'text-delta', index: 0, text: '  \n' }
+    yield { type: 'block-end', index: 0, block: { type: 'text', text: '结尾请写 `<<<TURN_END>>>`。\n<<<TURN_END>>>  \n' } }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })(), recBoth))
+  const bothDeltas = bothRun.out.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+  check('wrapStreamForMarker strips only trailing marker and preserves earlier mention',
+    recBoth.hadMarker === true
+    && bothDeltas === '结尾请写 `<<<TURN_END>>>`。\n'
+    && bothRun.out.find((c) => c.type === 'block-end')?.block?.text === '结尾请写 `<<<TURN_END>>>`。\n')
+
+  const recTwoSplit = { hadMarker: false, hadToolCall: false }
+  const twoSplitRun = await drain(wrapStreamForMarker((async function* () {
+    yield { type: 'text-delta', index: 0, text: 'first <<<TURN_END>>>' }
+    yield { type: 'text-delta', index: 0, text: '  \n<<<' }
+    yield { type: 'text-delta', index: 0, text: 'TURN_END>>>' }
+    yield { type: 'block-end', index: 0, block: { type: 'text', text: 'first <<<TURN_END>>>  \n<<<TURN_END>>>' } }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })(), recTwoSplit))
+  const twoSplitDeltas = twoSplitRun.out.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+  check('wrapStreamForMarker preserves first marker when a second split marker closes the block',
+    recTwoSplit.hadMarker === true
+    && twoSplitDeltas === 'first <<<TURN_END>>>  \n'
+    && twoSplitRun.out.find((c) => c.type === 'block-end')?.block?.text === 'first <<<TURN_END>>>  \n')
+
+  const recDeltaOnlyTail = { hadMarker: false, hadToolCall: false }
+  const deltaOnlyTailRun = await drain(wrapStreamForMarker((async function* () {
+    yield { type: 'text-delta', index: 0, text: 'Done.\n<<<TURN_END>>>' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })(), recDeltaOnlyTail))
+  const deltaOnlyTailText = deltaOnlyTailRun.out.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+  check('wrapStreamForMarker drops trailing marker in delta-only stream before finish',
+    recDeltaOnlyTail.hadMarker === true && deltaOnlyTailText === 'Done.\n')
+
+  const recMismatch = { hadMarker: false, hadToolCall: false }
+  const mismatchRun = await drain(wrapStreamForMarker((async function* () {
+    yield { type: 'text-delta', index: 0, text: 'foo <<<TURN_END>>>' }
+    yield { type: 'block-end', index: 0, block: { type: 'text', text: 'foo <<<TURN_END>>> bar' } }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })(), recMismatch))
+  const mismatchDeltas = mismatchRun.out.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+  check('wrapStreamForMarker preserves held marker when authoritative block-end continues past it',
+    recMismatch.hadMarker === false
+    && mismatchDeltas === 'foo <<<TURN_END>>>'
+    && mismatchRun.out.find((c) => c.type === 'block-end')?.block?.text === 'foo <<<TURN_END>>> bar')
+
+  check('recovery tool description and protocol text forbid direct model calls',
+    guard.RECOVERY_TOOL_DESCRIPTION.includes('Do NOT call this tool yourself')
+    && guard.recoveryProtocolText().includes(`Do NOT call ${guard.RECOVERY_TOOL_NAME} directly`))
 
   // wrapStreamForFallback re-checks isEngaged() after stream completes and guards non-string text.
   const stateFb = guard.createGuardState()
