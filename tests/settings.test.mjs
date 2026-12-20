@@ -501,9 +501,28 @@ section('S7: client module registers the settings.section and writes via configF
     receiptCheck: 'annotate', envLockDisable: false,
   }
   const formStub = {
-    set: async (field, value) => { writes.push([field, value]); return true },
-    unset: async (field) => { writes.push(['unset', field]); return true },
-    mutate: async (ops) => { mutates.push(ops); return true },
+    set: async (field, value) => {
+      writes.push([field, value])
+      snapValue = { ...snapValue, [field]: value }
+      return true
+    },
+    unset: async (field) => {
+      writes.push(['unset', field])
+      const next = { ...snapValue }
+      delete next[field]
+      snapValue = next
+      return true
+    },
+    mutate: async (ops) => {
+      mutates.push(ops)
+      const next = { ...snapValue }
+      for (const op of ops) {
+        if (op.op === 'set') next[op.path[0]] = op.value
+        else if (op.op === 'unset') delete next[op.path[0]]
+      }
+      snapValue = next
+      return true
+    },
     getSnapshot: () => ({ status: 'ready', value: snapValue, revision: 4, writable: true }),
     subscribe: () => () => undefined,
   }
@@ -619,8 +638,14 @@ section('S7: client module registers the settings.section and writes via configF
   check('stepper buttons prevent blur race on mousedown',
     stepBtns.length === 2 && stepBtns.every(btn => typeof btn.props?.onMouseDown === 'function'))
 
-  // Master batch-switch OFF sets all three replay policies to off atomically.
-  await controlByLabel.get('启用重复调用去重').props.onWrite(false)
+  // Master batch-switch OFF sets all three replay policy fields atomically;
+  // toggling it back ON restores the user's prior customized combination.
+  hookReset()
+  await chainSelect.props.onWrite('mutating')
+  await tick()
+  writes.length = 0
+  const mutTree = slotComponent({ ...slotSpec.inject(), close: () => {} })
+  await controlMapOf(mutTree).get('启用重复调用去重').props.onWrite(false)
   await tick()
   check('replay master switch OFF updates all three replay policy fields atomically via mutate',
     mutates.length === 1
@@ -628,6 +653,19 @@ section('S7: client module registers the settings.section and writes via configF
       { op: 'set', path: ['replayMode'], value: 'off' },
       { op: 'set', path: ['readReplayMode'], value: 'off' },
       { op: 'set', path: ['sideEffectPolicy'], value: 'off' },
+    ]))
+  mutates.length = 0
+  hookKeep()
+  const offTree = slotComponent({ ...slotSpec.inject(), close: () => {} })
+  const offControls = controlMapOf(offTree)
+  await offControls.get('启用重复调用去重').props.onWrite(true)
+  await tick()
+  check('replay master switch ON restores the last active customized policy instead of resetting to defaults',
+    mutates.length === 1
+    && JSON.stringify(mutates[0]) === JSON.stringify([
+      { op: 'set', path: ['replayMode'], value: 'mutating' },
+      { op: 'set', path: ['readReplayMode'], value: 'replay' },
+      { op: 'set', path: ['sideEffectPolicy'], value: 'fold' },
     ]))
   mutates.length = 0
 
@@ -641,14 +679,17 @@ section('S7: client module registers the settings.section and writes via configF
     ]))
 
   // Reset button calls form.mutate with unset ops for overridden fields only.
-  const resetBtn = collect(expandedTree, el => el?.props?.className === 'tlg-reset-btn')[0]
-  check('reset button is enabled when snapshot differs from defaults', resetBtn?.props?.disabled === false)
+  hookKeep()
+  const preResetTree = slotComponent({ ...slotSpec.inject(), close: () => {} })
+  const resetBtn = collect(preResetTree, el => el?.props?.className === 'tlg-reset-btn')[0]
+  check('reset button is enabled when snapshot differs from defaults and guards blur->click race',
+    resetBtn?.props?.disabled === false && typeof resetBtn?.props?.onMouseDown === 'function')
   resetBtn.props.onClick()
   await tick()
   check('reset button unsets only overridden fields via atomic mutate',
     mutates.length === 1
     && JSON.stringify(mutates[0]) === JSON.stringify([
-      { op: 'unset', path: ['fallbackContinue'] },
+      { op: 'unset', path: ['replayMode'] },
       { op: 'unset', path: ['replayExclude'] },
     ]))
   hookKeep()
@@ -680,10 +721,22 @@ section('S7: client module registers the settings.section and writes via configF
     && client.textListEquals(['a', 'b'], ['b', 'a']) === false
     && client.textListEquals(['a'], ['a', 'b']) === false
     && client.textListEquals(['a'], undefined) === false)
-  check('overriddenFields detects both value diffs and explicit user-layer overrides',
+  check('overriddenFields respects snapshot.user when provided and ignores inherited base diffs',
     client.overriddenFields(client.DEFAULT_CFG).length === 0
     && client.overriddenFields(client.DEFAULT_CFG, { fallbackContinue: true }).includes('fallbackContinue')
-    && client.overriddenFields({ ...client.DEFAULT_CFG, replayAfter: 3 }).includes('replayAfter'))
+    && client.overriddenFields({ ...client.DEFAULT_CFG, replayAfter: 3 }).includes('replayAfter')
+    && client.overriddenFields({ ...client.DEFAULT_CFG, replayAfter: 3 }, {}).length === 0
+    && client.deriveGroups({ ...client.DEFAULT_CFG, replayAfter: 3 }, {}).groups[0].tag === null)
+  const roModel = client.deriveGroups(client.DEFAULT_CFG, {}, { writable: false })
+  check('read-only snapshot disables every control and shows a read-only banner',
+    roModel.allDisabled === true
+    && typeof roModel.banner === 'string' && roModel.banner.includes('只读')
+    && roModel.groups.every(g => (g.master === null || g.master.disabled === true) && g.controls.every(c => c.disabled === true)))
+  const annotateOnly = client.deriveGroups({ replayMode: 'off', readReplayMode: 'annotate', sideEffectPolicy: 'off' }, {})
+  check('annotate-only read replay is not reported as dedup enabled and stays editable',
+    annotateOnly.groups[0].master.checked === false
+    && annotateOnly.groups[0].tag === '仅标注警告'
+    && annotateOnly.groups[0].controls.find(c => c.field === 'readReplayMode')?.disabled === false)
 }
 
 // ---------------------------------------------------------------------------

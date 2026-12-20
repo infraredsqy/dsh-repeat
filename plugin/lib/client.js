@@ -148,18 +148,26 @@ function valueEqualsDefault(field, value) {
   return pick(value, def) === def;
 }
 
-/** Fields that either differ from schema defaults or have an explicit user override. */
+/**
+ * Fields that can be unset on the user layer. When `userLayer` is provided
+ * (the real DSH snapshot always includes `snapshot.user`), presence there is
+ * authoritative so inherited non-default base values never light up a no-op
+ * reset button. Without `userLayer`, fall back to comparing against defaults.
+ */
 function overriddenFields(value, userLayer) {
   const userObj = userLayer !== null && typeof userLayer === "object" && !Array.isArray(userLayer)
     ? userLayer
     : null;
-  return EDITABLE_FIELDS.filter((field) => {
-    if (userObj !== null && Object.prototype.hasOwnProperty.call(userObj, field)) return true;
-    return !valueEqualsDefault(field, value ? value[field] : undefined);
-  });
+  if (userObj !== null) {
+    return EDITABLE_FIELDS.filter(field => Object.prototype.hasOwnProperty.call(userObj, field));
+  }
+  return EDITABLE_FIELDS.filter(field => !valueEqualsDefault(field, value ? value[field] : undefined));
 }
 
-function countDiffFields(value, fields) {
+function countCustomFields(value, userObj, fields) {
+  if (userObj !== null) {
+    return fields.filter(field => Object.prototype.hasOwnProperty.call(userObj, field)).length;
+  }
   return fields.filter(field => !valueEqualsDefault(field, value ? value[field] : undefined)).length;
 }
 
@@ -169,8 +177,13 @@ function countDiffFields(value, fields) {
  *   2. `fallback` — master switch + always-on TURN_END badge + cap (collapsed)
  *   3. `advanced` — telemetry + exclusion list (collapsed, no master switch)
  */
-function deriveGroups(value) {
+function deriveGroups(value, userLayer, opts) {
+  const userObj = userLayer !== null && typeof userLayer === "object" && !Array.isArray(userLayer)
+    ? userLayer
+    : null;
   const allOff = pick(value && value.envLockDisable, false) === true;
+  const readOnly = opts !== null && opts !== undefined && opts.writable === false;
+  const locked = allOff || readOnly;
   const fallbackOn = pick(value && value.fallbackContinue, true) === true;
   const replayMode = pick(value && value.replayMode, "all");
   const readReplayMode = pick(value && value.readReplayMode, "replay");
@@ -178,34 +191,46 @@ function deriveGroups(value) {
   const replayExclude = pick(value && value.replayExclude, DEFAULT_EXCLUDE);
 
   const replayOn = replayMode !== "off"
-    || readReplayMode !== "off"
+    || readReplayMode === "replay"
     || sideEffectPolicy !== "off";
-  const replayOverrides = replayOn
-    ? countDiffFields(value, ["replayMode", "replayAfter", "readReplayMode", "sideEffectPolicy"])
-    : 0;
-  const fallbackOverrides = fallbackOn
-    ? countDiffFields(value, ["fallbackMaxPerTurn"])
-    : 0;
-  const advancedOverrides = countDiffFields(value, ["receiptCheck", "replayExclude"]);
+  const replayAnnotateOnly = !replayOn && readReplayMode === "annotate";
+  const replayOverrides = countCustomFields(
+    value,
+    userObj,
+    ["replayMode", "replayAfter", "readReplayMode", "sideEffectPolicy"],
+  );
+  const fallbackOverrides = countCustomFields(value, userObj, ["fallbackMaxPerTurn"]);
+  const advancedOverrides = countCustomFields(value, userObj, ["receiptCheck", "replayExclude"]);
+
+  const replayTag = replayAnnotateOnly
+    ? "仅标注警告"
+    : (replayOverrides > 0 ? `已自定义 ${replayOverrides} 项` : null);
+  const replayTagTone = replayAnnotateOnly
+    ? "muted"
+    : (replayOverrides > 0 ? "accent" : null);
+  const replayExtraTag = replayAnnotateOnly && replayOverrides > 0
+    ? `已自定义 ${replayOverrides} 项`
+    : null;
 
   return {
-    allDisabled: allOff,
+    allDisabled: locked,
     banner: allOff
       ? "TLG_DISABLE=1 已停用插件，本页改动暂不生效；取消该环境变量并重启后恢复。"
-      : null,
+      : (readOnly ? "当前配置只读，暂无法在此页修改。" : null),
     groups: [
       {
         key: "replay",
         title: "重复调用去重",
-        tag: replayOverrides > 0 ? `已自定义 ${replayOverrides} 项` : null,
-        tagTone: replayOverrides > 0 ? "accent" : null,
+        tag: replayTag,
+        tagTone: replayTagTone,
+        extraTag: replayExtraTag,
         desc: "静默拦截并复用同参数调用结果，防止网关抖动造成重读、双写或重复派发。",
         defaultOpen: false,
         master: {
           kind: "batch-switch",
           label: "启用重复调用去重",
           checked: replayOn,
-          disabled: allOff,
+          disabled: locked,
           onPatch: {
             replayMode: "all",
             readReplayMode: "replay",
@@ -217,10 +242,12 @@ function deriveGroups(value) {
             sideEffectPolicy: "off",
           },
         },
-        bodyMuted: allOff || !replayOn,
-        bodyNote: !allOff && !replayOn
-          ? "重复调用去重已关闭，打开右上角开关后可调整以下子策略。"
-          : null,
+        bodyMuted: locked || (!replayOn && !replayAnnotateOnly),
+        bodyNote: !locked && replayAnnotateOnly
+          ? "当前仅开启读类重复警告（不会跳过执行或回放缓存）；打开右上角开关可恢复去重。"
+          : (!locked && !replayOn
+            ? "重复调用去重已关闭，打开右上角开关后可调整以下子策略。"
+            : null),
         controls: [
           {
             field: "replayMode",
@@ -230,7 +257,7 @@ function deriveGroups(value) {
             label: "链式重放",
             tag: null,
             desc: "连续相同调用达到触发次数后，直接返回缓存结果。",
-            disabled: allOff || !replayOn,
+            disabled: locked || !replayOn,
           },
           {
             field: "replayAfter",
@@ -241,7 +268,7 @@ function deriveGroups(value) {
             label: "触发次数",
             tag: null,
             desc: "仅作用于链式重放，最小 2 次。",
-            disabled: allOff || !replayOn || replayMode === "off",
+            disabled: locked || !replayOn || replayMode === "off",
           },
           {
             field: "readReplayMode",
@@ -251,7 +278,7 @@ function deriveGroups(value) {
             label: "读类窗口回放",
             tag: null,
             desc: "同一窗口内跨步骤重复读取（如 A-B-A）；不受触发次数影响。",
-            disabled: allOff || !replayOn,
+            disabled: locked || (!replayOn && !replayAnnotateOnly),
           },
           {
             field: "sideEffectPolicy",
@@ -261,7 +288,7 @@ function deriveGroups(value) {
             label: "副作用折叠",
             tag: null,
             desc: "同回合内重复的命令、写文件或派发只执行首次；不受触发次数影响。",
-            disabled: allOff || !replayOn,
+            disabled: locked || !replayOn,
           },
         ],
       },
@@ -278,10 +305,10 @@ function deriveGroups(value) {
           field: "fallbackContinue",
           label: "启用续走",
           checked: fallbackOn,
-          disabled: allOff,
+          disabled: locked,
         },
-        bodyMuted: allOff || !fallbackOn,
-        bodyNote: !allOff && !fallbackOn
+        bodyMuted: locked || !fallbackOn,
+        bodyNote: !locked && !fallbackOn
           ? "残缺续走已关闭，关闭后已立即注销 turn_continue 工具。"
           : null,
         controls: [
@@ -294,7 +321,7 @@ function deriveGroups(value) {
             label: "每回合上限",
             tag: null,
             desc: "单回合最多注入次数，超限后报错并交由人工处理。",
-            disabled: allOff || !fallbackOn,
+            disabled: locked || !fallbackOn,
           },
         ],
       },
@@ -306,7 +333,7 @@ function deriveGroups(value) {
         desc: "排查日志与默认例外；平时保持默认即可。",
         defaultOpen: false,
         master: null,
-        bodyMuted: allOff,
+        bodyMuted: locked,
         bodyNote: null,
         controls: [
           {
@@ -317,7 +344,7 @@ function deriveGroups(value) {
             label: "看门狗遥测",
             tag: null,
             desc: "记录已结算但模型未收到的工具结果，不写入模型上下文。",
-            disabled: allOff,
+            disabled: locked,
           },
           {
             field: "replayExclude",
@@ -327,7 +354,7 @@ function deriveGroups(value) {
             label: "排除名单",
             tag: null,
             desc: "名单内工具跳过重放与折叠（误删 turn_continue 或轮询工具可能影响正常流程）；每行一个，失焦自动保存。",
-            disabled: allOff,
+            disabled: locked,
           },
         ],
       },
@@ -496,7 +523,7 @@ function NumberControl(props) {
     writeState.seq += 1;
     setDraft(String(props.value));
     setInvalid(false);
-  }, [props.value, writeState]);
+  }, [props.value, props.resetTick, writeState]);
   const currentValid = isIntAtLeast(props.value, props.min);
   const disabled = props.disabled === true;
   const dispatchWrite = (next) => {
@@ -597,7 +624,7 @@ function TextListControl(props) {
   react.useEffect(() => {
     writeState.seq += 1;
     setDraft(props.value);
-  }, [props.value, writeState]);
+  }, [props.value, props.resetTick, writeState]);
   const commit = () => {
     const names = parseToolList(draft);
     // Compare against the snapshot ARRAY (`props.current`), never the
@@ -697,7 +724,8 @@ function SettingsSection(props) {
   const [refused, setRefused] = react.useState(false);
   const [toast, setToast] = react.useState(null);
   const [openMap, setOpenMap] = react.useState(() => ({}));
-  const [toastState] = react.useState(() => ({ timer: null, mounted: true }));
+  const [resetTick, setResetTick] = react.useState(0);
+  const [toastState] = react.useState(() => ({ timer: null, mounted: true, lastReplayPolicy: null }));
 
   react.useEffect(() => {
     toastState.mounted = true;
@@ -789,6 +817,8 @@ function SettingsSection(props) {
         return false;
       }
       if (toastState.mounted) {
+        toastState.lastReplayPolicy = null;
+        setResetTick(tick => tick + 1);
         setToast("已恢复默认配置");
         if (toastState.timer !== null) clearTimeout(toastState.timer);
         toastState.timer = setTimeout(() => {
@@ -813,8 +843,18 @@ function SettingsSection(props) {
         "当前 DSH 未暴露工具护栏配置，请确认插件已安装并在重装后重启过。"));
   }
 
-  const model = deriveGroups(snapshot.value);
+  const model = deriveGroups(snapshot.value, snapshot.user, { writable: snapshot.writable });
   const resetFields = overriddenFields(snapshot.value, snapshot.user);
+  const currentReplayPolicy = {
+    replayMode: pick(snapshot.value && snapshot.value.replayMode, "all"),
+    readReplayMode: pick(snapshot.value && snapshot.value.readReplayMode, "replay"),
+    sideEffectPolicy: pick(snapshot.value && snapshot.value.sideEffectPolicy, "fold"),
+  };
+  if (currentReplayPolicy.replayMode !== "off"
+    || currentReplayPolicy.readReplayMode === "replay"
+    || currentReplayPolicy.sideEffectPolicy !== "off") {
+    toastState.lastReplayPolicy = currentReplayPolicy;
+  }
   const children = [];
 
   if (model.banner !== null) {
@@ -856,7 +896,13 @@ function SettingsSection(props) {
     if (group.master !== null) {
       const m = group.master;
       const onMasterWrite = m.kind === "batch-switch"
-        ? (nextOn) => writeBatch(nextOn ? m.onPatch : m.offPatch)
+        ? (nextOn) => {
+          if (nextOn) {
+            return writeBatch(toastState.lastReplayPolicy || m.onPatch);
+          }
+          toastState.lastReplayPolicy = currentReplayPolicy;
+          return writeBatch(m.offPatch);
+        }
         : (nextOn) => write(m.field, nextOn);
       headKids.push(react.createElement("div", {
         key: "master",
@@ -879,9 +925,9 @@ function SettingsSection(props) {
       const body = control.kind === "switch"
         ? react.createElement(SwitchControl, { key: control.field, checked: control.value === true, label: control.label, disabled: control.disabled, onWrite })
         : control.kind === "number"
-          ? react.createElement(NumberControl, { key: control.field, value: control.value, min: control.min, unit: control.unit, label: control.label, disabled: control.disabled, onWrite })
+          ? react.createElement(NumberControl, { key: control.field, value: control.value, min: control.min, unit: control.unit, label: control.label, disabled: control.disabled, resetTick, onWrite })
           : control.kind === "textlist"
-            ? react.createElement(TextListControl, { key: control.field, value: control.value, current: control.current, label: control.label, disabled: control.disabled, onWrite })
+            ? react.createElement(TextListControl, { key: control.field, value: control.value, current: control.current, label: control.label, disabled: control.disabled, resetTick, onWrite })
             : react.createElement(SelectControl, { key: control.field, field: control.field, value: control.value, options: control.options, label: control.label, disabled: control.disabled, onWrite });
 
       const labelKids = [react.createElement("span", { key: "label", className: "tlg-label" }, control.label)];
@@ -930,6 +976,7 @@ function SettingsSection(props) {
       type: "button",
       className: "tlg-reset-btn",
       disabled: model.allDisabled || resetFields.length === 0,
+      onMouseDown: preventBlur,
       onClick: () => resetAll(resetFields),
     }, "恢复默认")));
 
