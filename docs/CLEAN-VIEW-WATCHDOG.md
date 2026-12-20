@@ -15,7 +15,7 @@
 
 ## 现行机制（单一模式）
 
-插件不再保留多档模式开关、`user`-role 唠叨消息、宣告尾检查、流沉默采样器或 `createGuard` 模糊提醒，只保留两件事：
+插件采用单一模式，仅包含以下两项机制：
 
 ### 1. 静默滤嘴 + 操作者侧看门狗
 
@@ -40,6 +40,5 @@
 - DSH 没有公开的宿主发起工具调用、clean stop 非 user 消息续走或 step 级重试接口；`turn_continue` 只是兼容折中，官方接口到位后替换。
 - 当单个异常步被追加合成 `turn_continue` 后，原始 `replayState` 的块数不再匹配，DSH 会安全降级为无签名 thinking（插件绝不在通用层伪造各厂商私有的签名信封；健康步骤不受影响）。
 - 回程丢块（网关删历史调用/结果）从 DSH 一侧不可判定，只有网关两端字节能定性。
-- 早期误判与废弃方案的历史教训见 [HISTORY-POSTMORTEM.md](HISTORY-POSTMORTEM.md)。
 
 实现入口、配置键与测试入口分别见 `plugin/README.md`、`plugin/lib/config.js`、`REPRODUCE.md`。

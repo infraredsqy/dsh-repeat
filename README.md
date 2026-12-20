@@ -37,7 +37,6 @@
 ## 从哪看起
 
 - **[docs/CLEAN-VIEW-WATCHDOG.md](docs/CLEAN-VIEW-WATCHDOG.md)** — 当前设计正本：目标、判定标准、现行机制与已知边界
-- **[docs/HISTORY-POSTMORTEM.md](docs/HISTORY-POSTMORTEM.md)** — 历史复盘：从网关抖动、早期误判到收敛为单一模式的关键经验
 - **[plugin/README.md](plugin/README.md)** — 插件产品入口：能力清单、操作者侧信号、开关与设置页说明
 - **[docs/DEPLOY.md](docs/DEPLOY.md)** — 安装、升级、运行态核验与 DSH 升级适配手册
 - **[REPRODUCE.md](REPRODUCE.md)** — **唯一测试入口**：环境要求、离线套件、测试台常用入口与可复现边界
@@ -50,7 +49,7 @@
 | `plugin/` | 插件本体 `@local/dsh-gateway-stabilizer`（零依赖、零构建 bundle） |
 | `tests/` | 离线回归、会话合法性、残缺续走与设置页测试 |
 | `tools/` | 仓库工具，含本地真 DSH 隔离测试台 `tools/testbed/` |
-| `docs/` | 设计正本、历史复盘、部署升级手册与文档规范 |
+| `docs/` | 设计正本、部署升级手册与文档规范 |
 
 仓库各层目录均配有一份简短的 [AGENTS.md](AGENTS.md) 路牌，方便快速定位子项职责。
 
