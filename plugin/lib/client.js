@@ -5,9 +5,10 @@
  * 表，不打包副本；配置读写只走 ctx.configForms（设置服务共享镜像，宿主
  * 校验完整 Config、volatile 字段热提交），不依赖 DSH 私有源码路径。
  *
- * 职责只有展示与提交：读当前 profile 的 volatile 字段、渲染 3 组控件、
- * 把编辑写回设置层；`envLockDisable` 由挂载行启动表达式维护。纯函数
- * （deriveGroups 等）单独导出供离线测试驱动，不依赖 DOM。
+ * 信息架构（方案 A）：首屏只暴露 2 个核心折叠卡片（重复调用去重 / 残缺续走）
+ * 与 1 个默认收起的「高级」折叠卡片；细项与低频例外收起展示，有覆盖项时在
+ * 卡片头部亮起「已自定义 N 项」角标，避免隐藏状态。`envLockDisable` 由挂载行
+ * 启动表达式维护。纯函数（deriveGroups 等）单独导出供离线测试驱动，不依赖 DOM。
  */
 window.__ModuleLoader__.load({ id: "@local/tool-ledger-guard", factory: (require) => {
 var module = { exports: {} }; var exports = module.exports;
@@ -64,6 +65,7 @@ const DEFAULT_CFG = {
 };
 
 const EDITABLE_FIELDS = Object.keys(DEFAULT_CFG);
+const REPLAY_POLICY_FIELDS = ["replayMode", "readReplayMode", "sideEffectPolicy"];
 
 function report(what, error) {
   const message = error instanceof Error ? error.message : String(error);
@@ -157,14 +159,34 @@ function overriddenFields(value, userLayer) {
   });
 }
 
+function countDiffFields(value, fields) {
+  return fields.filter(field => !valueEqualsDefault(field, value ? value[field] : undefined)).length;
+}
+
 /**
- * Derive the 3 control groups from the volatile snapshot value.
+ * Derive the 3 collapsible card groups from the volatile snapshot value:
+ *   1. `replay`   — master switch + 4 fine-grained dedup controls (collapsed)
+ *   2. `fallback` — master switch + always-on TURN_END badge + cap (collapsed)
+ *   3. `advanced` — telemetry + exclusion list (collapsed, no master switch)
  */
 function deriveGroups(value) {
   const allOff = pick(value && value.envLockDisable, false) === true;
   const fallbackOn = pick(value && value.fallbackContinue, true) === true;
   const replayMode = pick(value && value.replayMode, "all");
+  const readReplayMode = pick(value && value.readReplayMode, "replay");
+  const sideEffectPolicy = pick(value && value.sideEffectPolicy, "fold");
   const replayExclude = pick(value && value.replayExclude, DEFAULT_EXCLUDE);
+
+  const replayOn = replayMode !== "off"
+    || readReplayMode !== "off"
+    || sideEffectPolicy !== "off";
+  const replayOverrides = replayOn
+    ? countDiffFields(value, ["replayMode", "replayAfter", "readReplayMode", "sideEffectPolicy"])
+    : 0;
+  const fallbackOverrides = fallbackOn
+    ? countDiffFields(value, ["fallbackMaxPerTurn"])
+    : 0;
+  const advancedOverrides = countDiffFields(value, ["receiptCheck", "replayExclude"]);
 
   return {
     allDisabled: allOff,
@@ -173,20 +195,96 @@ function deriveGroups(value) {
       : null,
     groups: [
       {
-        key: "fallback",
-        title: "残缺续走",
-        tag: null,
-        desc: "TURN_END 协议常驻；未打收尾标记且未调用工具时自动注入 turn_continue。",
+        key: "replay",
+        title: "重复调用去重",
+        tag: replayOverrides > 0 ? `已自定义 ${replayOverrides} 项` : null,
+        tagTone: replayOverrides > 0 ? "accent" : null,
+        desc: "静默拦截并复用同参数调用结果，防止网关抖动造成重读、双写或重复派发。",
+        defaultOpen: false,
+        master: {
+          kind: "batch-switch",
+          label: "启用重复调用去重",
+          checked: replayOn,
+          disabled: allOff,
+          onPatch: {
+            replayMode: "all",
+            readReplayMode: "replay",
+            sideEffectPolicy: "fold",
+          },
+          offPatch: {
+            replayMode: "off",
+            readReplayMode: "off",
+            sideEffectPolicy: "off",
+          },
+        },
+        bodyMuted: allOff || !replayOn,
+        bodyNote: !allOff && !replayOn
+          ? "重复调用去重已关闭，打开右上角开关后可调整以下子策略。"
+          : null,
         controls: [
           {
-            field: "fallbackContinue",
-            kind: "switch",
-            value: fallbackOn,
-            label: "启用续走",
+            field: "replayMode",
+            kind: "select",
+            options: REPLAY_MODES,
+            value: replayMode,
+            label: "链式重放",
             tag: null,
-            desc: "模型未正常收尾时自动注入 turn_continue，关闭后立即注销。",
-            disabled: allOff,
+            desc: "连续相同调用达到触发次数后，直接返回缓存结果。",
+            disabled: allOff || !replayOn,
           },
+          {
+            field: "replayAfter",
+            kind: "number",
+            min: 2,
+            unit: "次",
+            value: pick(value && value.replayAfter, 2),
+            label: "触发次数",
+            tag: null,
+            desc: "仅作用于链式重放，最小 2 次。",
+            disabled: allOff || !replayOn || replayMode === "off",
+          },
+          {
+            field: "readReplayMode",
+            kind: "select",
+            options: READ_REPLAY_MODES,
+            value: readReplayMode,
+            label: "读类窗口回放",
+            tag: null,
+            desc: "同一窗口内跨步骤重复读取（如 A-B-A）；不受触发次数影响。",
+            disabled: allOff || !replayOn,
+          },
+          {
+            field: "sideEffectPolicy",
+            kind: "select",
+            options: SIDE_EFFECT_MODES,
+            value: sideEffectPolicy,
+            label: "副作用折叠",
+            tag: null,
+            desc: "同回合内重复的命令、写文件或派发只执行首次；不受触发次数影响。",
+            disabled: allOff || !replayOn,
+          },
+        ],
+      },
+      {
+        key: "fallback",
+        title: "残缺续走",
+        tag: "TURN_END 协议常驻",
+        tagTone: "muted",
+        extraTag: fallbackOverrides > 0 ? `已自定义 ${fallbackOverrides} 项` : null,
+        desc: "模型未打收尾标记且未调用工具时，自动补一次 turn_continue 把它拉起来。",
+        defaultOpen: false,
+        master: {
+          kind: "switch",
+          field: "fallbackContinue",
+          label: "启用续走",
+          checked: fallbackOn,
+          disabled: allOff,
+        },
+        bodyMuted: allOff || !fallbackOn,
+        bodyNote: !allOff && !fallbackOn
+          ? "残缺续走已关闭，关闭后已立即注销 turn_continue 工具。"
+          : null,
+        controls: [
           {
             field: "fallbackMaxPerTurn",
             kind: "number",
@@ -201,50 +299,24 @@ function deriveGroups(value) {
         ],
       },
       {
-        key: "replay",
-        title: "同签名重放",
-        tag: null,
-        desc: "触发次数仅作用于链式重放，排除名单作用于三项策略；全关时重复调用均真实执行。",
+        key: "advanced",
+        title: "高级",
+        tag: advancedOverrides > 0 ? `已自定义 ${advancedOverrides} 项` : null,
+        tagTone: advancedOverrides > 0 ? "accent" : null,
+        desc: "排查日志与默认例外；平时保持默认即可。",
+        defaultOpen: false,
+        master: null,
+        bodyMuted: allOff,
+        bodyNote: null,
         controls: [
           {
-            field: "replayMode",
+            field: "receiptCheck",
             kind: "select",
-            options: REPLAY_MODES,
-            value: replayMode,
-            label: "链式重放",
+            options: RECEIPT_MODES,
+            value: pick(value && value.receiptCheck, "annotate"),
+            label: "看门狗遥测",
             tag: null,
-            desc: "连续相同调用达到触发次数后，直接返回缓存结果。",
-            disabled: allOff,
-          },
-          {
-            field: "replayAfter",
-            kind: "number",
-            min: 2,
-            unit: "次",
-            value: pick(value && value.replayAfter, 2),
-            label: "触发次数",
-            tag: null,
-            desc: "连续相同调用达到此次数时开始回放，最小 2 次。",
-            disabled: allOff || replayMode === "off",
-          },
-          {
-            field: "readReplayMode",
-            kind: "select",
-            options: READ_REPLAY_MODES,
-            value: pick(value && value.readReplayMode, "replay"),
-            label: "读类窗口回放",
-            tag: null,
-            desc: "同一窗口内跨步骤重复读取，如 A-B-A；不受触发次数影响。",
-            disabled: allOff,
-          },
-          {
-            field: "sideEffectPolicy",
-            kind: "select",
-            options: SIDE_EFFECT_MODES,
-            value: pick(value && value.sideEffectPolicy, "fold"),
-            label: "副作用折叠",
-            tag: null,
-            desc: "同回合内重复的命令、写文件或派发只执行首次；不受触发次数影响。",
+            desc: "记录已结算但模型未收到的工具结果，不写入模型上下文。",
             disabled: allOff,
           },
           {
@@ -254,26 +326,10 @@ function deriveGroups(value) {
             current: replayExclude === DEFAULT_EXCLUDE ? DEFAULT_EXCLUDE.slice() : replayExclude,
             label: "排除名单",
             tag: null,
-            desc: "名单内工具跳过重放与折叠；每行一个，失焦自动保存。",
+            desc: "名单内工具跳过重放与折叠（误删 turn_continue 或轮询工具可能影响正常流程）；每行一个，失焦自动保存。",
             disabled: allOff,
           },
         ],
-      },
-      {
-        key: "watchdog",
-        title: "看门狗遥测",
-        tag: null,
-        desc: null,
-        controls: [{
-          field: "receiptCheck",
-          kind: "select",
-          options: RECEIPT_MODES,
-          value: pick(value && value.receiptCheck, "annotate"),
-          label: "遥测模式",
-          tag: null,
-          desc: "记录已结算但模型未收到的工具结果，不写入模型上下文。",
-          disabled: allOff,
-        }],
       },
     ],
   };
@@ -286,23 +342,43 @@ function deriveGroups(value) {
 const STYLE_ID = "tlg-settings-style";
 const CSS = [
   ".tlg-settings{display:flex;flex-direction:column;max-width:760px;padding:8px 0;font-family:inherit;font-size:14px;line-height:22px;color:var(--dsw-alias-label-primary)}",
-  ".tlg-settings .tlg-banner{margin:0 0 18px;padding:10px 14px;border:0.5px solid color-mix(in srgb,var(--dsw-alias-state-warn-primary) 40%,transparent);border-radius:var(--dsw-radius-md);background:var(--dsw-alias-state-warn-tertiary);font-size:12.5px;line-height:19px;color:var(--dsw-alias-state-warn-primary)}",
-  ".tlg-settings .tlg-section{display:flex;flex-direction:column}",
-  ".tlg-settings .tlg-section + .tlg-section{margin-top:28px}",
-  ".tlg-settings .tlg-section-head{display:flex;align-items:center;gap:10px;padding-bottom:8px;border-bottom:0.5px solid var(--dsw-alias-border-l2)}",
-  ".tlg-settings .tlg-section-title{font-size:13px;line-height:18px;font-weight:600;color:var(--dsw-alias-label-secondary);letter-spacing:0.01em}",
-  ".tlg-settings .tlg-section-desc{margin:10px 0 2px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}",
-  ".tlg-settings .tlg-row{display:flex;align-items:center;justify-content:space-between;gap:24px;padding:16px 0;border-bottom:0.5px solid var(--dsw-alias-border-l2)}",
-  ".tlg-settings .tlg-row.is-stack{flex-direction:column;align-items:stretch;gap:10px}",
-  ".tlg-settings .tlg-row.is-disabled .tlg-control-wrap{opacity:0.45}",
+  ".tlg-settings .tlg-banner{margin:0 0 16px;padding:10px 14px;border:0.5px solid color-mix(in srgb,var(--dsw-alias-state-warn-primary) 42%,transparent);border-radius:var(--dsw-radius-md);background:var(--dsw-alias-state-warn-tertiary);font-size:12.5px;line-height:19px;color:var(--dsw-alias-state-warn-primary)}",
+
+  /* 折叠卡片：参考工坊 CollapseCard，标题右侧放主开关，点击标题不误触开关 */
+  ".tlg-settings .tlg-cards{display:flex;flex-direction:column;gap:12px}",
+  ".tlg-settings .tlg-card{border:0.5px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-layer-1);overflow:hidden}",
+  ".tlg-settings .tlg-card.is-advanced{margin-top:6px;background:transparent}",
+  ".tlg-settings .tlg-card-head{display:flex;align-items:center;justify-content:space-between;gap:20px;padding:15px 18px;transition:background 120ms ease}",
+  ".tlg-settings .tlg-card-head:hover{background:var(--dsw-alias-interactive-bg-hover)}",
+  ".tlg-settings .tlg-card-toggle{display:flex;align-items:flex-start;gap:10px;flex:1 1 auto;min-width:0;cursor:pointer;outline:none;border-radius:var(--dsw-radius-xs)}",
+  ".tlg-settings .tlg-card-toggle:focus-visible{box-shadow:0 0 0 2px color-mix(in srgb,var(--dsw-alias-link) 55%,transparent)}",
+  ".tlg-settings .tlg-chevron{flex:none;width:12px;height:12px;margin-top:4px;color:var(--dsw-alias-label-tertiary);transition:transform 140ms ease,color 120ms ease}",
+  ".tlg-settings .tlg-chevron.is-open{transform:rotate(90deg);color:var(--dsw-alias-label-secondary)}",
+  ".tlg-settings .tlg-card-meta{display:flex;flex-direction:column;flex:1 1 auto;min-width:0}",
+  ".tlg-settings .tlg-card-title{font-size:14px;line-height:20px;font-weight:500;color:var(--dsw-alias-label-primary)}",
+  ".tlg-settings .tlg-card-desc{margin-top:3px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary)}",
+  ".tlg-settings .tlg-card-body{padding:0 18px 4px 40px;border-top:0.5px solid var(--dsw-alias-border-l2)}",
+  ".tlg-settings .tlg-card-body.is-muted .tlg-row{opacity:0.52}",
+  ".tlg-settings .tlg-card-note{margin:12px 0 2px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}",
+  ".tlg-settings .tlg-card-master{flex:none;display:flex;align-items:center}",
+  ".tlg-settings .tlg-card-master.is-disabled{opacity:0.45}",
+
+  /* 卡片内行 */
+  ".tlg-settings .tlg-row{display:flex;align-items:center;justify-content:space-between;gap:24px;padding:13px 0;border-bottom:0.5px solid var(--dsw-alias-border-l2)}",
+  ".tlg-settings .tlg-row:last-child{border-bottom:0}",
+  ".tlg-settings .tlg-row.is-stack{flex-direction:column;align-items:stretch;gap:10px;padding-bottom:14px}",
+  ".tlg-settings .tlg-row.is-disabled .tlg-control-wrap{opacity:0.48}",
   ".tlg-settings .tlg-text{display:flex;flex-direction:column;flex:1 1 auto;min-width:0}",
   ".tlg-settings .tlg-label-line{display:flex;align-items:center;gap:8px;flex-wrap:wrap}",
-  ".tlg-settings .tlg-label{font-size:14px;line-height:20px;font-weight:500;color:var(--dsw-alias-label-primary)}",
+  ".tlg-settings .tlg-label{font-size:13.5px;line-height:20px;font-weight:500;color:var(--dsw-alias-label-primary)}",
   ".tlg-settings .tlg-tag{display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;font-size:11px;line-height:16px;color:var(--dsw-alias-label-secondary);background:var(--dsw-alias-bg-layer-2);border:0.5px solid var(--dsw-alias-border-l2)}",
-  ".tlg-settings .tlg-desc{margin-top:4px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary)}",
+  ".tlg-settings .tlg-tag.is-accent{color:color-mix(in srgb,var(--dsw-alias-link) 82%,var(--dsw-alias-label-primary));background:color-mix(in srgb,var(--dsw-alias-link) 12%,transparent);border-color:color-mix(in srgb,var(--dsw-alias-link) 32%,transparent)}",
+  ".tlg-settings .tlg-desc{margin-top:2px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary)}",
   ".tlg-settings .tlg-control-wrap{flex:none;display:flex;align-items:center;gap:8px}",
   ".tlg-settings .tlg-row.is-stack .tlg-control-wrap{width:100%;display:block}",
   ".tlg-settings .tlg-field-err{margin-top:4px;font-size:12px;line-height:16px;color:var(--dsw-alias-state-error-primary);text-align:right}",
+
+  /* 控件 */
   ".tlg-settings .tlg-switch{position:relative;flex:none;display:inline-flex;align-items:center;width:36px;height:20px;padding:2px;border:0;border-radius:999px;background:var(--dsw-alias-border-l3);cursor:pointer;transition:background 140ms ease}",
   ".tlg-settings .tlg-switch[aria-checked='true']{background:var(--dsw-alias-link)}",
   ".tlg-settings .tlg-switch::after{content:'';width:16px;height:16px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,0.22);transition:transform 140ms ease}",
@@ -310,12 +386,12 @@ const CSS = [
   ".tlg-settings .tlg-switch:disabled{cursor:not-allowed}",
   ".tlg-settings .tlg-pick{position:relative;display:inline-flex;align-items:center}",
   ".tlg-settings .tlg-pick::after{content:'\\25BE';position:absolute;right:9px;top:50%;transform:translateY(-50%);font-size:9px;line-height:1;color:var(--dsw-alias-label-tertiary);pointer-events:none}",
-  ".tlg-settings .tlg-select{appearance:none;-webkit-appearance:none;min-width:128px;height:30px;padding:0 26px 0 10px;border-radius:var(--dsw-radius-xs);border:0.5px solid var(--dsw-alias-border-l3);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;font-size:12.5px;cursor:pointer;outline:none}",
+  ".tlg-settings .tlg-select{appearance:none;-webkit-appearance:none;min-width:128px;height:30px;padding:0 26px 0 10px;border-radius:var(--dsw-radius-xs);border:0.5px solid var(--dsw-alias-border-l3);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);font:inherit;font-size:12.5px;cursor:pointer;outline:none}",
   ".tlg-settings .tlg-select:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}",
   ".tlg-settings .tlg-select:focus-visible{border-color:var(--dsw-alias-link)}",
   ".tlg-settings .tlg-select:disabled{cursor:not-allowed}",
   ".tlg-settings .tlg-select option{background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}",
-  ".tlg-settings .tlg-stepper{display:inline-flex;align-items:stretch;height:30px;border-radius:var(--dsw-radius-xs);border:0.5px solid var(--dsw-alias-border-l3);background:var(--dsw-alias-bg-layer-1);overflow:hidden}",
+  ".tlg-settings .tlg-stepper{display:inline-flex;align-items:stretch;height:30px;border-radius:var(--dsw-radius-xs);border:0.5px solid var(--dsw-alias-border-l3);background:var(--dsw-alias-bg-layer-2);overflow:hidden}",
   ".tlg-settings .tlg-stepper.is-invalid{border-color:var(--dsw-alias-state-error-primary)}",
   ".tlg-settings .tlg-step-btn{width:26px;padding:0;border:0;background:transparent;color:var(--dsw-alias-label-secondary);font-size:14px;line-height:1;cursor:pointer;display:grid;place-items:center}",
   ".tlg-settings .tlg-step-btn:first-child{border-right:0.5px solid var(--dsw-alias-border-l2)}",
@@ -328,18 +404,26 @@ const CSS = [
   ".tlg-settings .tlg-textlist{width:100%;min-height:112px;padding:10px 12px;border-radius:var(--dsw-radius-md);border:0.5px solid var(--dsw-alias-border-l3);background:var(--dsw-alias-bg-layer-3);color:var(--dsw-alias-label-primary);font-family:var(--ds-font-family-code);font-size:12.5px;line-height:1.65;resize:vertical;outline:none;box-sizing:border-box}",
   ".tlg-settings .tlg-textlist:focus{border-color:var(--dsw-alias-link)}",
   ".tlg-settings .tlg-textlist:disabled{cursor:not-allowed}",
-  ".tlg-settings .tlg-footer{margin-top:24px;padding-top:16px;display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}",
+
+  /* 底部 */
+  ".tlg-settings .tlg-footer{margin-top:20px;padding-top:14px;display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;border-top:0.5px solid var(--dsw-alias-border-l2)}",
   ".tlg-settings .tlg-note{margin:0;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary);flex:1 1 260px}",
   ".tlg-settings .tlg-reset-btn{flex:none;appearance:none;background:transparent;border:0.5px solid var(--dsw-alias-border-l3);border-radius:var(--dsw-radius-xs);color:var(--dsw-alias-label-secondary);padding:5px 12px;font-family:inherit;font-size:12px;line-height:18px;cursor:pointer}",
   ".tlg-settings .tlg-reset-btn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}",
   ".tlg-settings .tlg-reset-btn:disabled{opacity:0.35;cursor:default}",
   ".tlg-settings .tlg-toast{position:fixed;left:50%;bottom:30px;transform:translate(-50%,0);margin:0;padding:7px 16px;border-radius:999px;background:var(--dsw-alias-toast-bg);color:var(--dsw-alias-toast-label);font-size:12.5px;line-height:19px;z-index:200;box-shadow:0 8px 24px rgba(0,0,0,0.4);pointer-events:none}",
   ".tlg-settings .tlg-error{margin:12px 0 0;font-size:12px;line-height:18px;color:var(--dsw-alias-state-error-primary)}",
+
+  "@media (prefers-reduced-motion: reduce){.tlg-settings .tlg-switch,.tlg-settings .tlg-switch::after,.tlg-settings .tlg-chevron,.tlg-settings .tlg-card-head{transition:none}}",
 ].join("\n");
 
 function ensureStyle() {
   if (typeof document === "undefined") return;
-  if (document.getElementById(STYLE_ID) !== null) return;
+  const existing = document.getElementById(STYLE_ID);
+  if (existing !== null) {
+    if (existing.textContent !== CSS) existing.textContent = CSS;
+    return;
+  }
   const tag = document.createElement("style");
   tag.id = STYLE_ID;
   tag.textContent = CSS;
@@ -350,6 +434,19 @@ function ensureStyle() {
 // Controls
 // ---------------------------------------------------------------------------
 
+function ChevronMark(props) {
+  return react.createElement("svg", {
+    className: props.open ? "tlg-chevron is-open" : "tlg-chevron",
+    viewBox: "0 0 12 12",
+    fill: "none",
+    stroke: "currentColor",
+    "stroke-width": "1.6",
+    "stroke-linecap": "round",
+    "stroke-linejoin": "round",
+    "aria-hidden": "true",
+  }, react.createElement("path", { d: "M4.25 2.5 7.75 6l-3.5 3.5" }));
+}
+
 function SwitchControl(props) {
   return react.createElement("button", {
     type: "button",
@@ -358,7 +455,10 @@ function SwitchControl(props) {
     "aria-checked": props.checked === true,
     "aria-label": props.label,
     disabled: props.disabled === true,
-    onClick: () => { if (props.disabled !== true) props.onWrite(!props.checked); },
+    onClick: (event) => {
+      if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+      if (props.disabled !== true) props.onWrite(!props.checked);
+    },
   });
 }
 
@@ -381,6 +481,10 @@ function runWrite(onWrite, value, onFail) {
       if (accepted === false) onFail();
     }, () => onFail());
   }
+}
+
+function preventBlur(event) {
+  if (event && typeof event.preventDefault === "function") event.preventDefault();
 }
 
 function NumberControl(props) {
@@ -435,8 +539,10 @@ function NumberControl(props) {
   react.createElement("button", {
     type: "button",
     className: "tlg-step-btn",
+    tabIndex: -1,
     "aria-label": `减少${props.label}`,
     disabled: disabled || !currentValid || props.value <= props.min,
+    onMouseDown: preventBlur,
     onClick: () => step(-1),
   }, "−"),
   react.createElement("input", {
@@ -467,8 +573,10 @@ function NumberControl(props) {
   react.createElement("button", {
     type: "button",
     className: "tlg-step-btn",
+    tabIndex: -1,
     "aria-label": `增加${props.label}`,
     disabled,
+    onMouseDown: preventBlur,
     onClick: () => step(1),
   }, "+"));
 
@@ -528,6 +636,13 @@ function SelectControl(props) {
     }, props.options.map(option => react.createElement("option", { key: option, value: option }, labels[option] || option))));
 }
 
+function renderTag(text, tone, key) {
+  return react.createElement("span", {
+    key,
+    className: tone === "accent" ? "tlg-tag is-accent" : "tlg-tag",
+  }, text);
+}
+
 // ---------------------------------------------------------------------------
 // The section component (slot content) — reads the shared settings mirror.
 // ---------------------------------------------------------------------------
@@ -581,6 +696,7 @@ function SettingsSection(props) {
   );
   const [refused, setRefused] = react.useState(false);
   const [toast, setToast] = react.useState(null);
+  const [openMap, setOpenMap] = react.useState(() => ({}));
   const [toastState] = react.useState(() => ({ timer: null, mounted: true }));
 
   react.useEffect(() => {
@@ -629,6 +745,32 @@ function SettingsSection(props) {
     });
   }, [form, failWrite, toastState]);
 
+  const writeBatch = react.useCallback((patch) => {
+    if (form === undefined || form === null) return Promise.resolve(false);
+    const entries = Object.entries(patch || {});
+    if (entries.length === 0) return Promise.resolve(false);
+    if (toastState.mounted) setRefused(false);
+    let request;
+    try {
+      request = typeof form.mutate === "function"
+        ? Promise.resolve(form.mutate(entries.map(([field, value]) => ({ op: "set", path: [field], value }))))
+        : Promise.all(entries.map(([field, value]) => form.set(field, value))).then(results => results.every(r => r !== false));
+    } catch (error) {
+      failWrite();
+      return Promise.resolve(false);
+    }
+    return request.then((accepted) => {
+      if (accepted === false) {
+        failWrite();
+        return false;
+      }
+      return true;
+    }, () => {
+      failWrite();
+      return false;
+    });
+  }, [form, failWrite, toastState]);
+
   const resetAll = react.useCallback((fields) => {
     if (form === undefined || form === null || fields.length === 0) return Promise.resolve(false);
     if (toastState.mounted) setRefused(false);
@@ -646,8 +788,6 @@ function SettingsSection(props) {
         failWrite();
         return false;
       }
-      // Success feedback per the design mock: one toast, auto-hidden after
-      // 1200 ms; refusal keeps the error paragraph below.
       if (toastState.mounted) {
         setToast("已恢复默认配置");
         if (toastState.timer !== null) clearTimeout(toastState.timer);
@@ -681,14 +821,58 @@ function SettingsSection(props) {
     children.push(react.createElement("p", { key: "banner", className: "tlg-banner", role: "status" }, model.banner));
   }
 
-  for (const group of model.groups) {
-    const headKids = [react.createElement("span", { key: "title", className: "tlg-section-title" }, group.title)];
-    if (group.tag) {
-      headKids.push(react.createElement("span", { key: "tag", className: "tlg-tag" }, group.tag));
+  const cards = model.groups.map((group) => {
+    const isOpen = Object.prototype.hasOwnProperty.call(openMap, group.key)
+      ? openMap[group.key] === true
+      : group.defaultOpen === true;
+    const bodyId = `tlg-card-body-${group.key}`;
+    const toggleOpen = () => setOpenMap(prev => ({ ...prev, [group.key]: !isOpen }));
+
+    const titleKids = [react.createElement("span", { key: "title", className: "tlg-card-title" }, group.title)];
+    if (group.tag) titleKids.push(renderTag(group.tag, group.tagTone, "tag"));
+    if (group.extraTag) titleKids.push(renderTag(group.extraTag, "accent", "extra"));
+
+    const toggleZone = react.createElement("div", {
+      key: "toggle",
+      className: "tlg-card-toggle",
+      role: "button",
+      tabIndex: 0,
+      "aria-expanded": isOpen,
+      "aria-controls": bodyId,
+      onClick: toggleOpen,
+      onKeyDown: (event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          if (typeof event.preventDefault === "function") event.preventDefault();
+          toggleOpen();
+        }
+      },
+    },
+    react.createElement(ChevronMark, { open: isOpen }),
+    react.createElement("div", { className: "tlg-card-meta" },
+      react.createElement("div", { className: "tlg-label-line" }, ...titleKids),
+      group.desc ? react.createElement("div", { className: "tlg-card-desc" }, group.desc) : null));
+
+    const headKids = [toggleZone];
+    if (group.master !== null) {
+      const m = group.master;
+      const onMasterWrite = m.kind === "batch-switch"
+        ? (nextOn) => writeBatch(nextOn ? m.onPatch : m.offPatch)
+        : (nextOn) => write(m.field, nextOn);
+      headKids.push(react.createElement("div", {
+        key: "master",
+        className: m.disabled ? "tlg-card-master is-disabled" : "tlg-card-master",
+      }, react.createElement(SwitchControl, {
+        key: m.kind === "batch-switch" ? `${group.key}-master` : m.field,
+        checked: m.checked === true,
+        label: m.label,
+        disabled: m.disabled === true,
+        onWrite: onMasterWrite,
+      })));
     }
-    const sectionKids = [react.createElement("div", { key: "head", className: "tlg-section-head" }, ...headKids)];
-    if (group.desc) {
-      sectionKids.push(react.createElement("p", { key: "desc", className: "tlg-section-desc" }, group.desc));
+
+    const bodyKids = [];
+    if (group.bodyNote) {
+      bodyKids.push(react.createElement("p", { key: "note", className: "tlg-card-note" }, group.bodyNote));
     }
     for (const control of group.controls) {
       const onWrite = (value) => write(control.field, value);
@@ -701,9 +885,7 @@ function SettingsSection(props) {
             : react.createElement(SelectControl, { key: control.field, field: control.field, value: control.value, options: control.options, label: control.label, disabled: control.disabled, onWrite });
 
       const labelKids = [react.createElement("span", { key: "label", className: "tlg-label" }, control.label)];
-      if (control.tag) {
-        labelKids.push(react.createElement("span", { key: "tag", className: "tlg-tag" }, control.tag));
-      }
+      if (control.tag) labelKids.push(renderTag(control.tag, null, "tag"));
       const textCol = react.createElement("div", { key: "text", className: "tlg-text" },
         react.createElement("div", { key: "line", className: "tlg-label-line" }, ...labelKids),
         control.desc ? react.createElement("div", { key: "desc", className: "tlg-desc" }, control.desc) : null);
@@ -714,10 +896,26 @@ function SettingsSection(props) {
       const rowClass = "tlg-row"
         + (control.kind === "textlist" ? " is-stack" : "")
         + (control.disabled ? " is-disabled" : "");
-      sectionKids.push(react.createElement("div", { key: control.field, className: rowClass }, textCol, ctrlWrap));
+      bodyKids.push(react.createElement("div", { key: control.field, className: rowClass }, textCol, ctrlWrap));
     }
-    children.push(react.createElement("section", { key: group.key, className: "tlg-section", "data-section": group.key }, ...sectionKids));
-  }
+
+    const cardKids = [react.createElement("div", { key: "head", className: "tlg-card-head" }, ...headKids)];
+    if (isOpen) {
+      cardKids.push(react.createElement("div", {
+        key: "body",
+        id: bodyId,
+        className: group.bodyMuted ? "tlg-card-body is-muted" : "tlg-card-body",
+      }, ...bodyKids));
+    }
+
+    return react.createElement("section", {
+      key: group.key,
+      className: group.key === "advanced" ? "tlg-card is-advanced" : "tlg-card",
+      "data-section": group.key,
+    }, ...cardKids);
+  });
+
+  children.push(react.createElement("div", { key: "cards", className: "tlg-cards" }, ...cards));
 
   if (refused) {
     children.push(react.createElement("p", { key: "refused", className: "tlg-error", role: "alert" },
@@ -778,6 +976,7 @@ exports.apply = apply;
 exports.NS = NS;
 exports.SECTION_LABEL = SECTION_LABEL;
 exports.DEFAULT_CFG = DEFAULT_CFG;
+exports.REPLAY_POLICY_FIELDS = REPLAY_POLICY_FIELDS;
 exports.OPTION_LABELS = OPTION_LABELS;
 exports.deriveGroups = deriveGroups;
 exports.overriddenFields = overriddenFields;

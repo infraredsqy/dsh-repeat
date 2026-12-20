@@ -23,11 +23,13 @@ DSH（DeepSeek Harness）profile 级插件：按 agent 记录工具调用与结�
 
 ## 设置页（DSH 设置里的「工具护栏」分区）
 
-首次安装或升级后重装并重启一次 DSH 即可看到分区（`lib/client.js` 免构建客户端注册）；之后改动无需重启，暴露的开关**双向即时生效**。3 组控件：
+首次安装或升级后重装并重启一次 DSH 即可看到分区（`lib/client.js` 免构建客户端注册）；之后改动无需重启，暴露的开关**双向即时生效**。免装机预览可直接用浏览器打开 `../design/settings-preview.html`（直连本文件）。
 
-1. **残缺续走**：启用开关（`fallbackContinue`，默认 `true`；关闭即注销 `turn_continue`，打开即重新注册）+ 每回合上限（`fallbackMaxPerTurn`，整数 ≥ 1）。注册/注销失败如实 warn，先排微任务重试，之后每个 pre-step 再试。
-2. **同签名重放**：链式重放（`all` / `mutating` / `off`）+ 链式触发次数（整数 ≥ 2）+ 读类窗口回放（`replay` / `annotate` / `off`）+ 副作用折叠（`fold` / `off`）+ 排除名单（每行一个工具名，作用于三项策略）。
-3. **看门狗遥测**：`annotate`（仅记录日志）/ `off`。
+界面采用 3 张默认折叠的卡片（主开关置顶，有覆盖项时头部显示「已自定义 N 项」）：
+
+1. **重复调用去重**（主开关一键启停三项策略）：展开后可细调链式重放（`all` / `mutating` / `off`）、触发次数（整数 ≥ 2，仅作用于链式重放）、读类窗口回放（`replay` / `annotate` / `off`）、副作用折叠（`fold` / `off`）。
+2. **残缺续走**（标有 `TURN_END 协议常驻`）：主开关控制 `fallbackContinue`（默认 `true`；关闭即注销 `turn_continue`，打开即重新注册）；展开后可调每回合上限（`fallbackMaxPerTurn`，整数 ≥ 1）。
+3. **高级**（默认收起）：看门狗遥测（`annotate` / `off`）与排除名单（每行一个工具名，作用于三项去重策略；误删 `turn_continue` 或轮询工具可能影响正常流程）。
 
 `TLG_DISABLE=1` 为启动级总开关，生效时整页停用并显示横幅（`cordis.patch.yml` 的 `envLockDisable` 启动表达式负责把该事实传给页面，不要手改）。
 

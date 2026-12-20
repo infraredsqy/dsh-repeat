@@ -552,46 +552,84 @@ section('S7: client module registers the settings.section and writes via configF
     return new Map(controls.map(el => [el.props.label, el]))
   }
 
-  // Render the section once with the minimal react: the rows must mirror the
-  // snapshot (dependency + values), and a user action must reach form.set.
+  // Render the section once with the minimal react: collapsed by default with
+  // 3 cards (重复调用去重 / 残缺续走 / 高级), master switches in headers.
   hookReset()
   const tree = slotComponent({ ...slotSpec.inject(), close: () => {} })
   const sections = collect(tree, el => el?.type === 'section')
-  const titles = sections.map(sec => sec.kids[0]?.kids[0]?.props?.children)
-  check('the 3 spec groups render in order (残缺续走 / 同签名重放 / 看门狗遥测)',
-    JSON.stringify(titles) === JSON.stringify(['残缺续走', '同签名重放', '看门狗遥测']))
-  const controlByLabel = controlMapOf(tree)
-  check('fallbackContinue off disables the per-turn cap control',
-    controlByLabel.get('启用续走')?.props?.checked === false
-    && controlByLabel.get('每回合上限')?.props?.disabled === true)
+  const sectionKeys = sections.map(sec => sec.props?.['data-section'])
+  check('the 3 collapsible cards render in order (replay / fallback / advanced) and start collapsed',
+    JSON.stringify(sectionKeys) === JSON.stringify(['replay', 'fallback', 'advanced'])
+    && collect(tree, el => typeof el?.props?.className === 'string' && el.props.className.includes('tlg-card-body')).length === 0)
+  const cardTitles = collect(tree, el => el?.props?.className === 'tlg-card-title').map(el => el.props?.children)
+  check('card titles match the Option A hierarchy (重复调用去重 / 残缺续走 / 高级)',
+    JSON.stringify(cardTitles) === JSON.stringify(['重复调用去重', '残缺续走', '高级']))
+  const headerControlMap = controlMapOf(tree)
+  check('master switches stay accessible when collapsed and reflect the snapshot',
+    headerControlMap.get('启用重复调用去重')?.props?.checked === true
+    && headerControlMap.get('启用续走')?.props?.checked === false)
+  check('TURN_END always-on badge renders on the fallback card and override pill marks non-default exclusions',
+    collect(tree, el => typeof el?.props?.className === 'string' && el.props.className.includes('tlg-tag'))
+      .map(el => el.props?.children)
+      .every(t => typeof t === 'string' && t.length > 0)
+    && collect(tree, el => typeof el?.props?.className === 'string' && el.props.className.includes('tlg-tag'))
+      .some(el => el.props?.children === 'TURN_END 协议常驻')
+    && collect(tree, el => typeof el?.props?.className === 'string' && el.props.className.includes('tlg-tag'))
+      .some(el => el.props?.children === '已自定义 1 项'))
   check('option labels stay concise Chinese without parenthetical English tags',
     Object.values(client.OPTION_LABELS).every(map =>
       Object.values(map).every(text => typeof text === 'string' && text.length > 0 && !/[()（）]/.test(text))))
+
+  // Expand all 3 cards to inspect inner controls & interactions.
+  const toggles = collect(tree, el => el?.props?.className === 'tlg-card-toggle')
+  for (const toggle of toggles) toggle.props.onClick()
+  hookKeep()
+  const expandedTree = slotComponent({ ...slotSpec.inject(), close: () => {} })
+  const controlByLabel = controlMapOf(expandedTree)
+  check('expanding reveals all 3 card bodies',
+    collect(expandedTree, el => typeof el?.props?.className === 'string' && el.props.className.includes('tlg-card-body')).length === 3)
+  check('fallbackContinue off disables the per-turn cap control and shows quiet note',
+    controlByLabel.get('启用续走')?.props?.checked === false
+    && controlByLabel.get('每回合上限')?.props?.disabled === true
+    && collect(expandedTree, el => el?.props?.className === 'tlg-card-note')
+      .some(el => String(el.props?.children).includes('turn_continue')))
   const excludeBox = controlByLabel.get('排除名单')
-  check('the exclusion textarea renders one tool name per line',
+  check('the exclusion textarea lives inside the advanced card, one tool name per line',
     excludeBox?.props?.value === 'wait_agent\njob_output')
   const chainSelect = controlByLabel.get('链式重放')
   const readSelect = controlByLabel.get('读类窗口回放')
   const foldSelect = controlByLabel.get('副作用折叠')
-  check('the same-signature family renders as page controls: chain + read-window + fold selects, honest option sets, values mirrored',
+  check('the same-signature family renders inside the replay card: chain + read-window + fold selects, honest option sets, values mirrored',
     chainSelect?.props?.value === 'all' && JSON.stringify(chainSelect?.props?.options) === JSON.stringify(['all', 'mutating', 'off'])
     && readSelect?.props?.value === 'replay' && JSON.stringify(readSelect?.props?.options) === JSON.stringify(['replay', 'annotate', 'off'])
     && foldSelect?.props?.value === 'fold' && JSON.stringify(foldSelect?.props?.options) === JSON.stringify(['fold', 'off']))
-  check('the replay group states the truth: trigger count chains-only, exclusion family-wide, all-off = real execution',
-    (() => {
-      const hints = collect(tree, el => el?.props?.className === 'tlg-section-desc').map(el => el.props?.children)
-      return hints.some(t => typeof t === 'string' && t.includes('触发次数仅作用于链式重放'))
-        && hints.some(t => typeof t === 'string' && t.includes('排除名单作用于三项策略'))
-        && hints.some(t => typeof t === 'string' && t.includes('真实执行'))
-    })())
+  check('the trigger count control states it applies only to chain replay',
+    collect(expandedTree, el => el?.props?.className === 'tlg-desc')
+      .some(el => typeof el.props?.children === 'string' && el.props.children.includes('仅作用于链式重放')))
 
   hookReset()
   excludeBox.type(excludeBox.props).props.onBlur()
   const numberEl = controlByLabel.get('触发次数')
-  const numberInput = collect(numberEl.type(numberEl.props), el => el?.type === 'input')[0]
+  const numberTree = numberEl.type(numberEl.props)
+  const numberInput = collect(numberTree, el => el?.type === 'input')[0]
+  const stepBtns = collect(numberTree, el => el?.props?.className === 'tlg-step-btn')
   numberInput.props.onBlur()
   check('unchanged blur/submit writes nothing (text list and number both stay silent)',
     writes.length === 0)
+  check('stepper buttons prevent blur race on mousedown',
+    stepBtns.length === 2 && stepBtns.every(btn => typeof btn.props?.onMouseDown === 'function'))
+
+  // Master batch-switch OFF sets all three replay policies to off atomically.
+  await controlByLabel.get('启用重复调用去重').props.onWrite(false)
+  await tick()
+  check('replay master switch OFF updates all three replay policy fields atomically via mutate',
+    mutates.length === 1
+    && JSON.stringify(mutates[0]) === JSON.stringify([
+      { op: 'set', path: ['replayMode'], value: 'off' },
+      { op: 'set', path: ['readReplayMode'], value: 'off' },
+      { op: 'set', path: ['sideEffectPolicy'], value: 'off' },
+    ]))
+  mutates.length = 0
 
   // User actions → config-form writes.
   await controlByLabel.get('启用续走').props.onWrite(true)
@@ -603,7 +641,7 @@ section('S7: client module registers the settings.section and writes via configF
     ]))
 
   // Reset button calls form.mutate with unset ops for overridden fields only.
-  const resetBtn = collect(tree, el => el?.props?.className === 'tlg-reset-btn')[0]
+  const resetBtn = collect(expandedTree, el => el?.props?.className === 'tlg-reset-btn')[0]
   check('reset button is enabled when snapshot differs from defaults', resetBtn?.props?.disabled === false)
   resetBtn.props.onClick()
   await tick()
@@ -625,12 +663,15 @@ section('S7: client module registers the settings.section and writes via configF
     collect(treeToastGone, el => el?.props?.className === 'tlg-toast').length === 0
     && collect(treeToastGone, el => el?.props?.className === 'tlg-error').length === 0)
   const model = client.deriveGroups({ envLockDisable: true })
-  check('TLG_DISABLE fact: one banner, every control disabled',
+  check('TLG_DISABLE fact: one banner, every control and master switch disabled',
     model.allDisabled === true && typeof model.banner === 'string' && model.banner.includes('TLG_DISABLE=1')
-    && model.groups.every(group => group.controls.every(control => control.disabled === true)))
-  check('sub-control dependencies: fallback off disables cap, replay off disables trigger',
-    client.deriveGroups({ fallbackContinue: false }).groups[0].controls[1].disabled === true
-    && client.deriveGroups({ replayMode: 'off' }).groups[1].controls[1].disabled === true)
+    && model.groups.every(group =>
+      (group.master === null || group.master.disabled === true)
+      && group.controls.every(control => control.disabled === true)))
+  check('sub-control dependencies: fallback off disables cap, replay chain off disables trigger, all replay off disables master',
+    client.deriveGroups({ fallbackContinue: false }).groups[1].controls[0].disabled === true
+    && client.deriveGroups({ replayMode: 'off' }).groups[0].controls[1].disabled === true
+    && client.deriveGroups({ replayMode: 'off', readReplayMode: 'off', sideEffectPolicy: 'off' }).groups[0].master.checked === false)
   check('tool-list parsing: one name per line, blanks dropped',
     JSON.stringify(client.parseToolList(' a\n\nb \nc\n')) === JSON.stringify(['a', 'b', 'c'])
     && client.isIntAtLeast(2, 2) && !client.isIntAtLeast(1.5, 1) && !client.isIntAtLeast(0, 1))
