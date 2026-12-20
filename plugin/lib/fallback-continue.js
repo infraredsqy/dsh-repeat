@@ -20,16 +20,12 @@
  * clearly incomplete triggers:
  *   class 1  finished (stop or no finish chunk) with NO tool call and NO
  *            `<<<TURN_END>>>` marker — pure thinking and empty tails included;
- *   class 2  the finish reason claims tool calls but none were assembled;
- *   class 3  explicit truncation (finish `max-tokens`) with NO tool-call
- *            delta. A truncated step that DID emit tool-call deltas never
- *            triggers: DSH's assembler drops those calls as unsafe, and the
- *            corrective finish this module appends would resurrect them —
- *            possibly mid-command. That shape stays operator telemetry only.
+ *   class 2  the finish reason claims tool calls but none were assembled.
  * Never triggers: a real tool call, a marker-compliant closing, the user's
- * cancel/abort signal, or an errored/aborted finish (DSH's own retry path —
- * each retry opens a NEW stream, so only a finally-incomplete attempt is
- * ever judged).
+ * cancel/abort signal, an errored/aborted finish, or explicit `max-tokens`
+ * truncation (DSH's own sticky ceiling safety fuse — never overridden or
+ * resumed by this plugin; each retry opens a NEW stream, so only a
+ * finally-incomplete attempt is ever judged).
  *
  * Budget (docs spec: 预算、错误终止与审计) — only plugin injections count,
  * per turn, reset by the next turn; ordinary business tool calls neither add
@@ -63,11 +59,10 @@
  *
  * Streaming contract: the synthetic call is emitted as a closed block
  * (block-start → tool-call-delta → block-end) at a fresh block index, after
- * every original chunk. Class 3 additionally appends a corrective
- * `finish { kind: 'stop' }` (carrying the original finish's replayState) so
- * DSH's assembler keeps the synthetic tool-call block; the ORIGINAL finish
- * chunk stays in the durable stream record — nothing is modified or deleted,
- * and DSH's own rule prunes a misaligned replay envelope.
+ * every original chunk. The original finish chunk is never rewritten or
+ * dropped; when its replayState block count no longer matches, DSH degrades
+ * safely to unsigned thinking (this plugin never fabricates provider-private
+ * replay envelopes).
  *
  * @module plugin/lib/fallback-continue
  */
@@ -195,32 +190,28 @@ export function buildRecoveryToolDefinition() {
  * @param {boolean} sawFinish - whether any finish chunk arrived.
  * @param {boolean} hasToolCall - any tool-call block was assembled.
  * @param {boolean} endMarker - the turn-end marker appeared in the raw text.
- * @returns `{ reason, correctiveFinish }` for a clearly incomplete closure,
+ * @returns `{ reason }` for a clearly incomplete closure,
  *   or undefined for a healthy / continuing / non-judgeable attempt.
  */
 export function judgeStepClosure({ finishKind, sawFinish, hasToolCall, endMarker }) {
   if (hasToolCall) return undefined // a real tool call: DSH continues the turn
   if (endMarker) return undefined // marker-compliant closing: healthy stop
-  if (finishKind === 'max-tokens') {
-    return { reason: 'truncated at max tokens without a tool call', correctiveFinish: true }
-  }
+  if (finishKind === 'max-tokens') return undefined // DSH sticky truncation ceiling: never override
   if (finishKind === 'tool-calls') {
-    return { reason: 'finish declared tool calls but none were assembled', correctiveFinish: false }
+    return { reason: 'finish declared tool calls but none were assembled' }
   }
   if (finishKind === 'stop' || !sawFinish) {
-    return { reason: 'closed without a tool call or the turn-end marker', correctiveFinish: false }
+    return { reason: 'closed without a tool call or the turn-end marker' }
   }
   return undefined // 'error' | 'aborted': DSH's own retry/abort path, never intercepted
 }
 
 /**
  * The synthetic chunk sequence for one injection: one closed tool-call block
- * at a fresh index, optionally followed by the corrective stop finish (class
- * 3 only) that keeps the block through DSH's assembler while preserving the
- * original finish chunk (and its replayState) in the durable record.
+ * at a fresh index. The original finish chunk is preserved untouched.
  */
-export function synthesizeRecoveryCall({ blockIndex, callId, correctiveFinish = false, replayState }) {
-  const chunks = [
+export function synthesizeRecoveryCall({ blockIndex, callId }) {
+  return [
     { type: 'block-start', index: blockIndex, blockType: 'tool-call' },
     { type: 'tool-call-delta', index: blockIndex, id: callId, name: RECOVERY_TOOL_NAME, argumentsDelta: '{}' },
     {
@@ -229,14 +220,6 @@ export function synthesizeRecoveryCall({ blockIndex, callId, correctiveFinish = 
       block: { type: 'tool-call', id: callId, name: RECOVERY_TOOL_NAME, arguments: '{}' },
     },
   ]
-  if (correctiveFinish) {
-    chunks.push({
-      type: 'finish',
-      reason: { kind: 'stop' },
-      ...(replayState === undefined ? {} : { replayState }),
-    })
-  }
-  return chunks
 }
 
 /**
@@ -366,8 +349,6 @@ export async function* wrapStreamForFallback(inner, env) {
     for (const chunk of synthesizeRecoveryCall({
       blockIndex: maxIndex + 1,
       callId,
-      correctiveFinish: verdict.correctiveFinish,
-      replayState: finishChunk?.replayState,
     })) {
       yield chunk
     }

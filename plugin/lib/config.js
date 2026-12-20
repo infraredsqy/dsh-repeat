@@ -178,10 +178,10 @@ export const Config = z.object({
   /**
    * Incomplete-output fallback continuation: when a loop step closes clearly
    * incomplete (no tool call and no <<<TURN_END>>> marker; finish claiming
-   * tool calls with none assembled; max-token truncation without tool-call
-   * deltas), append ONE synthesized `turn_continue` call to the model output
-   * stream so DSH executes it and the fixed protocol result steers the next
-   * attempt. Bidirectionally hot: turning it off removes the tool declaration
+   * tool calls with none assembled), append ONE synthesized `turn_continue`
+   * call to the model output stream so DSH executes it and the fixed protocol
+   * result steers the next attempt. Explicit `max-tokens` truncation is never
+   * overridden. Bidirectionally hot: turning it off removes the tool declaration
    * and stops recording/injection on the next request; turning it back on
    * re-registers without a remount.
    */

@@ -207,20 +207,17 @@ section('F1: incomplete closures judged (three classes, one injection each)')
   await recordStep(ctx, { turn: 5, step: 1 })
   const truncated = [text(0, 'partial answ'), usage(), { type: 'finish', reason: { kind: 'max-tokens' } }]
   const r5 = await runFallback(ctx, loopRequest(), truncated)
-  const after = r5.out.slice(truncated.length)
-  check('class 3 max-token truncation: original finish kept, synthetic call appended, corrective stop finish last',
+  check('max-token truncation passes through untouched (handed back to DSH sticky ceiling)',
     r5.error === undefined
-    && r5.out[2] === truncated[2]
-    && after.filter(isSyntheticBlock).length === 1
-    && after.at(-1)?.type === 'finish' && after.at(-1).reason?.kind === 'stop'
-    && r5.out.filter(chunk => chunk.type === 'finish').length === 2)
+    && r5.out.length === truncated.length
+    && r5.out.every((chunk, at) => chunk === truncated[at]))
 
   check('every injection leaves one operator log naming tool, call id, position, and budget',
     ctx.logs.filter(line => line.includes('fallback: injected')
       && line.includes(RECOVERY_TOOL_NAME)
       && line.includes(RECOVERY_CALL_ID_PREFIX)
       && line.includes('/3 this turn')
-      && line.includes('original output preserved')).length === 5)
+      && line.includes('original output preserved')).length === 4)
 }
 
 section('F2: healthy shapes never trigger')
@@ -370,17 +367,18 @@ section('F5: recovery tool definition, policy pipeline, and protocol text')
     ['stop + marker', { finishKind: 'stop', sawFinish: true, hasToolCall: false, endMarker: true }, undefined],
     ['tool-calls + call', { finishKind: 'tool-calls', sawFinish: true, hasToolCall: true, endMarker: false }, undefined],
     ['max-tokens + call', { finishKind: 'max-tokens', sawFinish: true, hasToolCall: true, endMarker: false }, undefined],
+    ['max-tokens no call', { finishKind: 'max-tokens', sawFinish: true, hasToolCall: false, endMarker: false }, undefined],
     ['error finish', { finishKind: 'error', sawFinish: true, hasToolCall: false, endMarker: false }, undefined],
     ['aborted finish', { finishKind: 'aborted', sawFinish: true, hasToolCall: false, endMarker: false }, undefined],
-    ['max-tokens no call', { finishKind: 'max-tokens', sawFinish: true, hasToolCall: false, endMarker: false }, true],
-    ['no finish no call', { finishKind: undefined, sawFinish: false, hasToolCall: false, endMarker: false }, false],
+    ['tool-calls no call', { finishKind: 'tool-calls', sawFinish: true, hasToolCall: false, endMarker: false }, 'inject'],
+    ['no finish no call', { finishKind: undefined, sawFinish: false, hasToolCall: false, endMarker: false }, 'inject'],
   ]
-  check('judgment table: healthy/retry shapes stay undefined; incomplete classes verdict with the right corrective-finish flag',
-    pure?.correctiveFinish === false
+  check('judgment table: healthy/retry/max-tokens shapes stay undefined; incomplete classes verdict',
+    pure !== undefined
     && table.every(([label, input, expected]) => {
       void label
       const verdict = judgeStepClosure(input)
-      return expected === undefined ? verdict === undefined : (verdict !== undefined && verdict.correctiveFinish === expected)
+      return expected === undefined ? verdict === undefined : verdict !== undefined
     }))
 }
 
@@ -414,9 +412,9 @@ section('F6: synthetic chunks pass the real BlockAssembler and the durable strea
   const run3 = await runFallback(ctx, loopRequest(), truncated)
   const assembler3 = new BlockAssembler()
   for (const chunk of run3.out) assembler3.push(chunk)
-  check('class 3 assembly: corrective stop finish keeps the synthetic call through the assembler',
-    assembler3.finish.kind === 'stop'
-    && assembler3.blocks().some(block => block.type === 'tool-call' && block.name === RECOVERY_TOOL_NAME))
+  check('max-tokens assembly: finish stays max-tokens and no synthetic call is appended',
+    assembler3.finish.kind === 'max-tokens'
+    && assembler3.blocks().every(block => block.type !== 'tool-call'))
 
   // Durable record path: what the loop would embed in assistant/message
   // (stream: live.stream) must validate losslessly (restart/resume/fork).
@@ -453,10 +451,38 @@ section('F7: v3 stripper wraps the fallback wrapper; both behaviors intact')
   const composed = await drain(v3(loopRequest(), () => fb(loopRequest(), async function* inner() {
     for (const chunk of marked) yield chunk
   })))
-  check('marker stream through both wrappers: marker stripped for the loop, no fallback injection (raw text judged)',
+  check('marker stream through both wrappers: non-marker delta flushed before block-end, marker stripped, no fallback injection',
     composed.error === undefined
-    && composed.out.length === 2 // the stripper folds the marker-bearing tail into the authoritative block-end
+    && composed.out.length === 3
+    && composed.out[0]?.type === 'text-delta' && composed.out[0].text === 'Complete.'
+    && composed.out[1]?.type === 'block-end' && composed.out[1].block?.text === 'Complete.\n'
     && composed.out.every(chunk => JSON.stringify(chunk).includes('<<<TURN_END>>>') === false))
+
+  await recordStep(ctx, { turn: 5, step: 4 })
+  const shortOk = [{ type: 'block-start', index: 0, blockType: 'text' }, text(0, 'OK'), textEnd(0, 'OK'), stop()]
+  const composedShort = await drain(v3(loopRequest(), () => fb(loopRequest(), async function* inner() {
+    for (const chunk of shortOk) yield chunk
+  })))
+  check('short reply "OK": held tail flushes as text-delta before block-end (zero delta loss)',
+    composedShort.error === undefined
+    && composedShort.out.some(chunk => chunk.type === 'text-delta' && chunk.text === 'OK')
+    && composedShort.out.findIndex(c => c.type === 'text-delta') < composedShort.out.findIndex(c => c.type === 'block-end'))
+
+  await recordStep(ctx, { turn: 5, step: 5 })
+  const splitMarker = [
+    { type: 'block-start', index: 0, blockType: 'text' },
+    text(0, 'Hello\n<<<TURN_END'),
+    textEnd(0, 'Hello\n<<<TURN_END>>>'),
+    stop(),
+  ]
+  const composedSplit = await drain(v3(loopRequest(), () => fb(loopRequest(), async function* inner() {
+    for (const chunk of splitMarker) yield chunk
+  })))
+  const splitDeltas = composedSplit.out.filter(c => c.type === 'text-delta').map(c => c.text).join('')
+  check('split marker with authoritative block-end: partial marker prefix is NOT leaked into deltas',
+    composedSplit.error === undefined
+    && !splitDeltas.includes('<<<')
+    && composedSplit.out.find(c => c.type === 'block-end')?.block?.text === 'Hello\n')
 
   await recordStep(ctx, { turn: 5, step: 2 })
   const calling = [...realToolCall(0, 'call-v3'), stop()]
@@ -497,19 +523,15 @@ section('F8: feature switch and synthesis purity')
     && offRun.out.every((chunk, at) => JSON.stringify(chunk) === JSON.stringify(switchOff[at])))
 
   const callId = 'tlg-continue-3-2-1'
-  const chunks = synthesizeRecoveryCall({ blockIndex: 4, callId, correctiveFinish: true, replayState: { response: { id: 'r1' } } })
+  const chunks = synthesizeRecoveryCall({ blockIndex: 4, callId })
   check('synthesis: closed block, consistent ids/indexes, tool name only ever the recovery tool',
-    chunks.length === 4
+    chunks.length === 3
     && chunks[0].index === 4 && chunks[1].index === 4 && chunks[2].index === 4
     && chunks[1].id === callId && chunks[2].block.id === callId
     && chunks[1].name === RECOVERY_TOOL_NAME && chunks[2].block.name === RECOVERY_TOOL_NAME
     && chunks[2].block.arguments === chunks[1].argumentsDelta
-    && chunks.at(-1).reason?.kind === 'stop'
+    && chunks.every(chunk => chunk.type !== 'finish')
     && chunks.every(chunk => !('name' in chunk) || chunk.name !== 'read' || chunk.name === RECOVERY_TOOL_NAME))
-
-  const noReplay = synthesizeRecoveryCall({ blockIndex: 0, callId })
-  check('synthesis without corrective finish: exactly the three block chunks',
-    noReplay.length === 3 && noReplay.every(chunk => chunk.type !== 'finish'))
 
   // A wrapper that never yields must never judge: drive the pure wrapper on a
   // broken env (no state) — fail-soft, no throw out of the generator.

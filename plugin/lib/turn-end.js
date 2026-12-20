@@ -21,11 +21,11 @@ function stripMarkerAll(text) {
 
 /**
  * Wrap one stream: withhold text-delta tails that could form the marker
- * across chunk boundaries, rewrite text block-ends from the original full
- * text, and record marker/tool-call presence on `record`. All other chunks
- * pass through untouched. The block-end text is authoritative (it contains
- * everything the deltas carried), so a withheld tail is DISCARDED there,
- * never appended twice.
+ * across chunk boundaries, flush any non-marker tail BEFORE `block-end` so
+ * delta-only consumers (live UI, stats, TTS) never miss short or trailing
+ * text, rewrite text block-ends from the original full text, and record
+ * marker/tool-call presence on `record`. All other chunks pass through
+ * untouched.
  */
 export async function* wrapStreamForMarker(inner, record) {
   const holds = new Map() // block index -> withheld tail (possible partial marker)
@@ -76,9 +76,29 @@ export async function* wrapStreamForMarker(inner, record) {
       record.hadMarker = markerAtTail && (!buffer || !/\S/.test(buffer))
       if (emit) yield { ...chunk, text: emit }
     } else if (chunk.type === 'block-end' && chunk.block && chunk.block.type === 'text') {
+      const held = holds.get(chunk.index)
       holds.delete(chunk.index)
       const full = typeof chunk.block.text === 'string' ? chunk.block.text : ''
       const clean = stripMarkerAll(full)
+      if (held) {
+        let cleanHeld = stripMarkerAll(held)
+        if (full.trimEnd().endsWith(V3_MARKER)) {
+          // If the authoritative block-end ends with the marker while the
+          // delta stream only delivered a partial suffix of it, drop that
+          // trailing marker prefix before emitting.
+          const trimmed = cleanHeld.trimEnd()
+          for (let len = Math.min(trimmed.length, V3_MARKER.length - 1); len >= 1; len--) {
+            if (V3_MARKER.startsWith(trimmed.slice(trimmed.length - len))) {
+              cleanHeld = trimmed.slice(0, trimmed.length - len)
+              break
+            }
+          }
+        }
+        if (cleanHeld) {
+          noteEmit(cleanHeld)
+          yield { type: 'text-delta', index: chunk.index, text: cleanHeld }
+        }
+      }
       if (full.trim().length > 0) {
         markerAtTail = full.trimEnd().endsWith(V3_MARKER)
       }
