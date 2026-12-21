@@ -1588,7 +1588,7 @@ export function apply(ctx, config) {
     if (desired) {
       try {
         if (typeof ctx.tools?.register !== 'function') throw new Error('ctx.tools.register unavailable')
-        fallbackToolDispose = ctx.tools.register(buildRecoveryToolDefinition())
+        fallbackToolDispose = ctx.tools.register(buildRecoveryToolDefinition(state))
         fallbackEnabled = true
         fallbackAssemblyError = null
         fallbackAssemblyFailureLogged = null
@@ -1756,7 +1756,8 @@ export { createGuardState } from './lib/guard-state.js'
 export { V3_TURN_END_MARKER } from './lib/turn-end.js'
 export {
   RECOVERY_TOOL_NAME, RECOVERY_CALL_ID_PREFIX, RECOVERY_RESULT_MARKER,
-  RECOVERY_TOOL_DESCRIPTION, recoveryProtocolText, buildRecoveryToolDefinition,
+  RECOVERY_TOOL_DESCRIPTION, RECOVERY_SHAPES, MAX_PENDING_RECOVERY_SHAPES,
+  recoveryProtocolText, buildRecoveryToolDefinition,
   MAX_FALLBACK_SESSIONS, recordLoopStep, touchFallbackSession,
   judgeStepClosure, synthesizeRecoveryCall, wrapStreamForFallback,
 } from './lib/fallback-continue.js'

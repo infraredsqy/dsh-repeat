@@ -79,6 +79,21 @@ export const RECOVERY_CALL_ID_PREFIX = 'dgs-continue-'
 export const RECOVERY_RESULT_MARKER = '[dgs-continue-turn]'
 
 /**
+ * Hard cap for unconsumed callId -> closure-shape entries inside one session
+ * shard. Entries are deleted on execute() and cleared on turn boundaries; this
+ * cap guarantees bounded memory even if a synthesized call never executes.
+ */
+export const MAX_PENDING_RECOVERY_SHAPES = 16
+
+/** Known closure shapes emitted by judgeStepClosure and accepted by output.schema. */
+export const RECOVERY_SHAPES = Object.freeze([
+  'has-text',
+  'no-text',
+  'missing-tool-call',
+  'missing-tool-call-with-text',
+])
+
+/**
  * The per-session fallback state table's hard cap (one constant, one place).
  * Eviction is LRU-by-last-touch and happens only before a new registration.
  */
@@ -114,6 +129,7 @@ export function recordLoopStep(state, sessionId, { turn, step }) {
     if (existing.turn !== turn) {
       existing.injections = 0
       existing.judgedSteps.clear() // old-turn judged steps die with the turn
+      existing.pendingShapes?.clear() // drop any unconsumed shapes from the old turn
     }
     existing.turn = turn
     existing.step = step
@@ -126,7 +142,7 @@ export function recordLoopStep(state, sessionId, { turn, step }) {
     if (oldest === undefined) break
     sessions.delete(oldest)
   }
-  sessions.set(sessionId, { turn, step, injections: 0, judgedSteps: new Set() })
+  sessions.set(sessionId, { turn, step, injections: 0, judgedSteps: new Set(), pendingShapes: new Map() })
 }
 
 /**
@@ -137,50 +153,120 @@ export const RECOVERY_TOOL_DESCRIPTION =
   'Internal continuation-protocol handshake channel (system-invoked only). Do NOT call this tool yourself; it performs no action and changes no state.'
 
 /**
- * The FIXED three-layer protocol text carried by the recovery tool's result:
- * (1) the previous output did not end with the turn-end marker; (2) do NOT
- * call turn_continue directly; (3) if the work is complete, treat any text
- * already shown as delivered (do not repeat, summarize, expand, or re-answer
- * it) and reply with only the marker as plain text (never backtick-wrapped);
- * (4) if tools are still needed, emit the needed calls directly, batching
- * allowed.
+ * Shape-aware protocol text carried by the recovery tool's result.
+ *
+ * Different incomplete closures put the model in very different traps, so one
+ * generic paragraph either wastes attention or misleads it (e.g. telling a
+ * pure-thinking / zero-text step that "text already shown above was delivered"
+ * causes it to close with only the marker and leave the user with no reply):
+ *   - `has-text`: text was already shown, only the plain-text closing marker
+ *     was missing; tell the model NOT to repeat it.
+ *   - `no-text`: zero user-visible text and zero tool calls reached the user;
+ *     tell the model explicitly that nothing was sent and to write the reply
+ *     or emit the tool calls now.
+ *   - `missing-tool-call`: finish claimed tool calls, none arrived, and no
+ *     text was shown; tell the model the calls did NOT run and nothing was
+ *     shown.
+ *   - `missing-tool-call-with-text`: text was shown, finish claimed tool calls,
+ *     none arrived; tell the model both facts at once (do not repeat the text,
+ *     do not assume the calls ran).
+ *   - omitted / unknown shape (e.g. direct model call or legacy probe): keep
+ *     the neutral fallback text.
+ *
  * Wording freeze (docs spec): no "try again", no gateway/retry/attempt/
- * fallback counting, no infrastructure fault nouns.
+ * fallback counting, no infrastructure fault nouns, and never backtick-wrap
+ * the marker.
+ *
+ * @param {'has-text'|'no-text'|'missing-tool-call'|'missing-tool-call-with-text'|undefined} shape
  */
-export function recoveryProtocolText() {
-  return [
-    'Protocol reminder: the previous output ended without a valid closing — it did not end with the turn-end marker.',
-    `Do NOT call ${RECOVERY_TOOL_NAME} directly.`,
-    `If the work is complete, any text already shown above has been delivered to the user — do not repeat, summarize, expand, or re-answer it; reply with only a single plain-text line containing ${V3_TURN_END_MARKER} (no backticks, quotes, or code formatting).`,
-    'If tools are still needed, emit the required tool calls directly now; several calls may be emitted together in one batch.',
-  ].join(' ')
+export function recoveryProtocolText(shape) {
+  switch (shape) {
+    case 'has-text':
+      return [
+        'Protocol reminder: your previous message was delivered to the user, but it did not end with the plain-text closing line.',
+        `Do NOT call ${RECOVERY_TOOL_NAME} directly.`,
+        'Do NOT repeat, summarize, expand, or re-answer what you already wrote.',
+        `If your task is complete, reply with ONLY a single plain-text line containing ${V3_TURN_END_MARKER} (no backticks, quotes, or code formatting).`,
+        'If you still need tools, emit the required tool calls directly now; several calls may be emitted together in one batch.',
+      ].join(' ')
+    case 'no-text':
+      return [
+        'Protocol reminder: your previous step produced NO user-visible text and NO tool calls — the user saw nothing from that step.',
+        `Do NOT call ${RECOVERY_TOOL_NAME} directly.`,
+        'Do NOT assume an answer or tool call was already sent.',
+        `If you meant to answer the user, write the complete reply now and end it with a single plain-text line containing ${V3_TURN_END_MARKER} (no backticks, quotes, or code formatting).`,
+        'If you meant to act, emit the required tool calls directly now; several calls may be emitted together in one batch.',
+      ].join(' ')
+    case 'missing-tool-call':
+      return [
+        'Protocol reminder: your previous step ended intending to call tools, but NO tool calls were received and NO user-visible text was sent.',
+        `Do NOT call ${RECOVERY_TOOL_NAME} directly.`,
+        'Do NOT assume those calls ran or that the user saw a reply.',
+        'Emit the required tool calls directly now (several calls may be emitted together in one batch).',
+        `If no tools are actually needed, write the complete reply now and end it with a single plain-text line containing ${V3_TURN_END_MARKER} (no backticks, quotes, or code formatting).`,
+      ].join(' ')
+    case 'missing-tool-call-with-text':
+      return [
+        'Protocol reminder: your previous user-visible text was delivered, and your step ended intending to call tools, but NO tool calls were received.',
+        `Do NOT call ${RECOVERY_TOOL_NAME} directly.`,
+        'Do NOT assume those calls ran, and do NOT repeat, summarize, expand, or re-answer the text already shown above.',
+        'Emit the required tool calls directly now (several calls may be emitted together in one batch).',
+        `If no tools are actually needed, reply with ONLY a single plain-text line containing ${V3_TURN_END_MARKER} (no backticks, quotes, or code formatting).`,
+      ].join(' ')
+    default:
+      return [
+        'Protocol reminder: the previous output ended without a valid closing — it did not end with the turn-end marker.',
+        `Do NOT call ${RECOVERY_TOOL_NAME} directly.`,
+        `If the work is complete, any text already shown above has been delivered to the user — do not repeat, summarize, expand, or re-answer it; reply with only a single plain-text line containing ${V3_TURN_END_MARKER} (no backticks, quotes, or code formatting).`,
+        'If tools are still needed, emit the required tool calls directly now; several calls may be emitted together in one batch.',
+      ].join(' ')
+  }
 }
 
-/** The canonical value returned by the recovery tool body. */
+/** The canonical value returned by the recovery tool body when no shape is recorded. */
 const RECOVERY_VALUE = Object.freeze({ protocol: 'turn-continue' })
 
 /**
  * The recovery tool definition (dsh-tools ToolDefinition shape): no side
- * effects, no host binding, no approval surface — a fixed protocol answer.
+ * effects, no host binding, no approval surface — returns the closure shape
+ * recorded for this exact synthesized callId in the caller's session shard (and
+ * deletes it on read), or the canonical default when none exists.
+ *
+ * @param {object} [state] - guard state holding `fallbackSessions` (optional).
  */
-export function buildRecoveryToolDefinition() {
+export function buildRecoveryToolDefinition(state) {
   return {
     name: RECOVERY_TOOL_NAME,
     description: RECOVERY_TOOL_DESCRIPTION,
     parameters: { type: 'object', properties: {}, additionalProperties: false },
     host: 'independent',
-    async execute() {
+    async execute(_args, exec) {
+      const sessionId = exec?.agent?.session?.id
+      const callId = exec?.callId
+      if (sessionId !== undefined && sessionId !== null && typeof callId === 'string') {
+        const pending = state?.fallbackSessions?.get(String(sessionId))?.pendingShapes
+        if (pending instanceof Map && pending.has(callId)) {
+          const shape = pending.get(callId)
+          pending.delete(callId)
+          if (RECOVERY_SHAPES.includes(shape)) {
+            return { protocol: 'turn-continue', shape }
+          }
+        }
+      }
       return structuredClone(RECOVERY_VALUE)
     },
     output: {
       schema: {
         type: 'object',
-        properties: { protocol: { type: 'string' } },
+        properties: {
+          protocol: { type: 'string' },
+          shape: { type: 'string', enum: [...RECOVERY_SHAPES] },
+        },
         required: ['protocol'],
         additionalProperties: false,
       },
-      render() {
-        return [{ type: 'text', text: `${RECOVERY_RESULT_MARKER} ${recoveryProtocolText()}` }]
+      render(_args, value) {
+        return [{ type: 'text', text: `${RECOVERY_RESULT_MARKER} ${recoveryProtocolText(value?.shape)}` }]
       },
     },
   }
@@ -194,18 +280,25 @@ export function buildRecoveryToolDefinition() {
  * @param {boolean} sawFinish - whether any finish chunk arrived.
  * @param {boolean} hasToolCall - any tool-call block was assembled.
  * @param {boolean} endMarker - the turn-end marker appeared in the raw text.
- * @returns `{ reason }` for a clearly incomplete closure,
+ * @param {boolean} [hasVisibleText=false] - any non-whitespace user-visible text was emitted.
+ * @returns `{ reason, shape }` for a clearly incomplete closure,
  *   or undefined for a healthy / continuing / non-judgeable attempt.
  */
-export function judgeStepClosure({ finishKind, sawFinish, hasToolCall, endMarker }) {
+export function judgeStepClosure({ finishKind, sawFinish, hasToolCall, endMarker, hasVisibleText = false }) {
   if (hasToolCall) return undefined // a real tool call: DSH continues the turn
   if (endMarker) return undefined // marker-compliant closing: healthy stop
   if (finishKind === 'max-tokens') return undefined // DSH sticky truncation ceiling: never override
   if (finishKind === 'tool-calls') {
-    return { reason: 'finish declared tool calls but none were assembled' }
+    return {
+      reason: 'finish declared tool calls but none were assembled',
+      shape: hasVisibleText ? 'missing-tool-call-with-text' : 'missing-tool-call',
+    }
   }
   if (finishKind === 'stop' || !sawFinish) {
-    return { reason: 'closed without a tool call or the turn-end marker' }
+    return {
+      reason: 'closed without a tool call or the turn-end marker',
+      shape: hasVisibleText ? 'has-text' : 'no-text',
+    }
   }
   return undefined // 'error' | 'aborted': DSH's own retry/abort path, never intercepted
 }
@@ -248,6 +341,14 @@ class FallbackBudgetExhaustedError extends Error {
     super(message)
     this.name = 'FallbackBudgetExhaustedError'
   }
+}
+
+/** Check whether any text block carried non-whitespace user-visible text. */
+function hasAnyVisibleText(textByIndex) {
+  for (const text of textByIndex.values()) {
+    if (typeof text === 'string' && text.trim().length > 0) return true
+  }
+  return false
 }
 
 /** Check whether the final non-empty text block ends with the turn-end marker. */
@@ -312,11 +413,13 @@ export async function* wrapStreamForFallback(inner, env) {
     if (env.signal?.aborted === true) return // user cancel/abort: never injected
     const finishKind = finishChunk?.reason?.kind
     if (finishKind === 'error' || finishKind === 'aborted') return // DSH retry path
+    const hasVisibleText = hasAnyVisibleText(textByIndex)
     const verdict = judgeStepClosure({
       finishKind,
       sawFinish,
       hasToolCall: toolCallIndexes.size > 0,
       endMarker: hasClosingTurnEndMarker(textByIndex),
+      hasVisibleText,
     })
     if (verdict === undefined) return
     // The per-session shard recorded by the pre-step seam for THIS session:
@@ -349,7 +452,14 @@ export async function* wrapStreamForFallback(inner, env) {
     shard.judgedSteps.add(shard.step)
     shard.injections = used + 1
     const callId = `${RECOVERY_CALL_ID_PREFIX}${shard.turn}-${shard.step}-${shard.injections}`
-    log('warn', `fallback: injected ${RECOVERY_TOOL_NAME} (${callId}) at turn=${shard.turn} step=${shard.step} — ${verdict.reason} (${shard.injections}/${env.maxPerTurn} this turn; original output preserved)`)
+    if (!(shard.pendingShapes instanceof Map)) shard.pendingShapes = new Map()
+    while (shard.pendingShapes.size >= MAX_PENDING_RECOVERY_SHAPES) {
+      const oldestCallId = shard.pendingShapes.keys().next().value
+      if (oldestCallId === undefined) break
+      shard.pendingShapes.delete(oldestCallId)
+    }
+    shard.pendingShapes.set(callId, verdict.shape)
+    log('warn', `fallback: injected ${RECOVERY_TOOL_NAME} (${callId}) at turn=${shard.turn} step=${shard.step} — ${verdict.reason} [shape=${verdict.shape}] (${shard.injections}/${env.maxPerTurn} this turn; original output preserved)`)
     for (const chunk of synthesizeRecoveryCall({
       blockIndex: maxIndex + 1,
       callId,

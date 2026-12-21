@@ -68,7 +68,7 @@ export function createGuardState() {
     gapAging: new WeakMap(),
     /**
      * v3.4.0 fallback continuation — the ONE bounded per-session state table:
-     * sessionId -> { turn, step, injections, judgedSteps:Set } for the
+     * sessionId -> { turn, step, injections, judgedSteps:Set, pendingShapes:Map } for the
      * session's CURRENT turn only. Map insertion order is the LRU touch
      * order (refreshed by touchFallbackSession on every update). Capacity is
      * MAX_FALLBACK_SESSIONS (lib/fallback-continue.js): eviction happens

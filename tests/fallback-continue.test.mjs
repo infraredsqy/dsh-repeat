@@ -77,6 +77,8 @@ import {
   RECOVERY_CALL_ID_PREFIX,
   RECOVERY_RESULT_MARKER,
   RECOVERY_TOOL_DESCRIPTION,
+  RECOVERY_SHAPES,
+  MAX_PENDING_RECOVERY_SHAPES,
   V3_TURN_END_MARKER,
   MAX_FALLBACK_SESSIONS,
   buildRecoveryToolDefinition,
@@ -898,6 +900,124 @@ section('F15: a new turn resets only that session; other sessions are untouched'
   touchFallbackSession(state, 'sessA')
   check('touch order: an explicit touch moves the session to the LRU back',
     state.fallbackSessions.keys().next().value === 'sessB')
+}
+
+section('F16: shape-aware recovery prompts — distinct guidance, consume-once, cross-session isolation')
+{
+  const forbidden = /\b(try again|gateway|retry|retried|retries|attempt|fallback|upstream|network|swallow(?:ed)?|drop(?:ped)?|lost|cut off)\b/i
+  const allShapes = [...RECOVERY_SHAPES, undefined]
+  for (const shape of allShapes) {
+    const label = shape ?? 'default'
+    const prompt = recoveryProtocolText(shape)
+    check(`prompt[${label}]: plain-text marker only, bans direct self-call, no fault/retry nouns`,
+      prompt.includes(`Do NOT call ${RECOVERY_TOOL_NAME} directly.`)
+      && prompt.includes(`single plain-text line containing ${V3_TURN_END_MARKER}`)
+      && !prompt.includes(`\`${V3_TURN_END_MARKER}\``)
+      && !forbidden.test(prompt))
+  }
+  check('prompt[has-text]: tells model text was delivered and must NOT be repeated',
+    recoveryProtocolText('has-text').includes('delivered to the user')
+    && recoveryProtocolText('has-text').includes('Do NOT repeat, summarize, expand, or re-answer'))
+  check('prompt[no-text]: tells model nothing was shown and NOT to assume an answer was sent',
+    recoveryProtocolText('no-text').includes('NO user-visible text and NO tool calls')
+    && recoveryProtocolText('no-text').includes('user saw nothing')
+    && !recoveryProtocolText('no-text').includes('already shown above')
+    && !recoveryProtocolText('no-text').includes('Do NOT repeat'))
+  check('prompt[missing-tool-call]: warns calls did NOT run and nothing was shown',
+    recoveryProtocolText('missing-tool-call').includes('NO tool calls were received')
+    && recoveryProtocolText('missing-tool-call').includes('NO user-visible text was sent')
+    && recoveryProtocolText('missing-tool-call').includes('Do NOT assume those calls ran'))
+  check('prompt[missing-tool-call-with-text]: warns calls did NOT run AND forbids repeating text',
+    recoveryProtocolText('missing-tool-call-with-text').includes('NO tool calls were received')
+    && recoveryProtocolText('missing-tool-call-with-text').includes('user-visible text was delivered')
+    && recoveryProtocolText('missing-tool-call-with-text').includes('do NOT repeat, summarize, expand, or re-answer'))
+
+  check('judgeStepClosure assigns exact shapes for all four incomplete variants',
+    judgeStepClosure({ finishKind: 'stop', sawFinish: true, hasToolCall: false, endMarker: false, hasVisibleText: true })?.shape === 'has-text'
+    && judgeStepClosure({ finishKind: 'stop', sawFinish: true, hasToolCall: false, endMarker: false, hasVisibleText: false })?.shape === 'no-text'
+    && judgeStepClosure({ finishKind: undefined, sawFinish: false, hasToolCall: false, endMarker: false, hasVisibleText: false })?.shape === 'no-text'
+    && judgeStepClosure({ finishKind: 'tool-calls', sawFinish: true, hasToolCall: false, endMarker: false, hasVisibleText: false })?.shape === 'missing-tool-call'
+    && judgeStepClosure({ finishKind: 'tool-calls', sawFinish: true, hasToolCall: false, endMarker: false, hasVisibleText: true })?.shape === 'missing-tool-call-with-text')
+
+  // End-to-end through real guard registration + MiniPipeline: each injected
+  // callId carries its exact shape in the caller's session shard and consumes
+  // once without bleeding into other sessions or subsequent calls.
+  const ctx = guardCtx()
+  const def = ctx.tools.registered.find(entry => entry.name === RECOVERY_TOOL_NAME)
+  const pipeline = new MiniPipeline(ctx, new Map([[RECOVERY_TOOL_NAME, def]]))
+  const bodyOf = (result) => result.content.map(block => block?.text).join('\n')
+  const syntheticIdOf = (run) => run.out.find(isSyntheticBlock)?.block?.id
+
+  const runStream = async (sessionId, turn, step, chunks) => {
+    await recordStep(ctx, { sessionId, turn, step })
+    return runFallback(ctx, loopRequest({ sessionId }), chunks)
+  }
+  const pureThinking = [{ type: 'block-start', index: 0, blockType: 'reasoning' }, { type: 'reasoning-delta', index: 0, text: 'plan…' }, textEnd(0, '   '), stop()]
+  const withText = [text(0, 'All fixed.'), textEnd(0, 'All fixed.'), stop()]
+  const lostToolsNoText = [{ type: 'block-start', index: 0, blockType: 'reasoning' }, { type: 'reasoning-delta', index: 0, text: 'calling tool…' }, { type: 'finish', reason: { kind: 'tool-calls' } }]
+  const lostToolsWithText = [text(0, 'Checking files.'), { type: 'finish', reason: { kind: 'tool-calls' } }]
+
+  const rNoText = await runStream('sess-a', 1, 1, pureThinking)
+  const rHasText = await runStream('sess-b', 2, 1, withText)
+  const rLostNoText = await runStream('sess-a', 1, 2, lostToolsNoText)
+  const rLostWithText = await runStream('sess-b', 2, 2, lostToolsWithText)
+
+  const idNoText = syntheticIdOf(rNoText)
+  const idHasText = syntheticIdOf(rHasText)
+  const idLostNoText = syntheticIdOf(rLostNoText)
+  const idLostWithText = syntheticIdOf(rLostWithText)
+
+  check('operator log tags every injection with [shape=...]',
+    ctx.logs.some(l => l.includes(idNoText) && l.includes('[shape=no-text]'))
+    && ctx.logs.some(l => l.includes(idHasText) && l.includes('[shape=has-text]'))
+    && ctx.logs.some(l => l.includes(idLostNoText) && l.includes('[shape=missing-tool-call]'))
+    && ctx.logs.some(l => l.includes(idLostWithText) && l.includes('[shape=missing-tool-call-with-text]')))
+
+  // Cross-session lookup must NOT leak sess-a's shape to sess-b.
+  const wrongSession = await pipeline.run({ callId: idNoText, name: RECOVERY_TOOL_NAME, arguments: {}, agent: { id: 'agent-b', session: { id: 'sess-b' } } })
+  check('cross-session callId lookup gets neutral default and leaves owner shard intact',
+    bodyOf(wrongSession) === `${RECOVERY_RESULT_MARKER} ${recoveryProtocolText()}`)
+
+  // Even when two sessions share the exact same callId string, each reads its own shard.
+  const rSameIdA = await runStream('sess-x', 9, 1, pureThinking)
+  const rSameIdB = await runStream('sess-y', 9, 1, withText)
+  const sameId = syntheticIdOf(rSameIdA)
+  check('colliding callIds across distinct sessions stay isolated per session shard',
+    sameId === syntheticIdOf(rSameIdB)
+    && bodyOf(await pipeline.run({ callId: sameId, name: RECOVERY_TOOL_NAME, arguments: {}, agent: { id: 'agent-x', session: { id: 'sess-x' } } })) === `${RECOVERY_RESULT_MARKER} ${recoveryProtocolText('no-text')}`
+    && bodyOf(await pipeline.run({ callId: sameId, name: RECOVERY_TOOL_NAME, arguments: {}, agent: { id: 'agent-y', session: { id: 'sess-y' } } })) === `${RECOVERY_RESULT_MARKER} ${recoveryProtocolText('has-text')}`)
+
+  const resNoText = await pipeline.run({ callId: idNoText, name: RECOVERY_TOOL_NAME, arguments: {}, agent: { id: 'agent-a', session: { id: 'sess-a' } } })
+  const resHasText = await pipeline.run({ callId: idHasText, name: RECOVERY_TOOL_NAME, arguments: {}, agent: { id: 'agent-b', session: { id: 'sess-b' } } })
+  const resLostNoText = await pipeline.run({ callId: idLostNoText, name: RECOVERY_TOOL_NAME, arguments: {}, agent: { id: 'agent-a', session: { id: 'sess-a' } } })
+  const resLostWithText = await pipeline.run({ callId: idLostWithText, name: RECOVERY_TOOL_NAME, arguments: {}, agent: { id: 'agent-b', session: { id: 'sess-b' } } })
+  check('each synthesized call renders its exact shape-specific protocol text',
+    bodyOf(resNoText) === `${RECOVERY_RESULT_MARKER} ${recoveryProtocolText('no-text')}`
+    && bodyOf(resHasText) === `${RECOVERY_RESULT_MARKER} ${recoveryProtocolText('has-text')}`
+    && bodyOf(resLostNoText) === `${RECOVERY_RESULT_MARKER} ${recoveryProtocolText('missing-tool-call')}`
+    && bodyOf(resLostWithText) === `${RECOVERY_RESULT_MARKER} ${recoveryProtocolText('missing-tool-call-with-text')}`)
+
+  // Shape entries are consumed once; a re-execute with the same callId falls back to default.
+  const replayConsume = await pipeline.run({ callId: idNoText, name: RECOVERY_TOOL_NAME, arguments: {}, agent: { id: 'agent-a', session: { id: 'sess-a' } } })
+  check('shape entry is deleted on execute (consume-once)',
+    bodyOf(replayConsume) === `${RECOVERY_RESULT_MARKER} ${recoveryProtocolText()}`)
+
+  // Turn boundary clears unconsumed pending shapes, and the map stays bounded.
+  const state = createGuardState()
+  recordLoopStep(state, 'sess-cap', { turn: 1, step: 1 })
+  const shard = state.fallbackSessions.get('sess-cap')
+  for (let i = 1; i <= MAX_PENDING_RECOVERY_SHAPES + 4; i += 1) {
+    recordLoopStep(state, 'sess-cap', { turn: 1, step: i })
+    await drain(wrapStreamForFallback((async function* () { yield stop() })(), {
+      state, log: () => {}, isLoopRequest: true, sessionId: 'sess-cap',
+      signal: undefined, declaredTools: [RECOVERY_TOOL_NAME], maxPerTurn: 100,
+    }))
+  }
+  check('pendingShapes map is capped at MAX_PENDING_RECOVERY_SHAPES',
+    shard.pendingShapes.size === MAX_PENDING_RECOVERY_SHAPES)
+  recordLoopStep(state, 'sess-cap', { turn: 2, step: 1 })
+  check('turn boundary clears unconsumed pendingShapes immediately',
+    shard.pendingShapes.size === 0)
 }
 
 // midPointExit exits 1 with the failure list when anything above failed;
