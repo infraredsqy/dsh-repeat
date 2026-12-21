@@ -299,7 +299,7 @@ function deriveGroups(value, userLayer, opts) {
         tag: "TURN_END 协议常驻",
         tagTone: "muted",
         extraTag: fallbackOverrides > 0 ? `已自定义 ${fallbackOverrides} 项` : null,
-        desc: "模型未打收尾标记且未调用工具时，自动补一次 turn_continue 把它拉起来。",
+        desc: "模型未打收尾标记且未调用工具时，首步注入 turn_continue，连续失败则原样重发（独立于 DSH 重试）。",
         defaultOpen: false,
         master: {
           kind: "switch",
@@ -310,7 +310,7 @@ function deriveGroups(value, userLayer, opts) {
         },
         bodyMuted: locked || !fallbackOn,
         bodyNote: !locked && !fallbackOn
-          ? "残缺续走已关闭，关闭后已立即注销 turn_continue 工具。"
+          ? "残缺续走已关闭，关闭后已立即注销 turn_continue 与 turn_end 工具。"
           : null,
         controls: [
           {
@@ -437,7 +437,7 @@ const CSS = [
   ".dgs-settings .dgs-step-btn:last-child{border-left:0.5px solid var(--dsw-alias-border-l2)}",
   ".dgs-settings .dgs-step-btn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}",
   ".dgs-settings .dgs-step-btn:disabled{cursor:not-allowed;opacity:0.4}",
-  ".dgs-settings .dgs-num-input{width:46px;padding:0 4px;border:0;background:transparent;color:var(--dsw-alias-label-primary);font-family:var(--ds-font-family-code);font-size:13px;font-variant-numeric:tabular-nums;text-align:center;outline:none}",
+  ".dgs-settings .dgs-num-input{width:60px;padding:0 4px;border:0;background:transparent;color:var(--dsw-alias-label-primary);font-family:var(--ds-font-family-code);font-size:13px;font-variant-numeric:tabular-nums;text-align:center;outline:none}",
   ".dgs-settings .dgs-num-input:disabled{cursor:not-allowed}",
   ".dgs-settings .dgs-unit{font-size:12px;color:var(--dsw-alias-label-tertiary);margin-left:2px}",
   ".dgs-settings .dgs-textlist{width:100%;min-height:112px;padding:10px 12px;border-radius:var(--dsw-radius-md);border:0.5px solid var(--dsw-alias-border-l3);background:var(--dsw-alias-bg-layer-3);color:var(--dsw-alias-label-primary);font-family:var(--ds-font-family-code);font-size:12.5px;line-height:1.65;resize:vertical;outline:none;box-sizing:border-box}",

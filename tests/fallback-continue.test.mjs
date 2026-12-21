@@ -23,9 +23,10 @@
  *   3. the recovery result opens with the recognizable short marker and the
  *      full policy pipeline accepts the recovery call without approval; the
  *      exact protocol wording is not asserted offline;
- *   4. only plugin injections count, per turn, never reset by business
- *      calls; after the 3rd the next incomplete step ends the turn with a
- *      DSH-visible error and no fourth prompt;
+ *   4. only plugin consecutive attempts count (1 explicit turn_continue +
+ *      silent retries via agent/request-error), reset on progress or turn
+ *      boundary; after maxConsecutive the next incomplete step ends the turn
+ *      with a DSH-visible error and no finish:error;
  *   5. original chunks pass through untouched, the synthetic call is
  *      appended after them, and tool name / call-id prefix / result marker /
  *      operator log are all identifiable;
@@ -176,8 +177,7 @@ const isSyntheticBlock = (chunk) => chunk?.type === 'block-end' && chunk.block?.
 section('F1: incomplete closures judged (three classes, one injection each)')
 {
   const ctx = guardCtx()
-  // Each case gets its own turn: the per-turn budget must never silence a
-  // class demonstration.
+  // Each case gets its own turn: streak state must never silence a class demo.
 
   await recordStep(ctx, { turn: 1, step: 1 })
   const clean = [{ type: 'block-start', index: 0, blockType: 'text' }, text(0, 'Done with the work.'), textEnd(0, 'Done with the work.'), stop()]
@@ -279,7 +279,7 @@ section('F2: healthy shapes never trigger')
 }
 
 // ---------------------------------------------------------------------------
-// 2. Budget — plugin injections only, per turn; exhaustion ends the turn.
+// 2. Budget — consecutive streak budget; exhaustion ends the turn.
 // ---------------------------------------------------------------------------
 
 section('F3: consecutive streak budget — 1 explicit turn_continue, 2nd..N silent retry, reset on progress')
@@ -643,7 +643,7 @@ section('F8: feature switch and synthesis purity')
   // broken env (no state) — fail-soft, no throw out of the generator.
   const broken = drain(wrapStreamForFallback((async function* () { yield text(0, 'x'); yield stop() })(), {
     state: undefined, log: () => {}, isLoopRequest: true, sessionId: SID,
-    signal: undefined, declaredTools: [RECOVERY_TOOL_NAME], maxPerTurn: 3,
+    signal: undefined, declaredTools: [RECOVERY_TOOL_NAME], maxConsecutive: 3,
   }))
   check('wrapper fails soft on a broken environment (never corrupts the watched stream)',
     (await broken).out.length === 2 && (await broken).error === undefined)
@@ -1342,9 +1342,9 @@ section('F18: v4.1.0 silent consecutive retry — llm-retry independence (normal
   const noReqErrCtx = stubCtx()
   noReqErrCtx.systemPrompt = { sections: [], section() {} }
   const origOn = noReqErrCtx.on.bind(noReqErrCtx)
-  noReqErrCtx.on = (event, handler) => {
+  noReqErrCtx.on = (event, handler, options) => {
     if (event === 'agent/request-error') throw new Error('no request-error seam')
-    origOn(event, handler)
+    origOn(event, handler, options)
   }
   guard.apply(noReqErrCtx, { fallbackMaxConsecutive: 3 })
   await recordStep(noReqErrCtx, { turn: 1, step: 1 })
@@ -1354,6 +1354,165 @@ section('F18: v4.1.0 silent consecutive retry — llm-retry independence (normal
   check('if agent/request-error fails to register, 2nd consecutive degrades to explicit injection (no unhandled DGS_INCOMPLETE_RETRY)',
     deg.error === undefined && deg.out.filter(isSyntheticBlock).length === 1
     && noReqErrCtx.logs.some(line => line.includes('silent retry unavailable')))
+
+  // Verify { prepend: true } is passed to ctx.on('agent/request-error', ...).
+  const capCtx = stubCtx()
+  capCtx.systemPrompt = { sections: [], section() {} }
+  const origCapOn = capCtx.on.bind(capCtx)
+  let reqErrOptions = null
+  capCtx.on = (event, handler, options) => {
+    if (event === 'agent/request-error') reqErrOptions = options
+    return origCapOn(event, handler, options)
+  }
+  guard.apply(capCtx, { fallbackMaxConsecutive: 3, fallbackSilentRetryDelayMs: 0 })
+  check('agent/request-error registers with { prepend: true } so it runs outer to llm-retry',
+    reqErrOptions?.prepend === true)
+
+  // Missing/stale pending token for DGS_INCOMPLETE_RETRY returns undefined and NEVER delegates to next().
+  const capReqErr = capCtx.listeners.get('agent/request-error')[0]
+  let staleDelegated = false
+  const staleRes = await capReqErr({
+    agent: { id: 'a', session: { id: 'sess-missing' } }, turn: 1, step: 1,
+    failure: { code: SILENT_RETRY_ERROR_CODE, message: 'stale' }, signal: new AbortController().signal,
+  }, async () => { staleDelegated = true; return { kind: 'retry' } })
+  check('stale/missing DGS_INCOMPLETE_RETRY token returns undefined and NEVER delegates to next()',
+    staleRes === undefined && staleDelegated === false
+    && capCtx.logs.some(line => line.includes('silent retry dropped')))
+
+  // Toggling fallbackContinue OFF mid-wait aborts retry and NEVER delegates to next().
+  const flipRefs = { fallbackContinue: { get: () => flipVal }, fallbackMaxConsecutive: 3, fallbackSilentRetryDelayMs: 5000 }
+  let flipVal = true
+  const flipCtx = stubCtx()
+  flipCtx.systemPrompt = { sections: [], section() {} }
+  guard.apply(flipCtx, flipRefs)
+  const flipReqErr = flipCtx.listeners.get('agent/request-error')[0]
+  await recordStep(flipCtx, { sessionId: 'sess-flip', turn: 1, step: 1 })
+  await runFallback(flipCtx, loopRequest({ sessionId: 'sess-flip' }), incomplete) // streak 1
+  await recordStep(flipCtx, { sessionId: 'sess-flip', turn: 1, step: 2 })
+  const flipR2 = await runFallback(flipCtx, loopRequest({ sessionId: 'sess-flip' }), incomplete) // streak 2
+  const flipAc = new AbortController()
+  let flipDelegated = false
+  const flipPromise = flipReqErr({
+    agent: { id: 'a', session: { id: 'sess-flip' } }, turn: 1, step: 2,
+    failure: flipR2.out.find(c => c.type === 'finish').reason.failure, signal: flipAc.signal,
+  }, async () => { flipDelegated = true; return { kind: 'retry' } })
+  flipVal = false
+  flipAc.abort()
+  const flipDecision = await flipPromise
+  check('fallbackContinue flipped off mid-wait cancels silent retry cleanly without delegating to next()',
+    flipDecision === undefined && flipDelegated === false)
+
+  // End-to-end AbortSignal during agent/request-error wait returns undefined promptly.
+  const abortCtx = guardCtx({ fallbackMaxConsecutive: 3, fallbackSilentRetryDelayMs: 5000 })
+  const abortReqErr = abortCtx.listeners.get('agent/request-error')[0]
+  await recordStep(abortCtx, { sessionId: 'sess-ab', turn: 1, step: 1 })
+  await runFallback(abortCtx, loopRequest({ sessionId: 'sess-ab' }), incomplete)
+  await recordStep(abortCtx, { sessionId: 'sess-ab', turn: 1, step: 2 })
+  const abR2 = await runFallback(abortCtx, loopRequest({ sessionId: 'sess-ab' }), incomplete)
+  const abAc = new AbortController()
+  const abStart = Date.now()
+  const abPromise = abortReqErr({
+    agent: { id: 'a', session: { id: 'sess-ab' } }, turn: 1, step: 2,
+    failure: abR2.out.find(c => c.type === 'finish').reason.failure, signal: abAc.signal,
+  }, async () => ({ kind: 'retry' }))
+  setTimeout(() => abAc.abort(), 15)
+  const abRes = await abPromise
+  check('agent/request-error aborts mid-wait promptly and returns undefined',
+    abRes === undefined && Date.now() - abStart < 1000)
+
+  // max-tokens carrying a partial tool call or <<<TURN_END>>> must NOT reset streak.
+  const ctxMtEdge = guardCtx({ fallbackMaxConsecutive: 2, fallbackSilentRetryDelayMs: 0 })
+  await recordStep(ctxMtEdge, { sessionId: 'sess-mt-tc', turn: 1, step: 1 })
+  await runFallback(ctxMtEdge, loopRequest({ sessionId: 'sess-mt-tc' }), incomplete) // streak 1
+  await recordStep(ctxMtEdge, { sessionId: 'sess-mt-tc', turn: 1, step: 2 })
+  await runFallback(ctxMtEdge, loopRequest({ sessionId: 'sess-mt-tc' }), [
+    ...realToolCall(0, 'partial-call'),
+    text(1, V3_TURN_END_MARKER),
+    { type: 'finish', reason: { kind: 'max-tokens' } },
+  ])
+  await recordStep(ctxMtEdge, { sessionId: 'sess-mt-tc', turn: 1, step: 3 })
+  const afterMtEdge = await runFallback(ctxMtEdge, loopRequest({ sessionId: 'sess-mt-tc' }), incomplete)
+  check('max-tokens with partial tool call / TURN_END marker does NOT reset streak',
+    afterMtEdge.error === undefined && afterMtEdge.out.find(c => c.type === 'finish')?.reason?.failure?.code === SILENT_RETRY_ERROR_CODE)
+
+  // Malformed tool-call block with missing/empty name does NOT count as progress or reset streak.
+  const ctxBadName = guardCtx({ fallbackMaxConsecutive: 2, fallbackSilentRetryDelayMs: 0 })
+  await recordStep(ctxBadName, { sessionId: 'sess-badname', turn: 1, step: 1 })
+  await runFallback(ctxBadName, loopRequest({ sessionId: 'sess-badname' }), incomplete) // streak 1
+  await recordStep(ctxBadName, { sessionId: 'sess-badname', turn: 1, step: 2 })
+  await runFallback(ctxBadName, loopRequest({ sessionId: 'sess-badname' }), [
+    { type: 'block-start', index: 0, blockType: 'tool-call' },
+    stop(),
+  ])
+  await recordStep(ctxBadName, { sessionId: 'sess-badname', turn: 1, step: 3 })
+  const afterBadName = await runFallback(ctxBadName, loopRequest({ sessionId: 'sess-badname' }), incomplete)
+  check('malformed tool-call block with missing name does NOT reset streak',
+    afterBadName.error === undefined && afterBadName.out.find(c => c.type === 'finish')?.reason?.failure?.code === SILENT_RETRY_ERROR_CODE)
+
+  // Mixed batch [turn_continue, real_tool] counts as genuine progress and resets streak.
+  const ctxMixed = guardCtx({ fallbackMaxConsecutive: 2, fallbackSilentRetryDelayMs: 0 })
+  await recordStep(ctxMixed, { sessionId: 'sess-mixed', turn: 1, step: 1 })
+  await runFallback(ctxMixed, loopRequest({ sessionId: 'sess-mixed' }), incomplete) // streak 1
+  await recordStep(ctxMixed, { sessionId: 'sess-mixed', turn: 1, step: 2 })
+  await runFallback(ctxMixed, loopRequest({ sessionId: 'sess-mixed' }), [
+    { type: 'block-start', index: 0, blockType: 'tool-call' },
+    { type: 'tool-call-delta', index: 0, id: 'tc-mix', name: RECOVERY_TOOL_NAME, argumentsDelta: '{}' },
+    { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'tc-mix', name: RECOVERY_TOOL_NAME, arguments: '{}' } },
+    ...realToolCall(1, 'biz-mix'),
+    stop(),
+  ])
+  await recordStep(ctxMixed, { sessionId: 'sess-mixed', turn: 1, step: 3 })
+  const afterMixed = await runFallback(ctxMixed, loopRequest({ sessionId: 'sess-mixed' }), incomplete)
+  check('mixed batch [turn_continue, real_tool] resets streak (fresh explicit turn_continue)',
+    afterMixed.error === undefined && afterMixed.out.filter(isSyntheticBlock).length === 1)
+
+  // Real gateway stream error mid-streak neither increments nor resets streak.
+  const ctxErrMid = guardCtx({ fallbackMaxConsecutive: 2, fallbackSilentRetryDelayMs: 0 })
+  await recordStep(ctxErrMid, { sessionId: 'sess-errmid', turn: 1, step: 1 })
+  await runFallback(ctxErrMid, loopRequest({ sessionId: 'sess-errmid' }), incomplete) // streak 1
+  await recordStep(ctxErrMid, { sessionId: 'sess-errmid', turn: 1, step: 2 })
+  await runFallback(ctxErrMid, loopRequest({ sessionId: 'sess-errmid' }), [
+    text(0, 'partial'), { type: 'finish', reason: { kind: 'error', failure: { code: 'TRANSPORT', message: 'reset' } } },
+  ])
+  await recordStep(ctxErrMid, { sessionId: 'sess-errmid', turn: 1, step: 3 })
+  const afterErrMid = await runFallback(ctxErrMid, loopRequest({ sessionId: 'sess-errmid' }), incomplete)
+  check('real gateway error mid-streak neither increments nor resets streak',
+    afterErrMid.error === undefined && afterErrMid.out.find(c => c.type === 'finish')?.reason?.failure?.code === SILENT_RETRY_ERROR_CODE)
+
+  // Concurrent sessions interleaving explicit injection and silent retry stay isolated.
+  const ctxConc = guardCtx({ fallbackMaxConsecutive: 3, fallbackSilentRetryDelayMs: 0 })
+  const concReqErr = ctxConc.listeners.get('agent/request-error')[0]
+  await recordStep(ctxConc, { sessionId: 'conc-a', turn: 1, step: 1 })
+  await recordStep(ctxConc, { sessionId: 'conc-b', turn: 1, step: 1 })
+  await runFallback(ctxConc, loopRequest({ sessionId: 'conc-a' }), incomplete) // A streak 1
+  const b1 = await runFallback(ctxConc, loopRequest({ sessionId: 'conc-b' }), incomplete) // B streak 1
+  await recordStep(ctxConc, { sessionId: 'conc-a', turn: 1, step: 2 })
+  const a2 = await runFallback(ctxConc, loopRequest({ sessionId: 'conc-a' }), incomplete) // A streak 2 (silent retry)
+  const bWrong = await concReqErr({
+    agent: { id: 'b', session: { id: 'conc-b' } }, turn: 1, step: 2,
+    failure: a2.out.find(c => c.type === 'finish').reason.failure, signal: new AbortController().signal,
+  }, async () => ({ kind: 'retry' }))
+  const aRight = await concReqErr({
+    agent: { id: 'a', session: { id: 'conc-a' } }, turn: 1, step: 2,
+    failure: a2.out.find(c => c.type === 'finish').reason.failure, signal: new AbortController().signal,
+  }, async () => undefined)
+  check('concurrent sessions do not cross-contaminate pendingSilentRetry tokens',
+    b1.out.filter(isSyntheticBlock).length === 1 && bWrong === undefined && aRight?.kind === 'retry')
+
+  // Negative/float/NaN silentRetryDelayMs falls back safely to DEFAULT_SILENT_RETRY_DELAY_MS.
+  for (const badDelay of [-10, 12.5, Number.NaN, '100']) {
+    const stateBad = createGuardState()
+    recordLoopStep(stateBad, 'sess-delay', { turn: 1, step: 1 })
+    const badShard = stateBad.fallbackSessions.get('sess-delay')
+    badShard.streak = 1
+    await drain(wrapStreamForFallback((async function* () { yield stop() })(), {
+      state: stateBad, log: () => {}, isLoopRequest: true, sessionId: 'sess-delay',
+      signal: undefined, declaredTools: [RECOVERY_TOOL_NAME], maxConsecutive: 3,
+      silentRetryDelayMs: badDelay,
+    }))
+    check(`invalid silentRetryDelayMs (${String(badDelay)}) falls back to default ${DEFAULT_SILENT_RETRY_DELAY_MS}ms`,
+      badShard.pendingSilentRetry?.delayMs === DEFAULT_SILENT_RETRY_DELAY_MS)
+  }
 }
 
 // midPointExit exits 1 with the failure list when anything above failed;

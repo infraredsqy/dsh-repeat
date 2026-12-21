@@ -24,7 +24,7 @@ export const Config = z.object({
     'user_terminal_read', 'ask_user_question',
     // The dedicated recovery tool: its repeat IS the protocol at work; a
     // cached answer must never stand in for the fixed result text.
-    'turn_continue',
+    'turn_continue', 'turn_end',
   ]),
   /** Wildcard tool-name patterns that get an on-disk fingerprint appended. */
   fingerprintTools: z.array(z.string()).default([

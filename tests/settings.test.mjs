@@ -3,14 +3,14 @@
  * v3.5.0 — settings page & hot switches: offline invariant suite.
  *
  * Pins (node spec 设置页与开关 / 生效与验证):
- *   1. the settings projection picks EXACTLY the 8 exposed switches plus the
+ *   1. the settings projection picks EXACTLY the 9 exposed switches plus the
  *      envLockDisable diagnostic — nothing else becomes a form field;
  *   2. env precedence stays boot-time: DGS_DISABLE=1 disables apply() for
  *      the whole process (zero listeners/tools);
  *   3. switching a switch OFF in the same process applies to the NEXT
- *      request/turn: fallback continue stops injecting, the per-turn budget
- *      reads live, and replayExclude/replayMode/replayAfter/receiptCheck take
- *      effect without a remount;
+ *      request/turn: fallback continue stops injecting, the consecutive cap
+ *      and silent retry delay read live, and replayExclude/replayMode/
+ *      replayAfter/receiptCheck take effect without a remount;
  *   4. the client bundle registers the dsh-gateway-stabilizer settings.section in
  *     the minimal loader stub and drives the config-form read/write interface
  *     end-to-end (snapshot → derive → user action → form.set);

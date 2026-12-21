@@ -27,20 +27,27 @@
  * resumed by this plugin; each retry opens a NEW stream, so only a
  * finally-incomplete attempt is ever judged).
  *
- * Budget (docs spec: 预算、错误终止与审计) — only plugin injections count,
- * per turn, reset by the next turn; ordinary business tool calls neither add
- * nor reset. After `maxPerTurn` (default 3) injections in one turn, the next
- * incomplete step no longer injects: the wrapper throws, which surfaces
- * through DSH's own error path (`agent/error` + `turn/end` reason error) —
- * operator-visible, model untouched, no fourth prompt, no failure narrative.
+ * Budget (v4.1.0 consecutive streak, independent of DSH llm-retry) — only
+ * consecutive incomplete steps count; there is no per-turn or per-session
+ * total cap. The 1st incomplete step in a streak ALWAYS injects the single
+ * visible `turn_continue` call (`streak = 1`); the 2nd..N consecutive
+ * incomplete steps hold only the terminal `finish` chunk and rewrite it to
+ * `SILENT_RETRY_ERROR_CODE` (`DGS_INCOMPLETE_RETRY`) so `agent/request-error`
+ * performs an independent same-step silent resend after `silentRetryDelayMs`.
+ * Any genuine progress (real business tool call, `turn_end`, or valid closing
+ * marker) or turn boundary immediately resets `streak = 0`; hallucinated direct
+ * `turn_continue` calls and `max-tokens`/error/abort passthroughs never reset
+ * it. Once `streak >= maxConsecutive` (default 5), the next incomplete step
+ * throws `FallbackBudgetExhaustedError` without emitting `finish: error` (so
+ * DSH `llm-retry` `always` mode cannot loop forever).
  *
- * State (v3.4.0) — per-session shards in ONE bounded table (`fallbackSessions`
- * in guard-state): each shard holds the latest step position, the current
- * turn's injection count, the current turn's judged-step set, and its LRU
- * touch order (Map insertion order). Priority 1, turn boundary: entering a new
- * turn drops that session's old-turn injection count and judged steps
- * IMMEDIATELY — old-turn state is never kept or counted again. Priority 2,
- * capacity: the table is capped at MAX_FALLBACK_SESSIONS; eviction runs ONLY
+ * State — per-session shards in ONE bounded table (`fallbackSessions` in
+ * guard-state): each shard holds the latest step position, consecutive streak,
+ * silent-retry count, pending silent-retry token, turn injection count,
+ * judged-step set, pending shape map, and LRU touch order (Map insertion
+ * order). Priority 1, turn boundary: entering a new turn drops that session's
+ * old-turn counters, streak, pending token, and judged steps IMMEDIATELY.
+ * Priority 2, capacity: capped at MAX_FALLBACK_SESSIONS; eviction runs ONLY
  * before a new session registration, least-recently-touched first, one shard
  * at a time, and never touches the session of the request being processed.
  * No TTL sweep, no timer, no whole-table clear; a turn reset or an eviction
@@ -432,7 +439,9 @@ export function synthesizeRecoveryCall({ blockIndex, callId }) {
  *   signal         — the request's AbortSignal; aborted ⇒ never inject.
  *   declaredTools  — tool names declared in THIS request (the recovery tool
  *                    must be one of them before any injection).
- *   maxPerTurn     — injection budget per turn (default 3).
+ *   maxConsecutive      — max consecutive incomplete steps per streak (default 5).
+ *   silentRetryDelayMs  — abortable delay before each silent retry (default 500).
+ *   canSilentRetry      — false degrades 2nd+ retries to explicit injection.
  *   log            — the guard's operator logger (never model-facing).
  *   state          — guard state holding the fallbackSessions shard table
  *                    (written by the pre-step seam via recordLoopStep).
@@ -556,11 +565,11 @@ export async function* wrapStreamForFallback(inner, env) {
     yield chunk
   }
   const hasAnyToolCall = toolCallIndexes.size > 0
-  // Any tool call other than turn_continue counts as clearing the recovery
-  // hurdle (turn_end IS a valid close and resets the streak).
+  // Any real tool call with a non-empty name other than turn_continue counts as
+  // clearing the recovery hurdle (turn_end IS a valid close and resets streak).
   const hasProgressToolCall = [...toolCallIndexes].some((idx) => {
     const toolName = toolCallNamesByIndex.get(idx)
-    return toolName !== RECOVERY_TOOL_NAME
+    return typeof toolName === 'string' && toolName.length > 0 && toolName !== RECOVERY_TOOL_NAME
   })
   // Decide the terminal action inside try/catch (fails soft except budget
   // exhaustion), then yield chunks outside so consumer errors propagate cleanly.
@@ -570,7 +579,7 @@ export async function* wrapStreamForFallback(inner, env) {
     if (typeof env.isEngaged === 'function' && !env.isEngaged()) return // switched off mid-stream
     if (env.signal?.aborted === true) return // user cancel/abort: never injected or retried
     const finishKind = finishChunk?.reason?.kind
-    if (finishKind === 'error' || finishKind === 'aborted') return // DSH retry/abort path
+    if (finishKind === 'error' || finishKind === 'aborted' || finishKind === 'max-tokens') return // DSH retry/abort/truncation path
     const hasVisibleText = hasAnyVisibleText(textByIndex)
     const endMarker = hasClosingTurnEndMarker(textByIndex)
     const verdict = judgeStepClosure({

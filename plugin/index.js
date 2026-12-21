@@ -1410,7 +1410,10 @@ export function apply(ctx, config) {
       const shard = sid !== null ? state.fallbackSessions.get(sid) : undefined
       const token = shard?.pendingSilentRetry
       if (token === null || token === undefined || token.turn !== turn || token.step !== step) {
-        return next()
+        // NEVER delegate our synthetic error code to next(): llm-retry `always`
+        // mode would retry it forever with exponential backoff.
+        log('warn', `fallback: silent retry dropped — missing or stale pending token (turn=${turn} step=${step})`)
+        return undefined
       }
       shard.pendingSilentRetry = null
       if (signal?.aborted === true || !liveFallbackEngaged()) return undefined
@@ -1418,7 +1421,7 @@ export function apply(ctx, config) {
       if (!waited || signal?.aborted === true || !liveFallbackEngaged()) return undefined
       log('info', `fallback: silent retry dispatched (turn=${turn} step=${step} streak=${token.streak} retry=#${token.silentRetry})`)
       return { kind: 'retry' }
-    })
+    }, { prepend: true })
   } catch (error) {
     fallbackRequestErrorReady = false
     log('warn', `fallback: agent/request-error listener install suppressed (${error instanceof Error ? error.message : String(error)}) — silent retries degraded to explicit injection`)

@@ -359,7 +359,7 @@ section('Audit: streams, turn-end isolation, volatile guards')
     isEngaged: () => engaged,
     sessionId: 's-fb',
     declaredTools: [guard.RECOVERY_TOOL_NAME],
-    maxPerTurn: 3,
+    maxConsecutive: 3,
   }))
   check('wrapStreamForFallback skips injection when disengaged mid-stream',
     fbRun.error === undefined && fbRun.out.every((c) => c.type !== 'tool-call-delta'))
@@ -377,7 +377,7 @@ section('Audit: streams, turn-end isolation, volatile guards')
     isEngaged: () => engaged,
     sessionId: 's-fb2',
     declaredTools: [guard.RECOVERY_TOOL_NAME],
-    maxPerTurn: 3,
+    maxConsecutive: 3,
   }))
   check('wrapStreamForFallback ignores prose-only marker and triggers recovery',
     fbProse.error === undefined && fbProse.out.some((c) => c.type === 'tool-call-delta' && c.name === guard.RECOVERY_TOOL_NAME))

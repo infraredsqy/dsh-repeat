@@ -144,7 +144,7 @@ function sessionFacts(result) {
 /** guard 操作者日志（logger-less 宿主的文件兜底，JSONL）事实。 */
 function operatorLogFacts(result) {
   const file = result.guardLog?.copied;
-  const facts = { present: Boolean(result.guardLog?.present), path: file ?? null, lines: 0, fallbackInjected: 0, budgetExhausted: 0, injectedCallIds: [], injectedOrdinals: [], injectedReasons: [], other: [] };
+  const facts = { present: Boolean(result.guardLog?.present), path: file ?? null, lines: 0, fallbackInjected: 0, silentRetryQueued: 0, budgetExhausted: 0, injectedCallIds: [], injectedOrdinals: [], injectedReasons: [], other: [] };
   if (!file || !fs.existsSync(file)) return facts;
   for (const line of fs.readFileSync(file, 'utf8').split(/\r?\n/)) {
     if (line.trim().length === 0) continue;
@@ -155,9 +155,11 @@ function operatorLogFacts(result) {
       facts.fallbackInjected += 1;
       const match = message.match(/dgs-continue-[\w-]+/);
       if (match) facts.injectedCallIds.push(match[0]);
-      const ordMatch = message.match(/\((\d+\/\d+) this turn/);
+      const ordMatch = message.match(/\(streak (\d+\/\d+)\b/);
       facts.injectedOrdinals.push(ordMatch ? ordMatch[1] : null);
       facts.injectedReasons.push(message.slice(0, 200));
+    } else if (message.includes('fallback: silent retry queued')) {
+      facts.silentRetryQueued += 1;
     } else if (message.includes('fallback budget exhausted')) {
       facts.budgetExhausted += 1;
     } else {

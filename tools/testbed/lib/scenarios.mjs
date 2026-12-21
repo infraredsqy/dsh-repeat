@@ -288,12 +288,12 @@ const SCENARIOS = {
       {
         id: 'operator-recovery-chain',
         scope: 'operator',
-        expect: '续走后回合 completed 收场、答复为下一次请求的健康收尾文本；NDJSON 恰一次 turn_continue tool_call/tool_result；guard 日志恰 1 条注入行（1/3）',
+        expect: '续走后回合 completed 收场、答复为下一次请求的健康收尾文本；NDJSON 恰一次 turn_continue tool_call/tool_result；guard 日志恰 1 条注入行（1/5）',
         check: (ev) => {
           const recoveryCalls = (ev.operator.events.toolCallEvents ?? []).filter((t) => t.tool === RECOVERY_TOOL);
           const recoveryResults = (ev.operator.events.toolResultEvents ?? []).filter((t) => t.tool === RECOVERY_TOOL || String(t.callId ?? '').startsWith(RECOVERY_CALL_PREFIX));
           const g = ev.operator.guardLog ?? {};
-          const ordinalOk = guardOrdinalCheck(g, ['1/3']);
+          const ordinalOk = guardOrdinalCheck(g, ['1/5']);
           return {
             pass: ev.operator.exitCode === 0 && ev.operator.completed === true && ev.operator.events.finalTextChars > 0
               && recoveryCalls.length === 1 && recoveryResults.length === 1
@@ -560,10 +560,10 @@ const SCENARIOS = {
       {
         id: 'operator-recovery-chain',
         scope: 'operator',
-        expect: 'guard 操作者日志恰 1 条注入行（1/3）；headless completed、零 stderr 错误',
+        expect: 'guard 操作者日志恰 1 条注入行（1/5）；headless completed、零 stderr 错误',
         check: (ev) => {
           const g = ev.operator.guardLog ?? {};
-          const ordinalOk = guardOrdinalCheck(g, ['1/3']);
+          const ordinalOk = guardOrdinalCheck(g, ['1/5']);
           return {
             pass: ev.operator.exitCode === 0 && ev.operator.completed === true
               && g.present === true && g.fallbackInjected === 1 && g.budgetExhausted === 0 && ordinalOk
@@ -955,9 +955,9 @@ const SCENARIOS = {
   },
 
   'continue-budget-exhausted': {
-    description: '场景 9 · 续走预算耗尽：连续残缺收口在第 3 次 fallback 后错误终止（无第 4 次注入）',
-    trigger: "fake-gateway --fault drop-turn-end-every：每个含 <<<TURN_END>>> 的收尾响应都丢标记帧——每一步收口都残缺，逼迫回合计数走到上限",
-    dshVisibility: '第 4 个残缺步不再注入：回合以 DSH 错误收场（操作者可见），模型收不到第 4 次提示',
+    description: '场景 9 · 续走预算耗尽：连续残缺收口在第 5 次（1 显式 + 4 隐式重发）后错误终止',
+    trigger: "fake-gateway --fault drop-turn-end-every：每个含 <<<TURN_END>>> 的收尾响应都丢标记帧——连续每一步收口都残缺，逼迫连续计数走到上限",
+    dshVisibility: '第 1 次注入 turn_continue，第 2-5 次原样隐式重发，第 6 个残缺步回合以 DSH 错误收场（操作者可见），模型只看到 1 次续走提示',
     arms: ['enabled'],
     gateway: { fault: 'drop-turn-end-every' },
     modelArgs: [],
@@ -966,7 +966,7 @@ const SCENARIOS = {
       {
         id: 'gw-marker-dropped-every-final',
         scope: 'model-visible',
-        expect: '恰 5 次 agent 请求：序数 1 工具调用透传；序数 2-5 每个收尾响应的原始 SSE 都含标记而交付都不含（每步残缺）',
+        expect: '恰 7 次 agent 请求：序数 1 工具调用透传；序数 2-7 每个收尾响应的原始 SSE 都含标记而交付都不含（连续残缺）',
         check: (ev) => {
           const rs = ev.gateway?.agentResponses ?? [];
           const finals = rs.slice(1);
@@ -976,40 +976,40 @@ const SCENARIOS = {
             finals: finals.map((r) => ({ rawHasMarker: r.rawInfo.content.includes(V3_MARKER), outHasMarker: r.outInfo.content.includes(V3_MARKER), applied: r.entry.applied })),
           };
           return {
-            pass: rs.length === 5 && rs[0]?.outInfo.hasToolCalls === true
-              && finals.length === 4
+            pass: rs.length === 7 && rs[0]?.outInfo.hasToolCalls === true
+              && finals.length === 6
               && finals.every((r) => r.rawInfo.content.includes(V3_MARKER) && !r.outInfo.content.includes(V3_MARKER)),
             observed,
           };
         },
       },
       {
-        id: 'session-exactly-three-injections',
+        id: 'session-single-explicit-injection',
         scope: 'session',
-        expect: '会话恰 3 次恢复调用（dgs-continue- 前缀、序号 -1/-2/-3）+ 1 次业务 read；4 个结果全部非空；无第 4 次恢复调用',
+        expect: '会话恰 1 次显式恢复调用（dgs-continue- 前缀、序号 -1）+ 1 次业务 read；2 个结果全部非空；无第 2 次 turn_continue',
         check: (ev) => {
           const ids = ev.session.recoveryCallIds ?? [];
           return {
-            pass: ev.session.toolCallCount === 4
-              && (ev.session.callsByName?.turn_continue ?? 0) === 3
+            pass: ev.session.toolCallCount === 2
+              && (ev.session.callsByName?.turn_continue ?? 0) === 1
               && (ev.session.callsByName?.read ?? 0) === 1
-              && ids.length === 3 && ids.every((id) => id.startsWith(RECOVERY_CALL_PREFIX))
-              && /-1$/.test(ids[0] ?? '') && /-2$/.test(ids[1] ?? '') && /-3$/.test(ids[2] ?? '')
-              && ev.session.nonEmptyResults === 4,
+              && ids.length === 1 && ids[0]?.startsWith(RECOVERY_CALL_PREFIX)
+              && /-1$/.test(ids[0] ?? '')
+              && ev.session.nonEmptyResults === 2,
             observed: { toolCallCount: ev.session.toolCallCount, callsByName: ev.session.callsByName, recoveryCallIds: ids, nonEmptyResults: ev.session.nonEmptyResults },
           };
         },
       },
       {
-        id: 'operator-error-terminal-no-fourth',
+        id: 'operator-error-terminal-single-injection',
         scope: 'operator',
-        expect: '预算耗尽后回合以非超时错误收场（exit 非 0、timedOut=false、final reason=error），NDJSON 恰 3 次 turn_continue tool_call（无第 4 次）',
+        expect: '预算耗尽后回合以非超时错误收场（exit 非 0、timedOut=false、final reason=error），NDJSON 恰 1 次 turn_continue tool_call',
         check: (ev) => {
           const recoveryEvents = (ev.operator.events.toolCallEvents ?? []).filter((t) => t.tool === RECOVERY_TOOL);
           return {
             pass: Number.isInteger(ev.operator.exitCode) && ev.operator.exitCode !== 0 && ev.operator.timedOut === false
               && ev.operator.finalReason === 'error'
-              && recoveryEvents.length === 3,
+              && recoveryEvents.length === 1,
             observed: { exitCode: ev.operator.exitCode, timedOut: ev.operator.timedOut, finalReason: ev.operator.finalReason, turnEndReason: ev.operator.events.turnEndReason, recoveryToolCallEvents: recoveryEvents.length, stderrTail: ev.operator.stderrTail },
           };
         },
@@ -1017,22 +1017,22 @@ const SCENARIOS = {
       {
         id: 'operator-log-budget-audit',
         scope: 'operator',
-        expect: 'guard 操作者日志审计：恰 3 条注入行（序号 1/3、2/3、3/3）+ 1 条预算耗尽告警',
+        expect: 'guard 操作者日志审计：恰 1 条注入行（序号 1/5）+ 4 条隐式重发行 + 1 条预算耗尽告警',
         check: (ev) => {
           const g = ev.operator.guardLog ?? {};
           const ids = g.injectedCallIds ?? [];
-          const ordinalsOk = guardOrdinalCheck(g, ['1/3', '2/3', '3/3']);
-          const idsOk = ids.length === 3 && ids.every((id) => id.startsWith(RECOVERY_CALL_PREFIX))
-            && /-1$/.test(ids[0] ?? '') && /-2$/.test(ids[1] ?? '') && /-3$/.test(ids[2] ?? '');
-          const observed = { present: g.present, lines: g.lines, fallbackInjected: g.fallbackInjected, injectedCallIds: ids, injectedOrdinals: g.injectedOrdinals ?? [], budgetExhausted: g.budgetExhausted };
-          return { pass: g.present === true && g.fallbackInjected === 3 && g.budgetExhausted === 1 && ordinalsOk && idsOk, observed };
+          const ordinalsOk = guardOrdinalCheck(g, ['1/5']);
+          const idsOk = ids.length === 1 && ids[0]?.startsWith(RECOVERY_CALL_PREFIX)
+            && /-1$/.test(ids[0] ?? '');
+          const observed = { present: g.present, lines: g.lines, fallbackInjected: g.fallbackInjected, silentRetryQueued: g.silentRetryQueued, injectedCallIds: ids, injectedOrdinals: g.injectedOrdinals ?? [], budgetExhausted: g.budgetExhausted };
+          return { pass: g.present === true && g.fallbackInjected === 1 && g.silentRetryQueued === 4 && g.budgetExhausted === 1 && ordinalsOk && idsOk, observed };
         },
       },
     ],
   },
 
   'duplicate-calls-not-counted': {
-    description: '场景 10 · 重复业务调用不计数：重复调用记录后一次续走注入按 1/3 计数，随后健康收口不再触发',
+    description: '场景 10 · 重复业务调用不计数：重复调用记录后一次续走注入按 1/5 计数，随后健康收口不再触发',
     trigger: "fake-gateway --fault-seq 'duplicate-tool-call,drop-turn-end,none'：序数 1 把业务调用复制为 2 份；序数 2 丢完成标记（残缺收口→恰一次注入）；序数 3 透传完整收尾",
     dshVisibility: '会话记录两份重复业务调用（第 2 份由插件去重回放而非重复执行）；恢复调用的 call-id 序号证明业务调用未计入 fallback 预算',
     arms: ['enabled'],
@@ -1086,11 +1086,11 @@ const SCENARIOS = {
       {
         id: 'operator-completed-single-recovery',
         scope: 'operator',
-        expect: '回合 completed 收场、NDJSON 恰 1 次 turn_continue 事件；guard 日志恰 1 条注入行（1/3）、零预算告警',
+        expect: '回合 completed 收场、NDJSON 恰 1 次 turn_continue 事件；guard 日志恰 1 条注入行（1/5）、零预算告警',
         check: (ev) => {
           const recoveryEvents = (ev.operator.events.toolCallEvents ?? []).filter((t) => t.tool === RECOVERY_TOOL);
           const g = ev.operator.guardLog ?? {};
-          const ordinalOk = guardOrdinalCheck(g, ['1/3']);
+          const ordinalOk = guardOrdinalCheck(g, ['1/5']);
           return {
             pass: ev.operator.exitCode === 0 && ev.operator.completed === true && recoveryEvents.length === 1
               && g.present === true && g.fallbackInjected === 1 && g.budgetExhausted === 0 && ordinalOk,
