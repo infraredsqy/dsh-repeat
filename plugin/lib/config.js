@@ -45,80 +45,8 @@ export const Config = z.object({
   reanchorAfter: z.number().default(4),
   /** Maximum chars of canonical arguments echoed in notices. */
   argumentsPreviewChars: z.number().default(300),
-  /**
-   * Destructive near-duplicate guard mode:
-   * 'annotate' (default) lets the call run but stamps a warning into the result;
-   * 'deny' refuses a near-duplicate destructive command inside the window;
-   * 'off' disables the guard.
-   */
-  destructiveGuard: z.string().default('annotate'),
-  /** Regex-source strings classifying a shell command as destructive. */
-  destructivePatterns: z.array(z.string()).default([
-    '\\brm\\s+(-[a-zA-Z]+\\s+)*-[a-zA-Z]*[rR]',
-    '\\bmv\\s+[^|;&]*(/dev/|\\s/)\\s*$',
-    '\\bgit\\s+push\\s+.*--force',
-    '\\bgit\\s+reset\\s+--hard',
-    '\\bdd\\s+if=',
-    '\\bmkfs',
-    '\\bchmod\\s+-R\\s+777\\s+/',
-    '\\bshred\\s',
-    '\\b(diskutil|format)\\s+',
-    '\\bDROP\\s+(TABLE|DATABASE|SCHEMA)\\b',
-    '\\bTRUNCATE\\s+TABLE\\b',
-    '\\b(shutdown|reboot|halt|poweroff)\\b',
-  ]),
-  /** Dice-coefficient token-bigram similarity threshold for the guard. */
-  destructiveSimilarity: z.number().default(0.82),
-  /** Window (ms) in which a previous destructive command is considered recent. */
-  destructiveWindowMs: z.number().default(300000),
   /** Per-agent ledger entries retained (LRU eviction beyond this). */
   ledgerSize: z.number().default(256),
-  /**
-   * P2-A — answered-card variant replay. When a card was ANSWERED and the
-   * model re-issues a near-identical card (the lost-answer loop: the user's
-   * answer never reached the model), 'replay' serves the user's actual answer
-   * from the ledger without re-prompting; 'annotate' lets the card issue but
-   * stamps a warning into its result; 'off' disables the guard entirely.
-   */
-  cardAnswerReplay: z.string().default('replay'),
-  /** Window (ms) in which an answered card stays eligible for P2-A replay. */
-  cardAnswerWindowMs: z.number().default(600000),
-  /**
-   * Dice-coefficient character-bigram similarity over normalized card intent
-   * text. Same-intent variant pairs score 0.440–0.724, different-intent pairs
-   * 0.069–0.146. Minimum 0.3, maximum 1.
-   */
-  cardAnswerSimilarity: z.number().default(0.35),
-  /**
-   * P2-A (v1.3.0) — option-label mapping for the answered-replay gate. A
-   * jitter re-ask can rewrite the option labels along with the question
-   * (the 2026-12-01 night dual-card shape). 'fuzzy' (default) maps each
-   * label the user actually chose onto the new card's options by
-   * character-bigram similarity — exact matches are used verbatim, anything
-   * else must be a UNIQUE clear best match (runner-up behind the ambiguity
-   * margin, at or above cardLabelMapSimilarity) — and the replayed answer's
-   * selected labels are rewritten to the new card's real options; a choice
-   * that cannot be mapped (or is ambiguous) does NOT replay. 'off' restores
-   * the v1.2.0 exact gate: every chosen label must exist verbatim among the
-   * new options.
-   */
-  cardLabelMapping: z.string().default('fuzzy'),
-  /**
-   * Minimum character-bigram similarity for a fuzzy label mapping. Minimum
-   * 0.05, maximum 1.
-   */
-  cardLabelMapSimilarity: z.number().default(0.2),
-  /**
-   * P2-A' — stale-write hint. A FAILED fingerprint-tool call (e.g. an edit
-   * reporting old_string-not-found) on a file this agent recently WROTE is
-   * the lost-write loop signature: the earlier write's result probably never
-   * reached the model, so its mental model of the file is stale. The ledger
-   * already holds that record — 'annotate' surfaces it on the error result;
-   * 'off' disables the hint.
-   */
-  staleWriteHint: z.string().default('annotate'),
-  /** Window (ms) in which a prior write counts for the stale-write hint. */
-  staleWriteWindowMs: z.number().default(600000),
   /**
    * Feature B (v2.0.0) — read-class windowed replay total switch.
    * 'replay' (default) serves a cached outcome to a same-signature call on a

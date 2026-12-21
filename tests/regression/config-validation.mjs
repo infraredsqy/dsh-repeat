@@ -1,4 +1,4 @@
-// Tier D — fail-loud config validation (base + P2-A additions).
+// Tier D — fail-loud config validation.
 import { guard, check, section, stubCtx } from './harness.mjs'
 
 const throwsMatching = (cfg, pattern) => {
@@ -11,19 +11,6 @@ const throwsMatching = (cfg, pattern) => {
 }
 
 // ---------------------------------------------------------------------------
-// Tier D additions — P2-A fail-loud validation
-// ---------------------------------------------------------------------------
-
-check('cardAnswerReplay bogus throws', throwsMatching({ cardAnswerReplay: 'maybe' }, /invalid cardAnswerReplay/))
-check('cardAnswerSimilarity below 0.3 throws', throwsMatching({ cardAnswerSimilarity: 0.2 }, /invalid cardAnswerSimilarity/))
-check('cardAnswerWindowMs < 1000 throws', throwsMatching({ cardAnswerWindowMs: 500 }, /invalid cardAnswerWindowMs/))
-check('staleWriteHint bogus throws', throwsMatching({ staleWriteHint: 'deny' }, /invalid staleWriteHint/))
-check('staleWriteWindowMs < 1000 throws', throwsMatching({ staleWriteWindowMs: 500 }, /invalid staleWriteWindowMs/))
-check('cardLabelMapping bogus throws', throwsMatching({ cardLabelMapping: 'exact' }, /invalid cardLabelMapping/))
-check('cardLabelMapSimilarity below 0.05 throws', throwsMatching({ cardLabelMapSimilarity: 0.04 }, /invalid cardLabelMapSimilarity/))
-check('cardLabelMapSimilarity above 1 throws', throwsMatching({ cardLabelMapSimilarity: 1.5 }, /invalid cardLabelMapSimilarity/))
-
-// ---------------------------------------------------------------------------
 // Tier D — fail-loud validation
 // ---------------------------------------------------------------------------
 
@@ -32,8 +19,6 @@ section('Tier D: config validation fails loud')
 check('replayAfter < 2 throws', throwsMatching({ replayAfter: 1 }, /invalid replayAfter/))
 check('replayMode bogus throws', throwsMatching({ replayMode: 'sometimes' }, /invalid replayMode/))
 check('reanchorAfter < 3 throws', throwsMatching({ reanchorAfter: 2 }, /invalid reanchorAfter/))
-check('destructiveGuard bogus throws', throwsMatching({ destructiveGuard: 'maybe' }, /invalid destructiveGuard/))
-check('destructiveWindowMs < 1 throws', throwsMatching({ destructiveWindowMs: 0 }, /invalid destructiveWindowMs/))
 
 section('Tier D: v2.0.0 fail-loud validation')
 

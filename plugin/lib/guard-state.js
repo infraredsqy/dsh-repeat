@@ -7,8 +7,6 @@ export function createGuardState() {
     ledgers: new WeakMap(),
     /** Agent -> pending card { tool, key, callId, atIso } while a card awaits the user. */
     pendingCards: new WeakMap(),
-    /** Agent -> [{ at, norm, callId }] recent destructive dispatches. */
-    destructive: new WeakMap(),
     /** ToolExecution objects whose outcome was served from the ledger. */
     replayed: new WeakSet(),
     /** Feature F — ToolExecution objects folded via the side-effect window. */
@@ -23,19 +21,9 @@ export function createGuardState() {
     dispatched: new WeakSet(),
     /** Agent -> monotonic state.order of the latest user interjection seen at pre-step. */
     interjectionOrder: new WeakMap(),
-    /** exec -> prior destructive dispatch, for the post-execute annotation stamp. */
-    annotateDestructive: new WeakMap(),
     /** Global recent-activity ring for diagnostics (not model-facing). */
     activity: [],
-    /** P2-A — dispatch outcomes served from an answered card's ledger entry. */
-    answeredReplayed: new WeakSet(),
-    /** P2-A — exec -> matched answered entry, for the post-execute stamp. */
-    answerReplayInfo: new WeakMap(),
-    /** P2-A — exec -> matched answered entry, annotate-mode post-execute stamp. */
-    annotateAnswered: new WeakMap(),
-    /** P2-A — Agent -> [order] fresh-dispatch sequence numbers (intervening gate). */
-    dispatchTimes: new WeakMap(),
-    /** P2-A — global monotonic event counter backing the sequence numbers. */
+    /** Global monotonic event counter ordering settlements and user interjections. */
     order: 0,
     /**
      * Feature B — Agent -> ms timestamp of the latest user interjection seen
@@ -80,7 +68,7 @@ export function createGuardState() {
   }
 }
 
-/** Tools considered shell-executors for the destructive guard. */
+/** Tools considered shell-executors (excluded from read-class window replay). */
 export const SHELL_TOOLS = new Set(['bash', 'pwsh'])
 
 export function matchAny(patterns, value) {

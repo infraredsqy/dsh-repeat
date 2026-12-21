@@ -8,7 +8,7 @@ import { guard, check, section, stubCtx, MiniPipeline, agent, makeTools, Promise
 // Tier C — plugin integration on the mini-pipeline
 // ---------------------------------------------------------------------------
 
-section('Tier C: replay, freshness, fingerprint, cards, destructive guard, re-anchor')
+section('Tier C: replay, freshness, fingerprint, pending cards, re-anchor')
 
 // C1 — replay: 2nd identical call is served from the ledger, body not re-run.
 {
@@ -164,39 +164,6 @@ section('Tier C: replay, freshness, fingerprint, cards, destructive guard, re-an
   const third = await thirdRun
   check('third call result delivered', third.isError === false && JSON.stringify(third.content).includes('red'))
   rmSync(tmp, { recursive: true, force: true })
-}
-
-// C7 — destructive near-duplicate: annotate mode stamps, deny mode refuses.
-{
-  section('C7: destructive near-duplicate guard')
-  {
-    const tmp = mkdtempSync(join(tmpdir(), 'dgs-c7a-'))
-    const ctx = stubCtx(tmp)
-    guard.apply(ctx, { destructiveGuard: 'annotate' })
-    const pipe = new MiniPipeline(ctx, makeTools(tmp))
-    await pipe.run({ callId: 'i1', name: 'bash', arguments: { command: 'rm -rf /tmp/build-x' }, agent })
-    const r2 = await pipe.run({ callId: 'i2', name: 'bash', arguments: { command: 'rm  -rf   /tmp/build-x' }, agent })
-    check('annotate mode lets the near-duplicate run',
-      pipe.bodyCount('bash') === 2 && r2.isError === false)
-    check('annotate mode stamps the warning into the result',
-      r2.content.some(block => block.type === 'text' && block.text.startsWith('[destructive-near-duplicate]')))
-    const r3 = await pipe.run({ callId: 'i3', name: 'bash', arguments: { command: 'grep -n needle file.txt' }, agent })
-    check('unrelated command is not annotated',
-      !JSON.stringify(r3.content).includes('destructive-near-duplicate'))
-    rmSync(tmp, { recursive: true, force: true })
-  }
-  {
-    const tmp = mkdtempSync(join(tmpdir(), 'dgs-c7b-'))
-    const ctx = stubCtx(tmp)
-    guard.apply(ctx, { destructiveGuard: 'deny' })
-    const pipe = new MiniPipeline(ctx, makeTools(tmp))
-    await pipe.run({ callId: 'j1', name: 'bash', arguments: { command: 'git reset --hard HEAD~1' }, agent })
-    const r2 = await pipe.run({ callId: 'j2', name: 'bash', arguments: { command: 'git  reset --hard HEAD~1' }, agent })
-    check('deny mode refuses the near-duplicate destructive command',
-      r2.isError === true && r2.error?.info?.code === 'DESTRUCTIVE_NEAR_DUPLICATE'
-        && pipe.bodyCount('bash') === 1)
-    rmSync(tmp, { recursive: true, force: true })
-  }
 }
 
 // C8 — re-anchor escalation is operator-side only (clean view): the replay

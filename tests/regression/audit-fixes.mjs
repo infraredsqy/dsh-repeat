@@ -406,24 +406,6 @@ section('Audit: streams, turn-end isolation, volatile guards')
   await ctxVol.emit('dispose')
 }
 
-section('Audit: card-similarity edge cases')
-{
-  // card-similarity: id-less multi-question pairing + sibling preservation + rewritten id.
-  const mapped = guard.mapAnsweredCard(
-    { questions: [{ question: 'Q1', options: [{ label: 'Alpha' }] }, { question: 'Q2', options: [{ label: 'Beta' }] }] },
-    { answers: [{ selected: ['Alpha'] }, { selected: ['Beta'] }], note: 'keep-me' },
-    { questions: [{ id: 'n1', question: 'Q1', options: [{ label: 'Alpha!' }] }, { id: 'n2', question: 'Q2', options: [{ label: 'Beta!' }] }] },
-    { minSimilarity: 0.2 },
-  )
-  check('mapAnsweredCard pairs id-less questions positionally and adopts target ids',
-    mapped !== undefined
-      && mapped.value.answers[0].id === 'n1'
-      && mapped.value.answers[1].id === 'n2'
-      && mapped.value.answers[1].selected[0] === 'Beta!')
-  const parsedCard = guard.parseAnsweredCard({ value: { answers: [{ id: 'q', selected: ['A'] }], meta: 42 }, content: [] })
-  check('parseAnsweredCard preserves sibling fields on canonical value', parsedCard?.value?.meta === 42)
-}
-
 section('Audit: in-flight final outcome, legacy config warn, retry watchdog')
 {
   // When tools/post-execute blocks the leader of a concurrent duplicate batch,

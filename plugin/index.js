@@ -1,8 +1,7 @@
 /**
  * dsh-gateway-stabilizer — per-agent gateway stabilizer with same-signature replay,
- * mutation fingerprints, user-card idempotency, answered-card variant replay,
- * destructive-command near-duplicate annotation, and an escalated re-anchor
- * notice.
+ * mutation fingerprints, pending user-card idempotency, and an escalated
+ * re-anchor notice.
  *
  * WHY THIS EXISTS (see dsh_repeat/PHENOMENON.md):
  * Upstream jitter can make a model re-issue a tool call whose result it never
@@ -13,16 +12,6 @@
  *   P1b  appends an on-disk fingerprint (md5/bytes/lines) to mutating tool
  *        results so a lost result becomes detectable on the next read;
  *   P3   suppresses a second ask_user_question card while one is pending;
- *   P2-A replays an ANSWERED card's answer onto a near-identical re-ask
- *        (the "answered but the model never saw it" loop: the user re-fills
- *        the same card because the model regenerated it with variant wording;
- *        see dsh_repeat/PHENOMENON_2_ASK_ANSWER_LOST.md). Since v1.3.0 the
- *        answer's chosen labels are FUZZY-MAPPED onto a re-ask whose option
- *        labels were also reworded (both question and options rewritten —
- *        the 12·1 night dual-card shape), and the replayed selected labels
- *        are rewritten to the new card's real options;
- *   §6   annotates near-duplicate destructive shell commands (variant-replay
- *        guard, annotate-first; `deny` mode is opt-in);
  *   P0*  escalates to an explicit re-anchor notice when repeats continue even
  *        though results were replayed — the signature of results being lost
  *        between harness and model.
@@ -65,16 +54,6 @@
  *        (one model intent, N arrivals in one round) now executes exactly
  *        once. 'fold' stamps a model-visible "already ran" banner; 'off'
  *        records only.
- *   G    declaration stream observability (v2.2.1, 宣告流观测):
- *        component A watches agent/assistant-stream and classifies every
- *        attempt per the SEND-SIDE-20261217 five-silence taxonomy (empty
- *        shell / stream cut / unclosed or orphan blocks / abandoned /
- *        healthy) into ~/.dsh/logs/dsh-gateway-stabilizer-stream.log (JSONL);
- *        component B lints the declaration-tail shape (declared action +
- *        zero tool calls — the #290/#295 shapes) at agent/turn-stopping and
- *        steers ONE rate-limited continuation reminder (the documented
- *        objection path — the machine re-reads its inbox and continues);
- *        component C injects ONE persistent pre-step discipline notice.
  * Pairing guarantees for dangling tool_use (crash/fork/step-failure) are
  * NATIVE to DSH via @deepseek-ai/dsh-session repair (ToolCallRecovery,
  * interruptedTurnClosers, buildForkSeed) — this plugin does not duplicate them.
@@ -88,10 +67,10 @@
  * Layout: index.js is the entry + assembly — the plugin identity, the
  * replay banners, and apply(ctx) (every seam registration) live here. The pure
  * subsystems live in ./lib/* and are re-exported below: config (schema),
- * signature (call signature + fingerprints), card-similarity (intent and
- * label matching), settlement (operator-side gap watchdog diff), guard-state
- * (state factory + guard predicates), turn-end (always-on <<<TURN_END>>>
- * protocol), and fallback-continue (turn_continue recovery tool).
+ * signature (call signature + fingerprints), settlement (operator-side gap
+ * watchdog diff), guard-state (state factory + guard predicates), turn-end
+ * (always-on <<<TURN_END>>> protocol), and fallback-continue (turn_continue
+ * recovery tool).
  *
  * The settings page (plugin/lib/client.js) edits the volatile Config fields
  * live on the next request/turn with no restart. `DGS_DISABLE=1` remains a
@@ -106,7 +85,6 @@ import { join as pathJoin, normalize as pathNormalize } from 'node:path'
 import { isAgentLoopRequest } from '@deepseek-ai/dsh-llm'
 
 import {
-  canonicalizeArguments,
   signatureKey,
   wildcardToRegExp,
   extractTargetPath,
@@ -114,16 +92,6 @@ import {
   fingerprintLine,
 } from './lib/signature.js'
 import {
-  commandSimilarity,
-  normalizeCommand,
-  cardIntentText,
-  textSimilarity,
-  optionLabelsOf,
-  parseAnsweredCard,
-  mapAnsweredCard,
-} from './lib/card-similarity.js'
-import {
-  previewArguments,
   freshnessNote,
   ESCALATION_AGING_LIMIT,
   receiptTimeIso,
@@ -178,37 +146,6 @@ function sideEffectFoldBanner(entry, nowIso) {
   ].join(' ')
 }
 
-/**
- * The P2-A banner prepended to an answered card's replayed answer: the model
- * re-issued a near-identical card and is served the user's existing choice.
- */
-function answeredReplayBanner(info, nowIso) {
-  const at = info?.atIso ?? 'unknown'
-  const originalCallId = info?.callId ?? 'unknown'
-  const percent = typeof info?.sim === 'number' ? Math.round(info.sim * 100) : '?'
-  const mapping = Array.isArray(info?.mapping) ? info.mapping : []
-  const mappingParts = mapping.map(item =>
-    `"${item.from}" → "${item.to}" (${typeof item.sim === 'number' ? Math.round(item.sim * 100) : '?'}%)`)
-  const lines = [
-    '[dsh-gateway-stabilizer] answered-replay: NOT re-asked.',
-    `This same question was already answered by the user at ${at}`,
-    `(original call ${originalCallId}, intent similarity ${percent}%);`,
-    'the answer below is that user\'s actual choice, not a new answer.',
-    'Do not re-issue this card — proceed with the answer.',
-    'If you genuinely need a fresh decision, ask a materially different question.',
-  ]
-  if (mapping.length > 0) {
-    lines.push(
-      'The re-ask reworded the option labels; each chosen label below was mapped onto',
-      'this card\'s options by text similarity, and the replayed answers carry the new',
-      'card\'s real labels — same user decision, reworded options (verify before relying).')
-  }
-  lines.push(`first_answered_at: ${at} | original_call_id: ${originalCallId} | replayed_at: ${nowIso}`)
-  lines.push(`label_mapping: ${mappingParts.length > 0 ? mappingParts.join(' ; ') : 'none — labels matched verbatim'}`)
-  lines.push('>> outcome:')
-  return lines.join(' ')
-}
-
 const cardDenyReason = (tool, pending) => [
   `a ${tool} card is already awaiting the user's response`,
   `(issued ${pending.atIso}, call ${pending.callId}). Do not re-issue: duplicate cards`,
@@ -246,31 +183,7 @@ export function apply(ctx, config) {
   const cardPendingPolicy = String(cfg.cardPendingPolicy ?? 'any')
   const reanchorAfter = Number(cfg.reanchorAfter ?? 4)
   const argumentsPreviewChars = Number(cfg.argumentsPreviewChars ?? 300)
-  const destructiveGuard = String(cfg.destructiveGuard ?? 'annotate')
-  const destructivePatterns = PatternArray(cfg.destructivePatterns, [
-    '\\brm\\s+(-[a-zA-Z]+\\s+)*-[a-zA-Z]*[rR]',
-    '\\bmv\\s+[^|;&]*(/dev/|\\s/)\\s*$',
-    '\\bgit\\s+push\\s+.*--force',
-    '\\bgit\\s+reset\\s+--hard',
-    '\\bdd\\s+if=',
-    '\\bmkfs',
-    '\\bchmod\\s+-R\\s+777\\s+/',
-    '\\bshred\\s',
-    '\\b(diskutil|format)\\s+',
-    '\\bDROP\\s+(TABLE|DATABASE|SCHEMA)\\b',
-    '\\bTRUNCATE\\s+TABLE\\b',
-    '\\b(shutdown|reboot|halt|poweroff)\\b',
-  ])
-  const destructiveSimilarity = Number(cfg.destructiveSimilarity ?? 0.82)
-  const destructiveWindowMs = Number(cfg.destructiveWindowMs ?? 300000)
   const ledgerSize = Number(cfg.ledgerSize ?? 256)
-  const cardAnswerReplay = String(cfg.cardAnswerReplay ?? 'replay')
-  const cardAnswerWindowMs = Number(cfg.cardAnswerWindowMs ?? 600000)
-  const cardAnswerSimilarity = Number(cfg.cardAnswerSimilarity ?? 0.35)
-  const cardLabelMapping = String(cfg.cardLabelMapping ?? 'fuzzy')
-  const cardLabelMapSimilarity = Number(cfg.cardLabelMapSimilarity ?? 0.2)
-  const staleWriteHint = String(cfg.staleWriteHint ?? 'annotate')
-  const staleWriteWindowMs = Number(cfg.staleWriteWindowMs ?? 600000)
   // v3.6.0 — both read through readLive: they are volatile settings-page
   // fields now, and the boot snapshot must resolve the reference, not
   // stringify it (the fail-loud validation below still guards the value).
@@ -303,41 +216,11 @@ export function apply(ctx, config) {
   if (!Number.isInteger(reanchorAfter) || reanchorAfter < 3) {
     throw new Error(`dsh-gateway-stabilizer: invalid reanchorAfter ${reanchorAfter} — must be an integer >= 3`)
   }
-  if (!['off', 'annotate', 'deny'].includes(destructiveGuard)) {
-    throw new Error(`dsh-gateway-stabilizer: invalid destructiveGuard "${destructiveGuard}" — must be off | annotate | deny`)
-  }
-  if (!Number.isFinite(destructiveSimilarity) || destructiveSimilarity < 0.5 || destructiveSimilarity > 1) {
-    throw new Error(`dsh-gateway-stabilizer: invalid destructiveSimilarity ${destructiveSimilarity} — must be within 0.5..1`)
-  }
-  if (!Number.isInteger(destructiveWindowMs) || destructiveWindowMs < 1) {
-    throw new Error(`dsh-gateway-stabilizer: invalid destructiveWindowMs ${destructiveWindowMs} — must be an integer >= 1`)
-  }
   if (!Number.isInteger(argumentsPreviewChars) || argumentsPreviewChars < 1) {
     throw new Error(`dsh-gateway-stabilizer: invalid argumentsPreviewChars ${argumentsPreviewChars} — must be an integer >= 1`)
   }
   if (!Number.isInteger(ledgerSize) || ledgerSize < 1) {
     throw new Error(`dsh-gateway-stabilizer: invalid ledgerSize ${ledgerSize} — must be an integer >= 1`)
-  }
-  if (!['off', 'replay', 'annotate'].includes(cardAnswerReplay)) {
-    throw new Error(`dsh-gateway-stabilizer: invalid cardAnswerReplay "${cardAnswerReplay}" — must be off | replay | annotate`)
-  }
-  if (!Number.isInteger(cardAnswerWindowMs) || cardAnswerWindowMs < 1000) {
-    throw new Error(`dsh-gateway-stabilizer: invalid cardAnswerWindowMs ${cardAnswerWindowMs} — must be an integer >= 1000`)
-  }
-  if (!Number.isFinite(cardAnswerSimilarity) || cardAnswerSimilarity < 0.3 || cardAnswerSimilarity > 1) {
-    throw new Error(`dsh-gateway-stabilizer: invalid cardAnswerSimilarity ${cardAnswerSimilarity} — must be within 0.3..1`)
-  }
-  if (!['off', 'fuzzy'].includes(cardLabelMapping)) {
-    throw new Error(`dsh-gateway-stabilizer: invalid cardLabelMapping "${cardLabelMapping}" — must be off | fuzzy`)
-  }
-  if (!Number.isFinite(cardLabelMapSimilarity) || cardLabelMapSimilarity < 0.05 || cardLabelMapSimilarity > 1) {
-    throw new Error(`dsh-gateway-stabilizer: invalid cardLabelMapSimilarity ${cardLabelMapSimilarity} — must be within 0.05..1`)
-  }
-  if (!['off', 'annotate'].includes(staleWriteHint)) {
-    throw new Error(`dsh-gateway-stabilizer: invalid staleWriteHint "${staleWriteHint}" — must be off | annotate`)
-  }
-  if (!Number.isInteger(staleWriteWindowMs) || staleWriteWindowMs < 1000) {
-    throw new Error(`dsh-gateway-stabilizer: invalid staleWriteWindowMs ${staleWriteWindowMs} — must be an integer >= 1000`)
   }
   if (!['off', 'annotate', 'replay'].includes(readReplayMode)) {
     throw new Error(`dsh-gateway-stabilizer: invalid readReplayMode "${readReplayMode}" — must be off | annotate | replay`)
@@ -403,10 +286,14 @@ export function apply(ctx, config) {
   const REMOVED_LEGACY_KEYS = [
     'v3Mode', 'v3MaxSteers', 'autoNudge', 'observe',
     'createGuard', 'createGuardSimilarity', 'createGuardWindowMs', 'declarationLint',
+    'destructiveGuard', 'destructivePatterns', 'destructiveSimilarity', 'destructiveWindowMs',
+    'cardAnswerReplay', 'cardAnswerWindowMs', 'cardAnswerSimilarity',
+    'cardLabelMapping', 'cardLabelMapSimilarity',
+    'staleWriteHint', 'staleWriteWindowMs',
   ]
   const foundLegacyKeys = REMOVED_LEGACY_KEYS.filter(key => Object.hasOwn(cfg, key) && cfg[key] !== undefined)
   if (foundLegacyKeys.length > 0) {
-    log('warn', `deprecated config key(s) ignored in single-mode v3.7+: ${foundLegacyKeys.join(', ')} (remove them from your profile config; fallbackContinue controls turn_continue injection)`)
+    log('warn', `deprecated config key(s) ignored in v4.0.1+: ${foundLegacyKeys.join(', ')} (remove them from your profile config)`)
   }
   if (process.env.TLG_V3 !== undefined && String(process.env.TLG_V3).trim() !== '') {
     log('warn', `TLG_V3="${process.env.TLG_V3}" ignored in single-mode v3.7+ (use fallbackContinue in settings or DGS_DISABLE=1 to turn the whole plugin off)`)
@@ -571,7 +458,6 @@ export function apply(ctx, config) {
     && matchAny(replayIncludePatterns, toolName) && !matchAny(liveReplayExcludePatterns(), toolName)
   const isCardTool = (toolName) => matchAny(cardPatterns, toolName)
   const isFingerprintTool = (toolName) => matchAny(fingerprintPatterns, toolName)
-  const isDestructiveText = (norm) => destructivePatterns.some(regexp => regexp.test(norm))
 
   function ledgerFor(agent) {
     let map = state.ledgers.get(agent)
@@ -604,15 +490,6 @@ export function apply(ctx, config) {
     } catch {
       return undefined
     }
-  }
-
-  function sameTargetPath(a, b) {
-    if (a === b) return true
-    if (typeof a !== 'string' || typeof b !== 'string') return false
-    if (process.platform === 'win32') {
-      return pathNormalize(a).replace(/\//g, '\\').toLowerCase() === pathNormalize(b).replace(/\//g, '\\').toLowerCase()
-    }
-    return pathNormalize(a) === pathNormalize(b)
   }
 
   /** Record one fresh outcome in the agent's ledger (LRU-bounded). */
@@ -649,90 +526,13 @@ export function apply(ctx, config) {
     if (state.activity.length > 512) state.activity.splice(0, state.activity.length - 512)
   }
 
-  /**
-   * P2-A — find an already-ANSWERED card entry matching this re-ask's intent.
-   * Every gate must hold: settled successfully, inside the answer window, NO
-   * fresh dispatch between the settle and this re-ask (the lost-answer loop
-   * signature — a model that did work in between SAW its answer, so a
-   * same-intent re-ask is deliberate), intent similarity >= threshold, and
-   * every label the user actually chose must land on the new card's options
-   * (v1.3.0: verbatim, or — under 'fuzzy' — mapped onto a unique clear best
-   * match, with the replayed selected labels rewritten to the new card's
-   * real options; unmappable or ambiguous choices never replay).
-   */
-  function findAnsweredMatch(exec) {
-    const map = ledgerFor(exec.agent)
-    const now = Date.now()
-    const newText = cardIntentText(exec.arguments)
-    if (newText.length === 0) return undefined
-    const newLabels = optionLabelsOf(exec.arguments)
-    if (newLabels.length === 0) return undefined
-    const dispatches = state.dispatchTimes.get(exec.agent) ?? []
-    let best
-    for (const entry of map.values()) {
-      if (!isCardTool(entry.tool) || entry.isError) continue
-      const settledAt = Date.parse(entry.firstAtIso)
-      if (!Number.isFinite(settledAt) || now - settledAt > cardAnswerWindowMs) continue
-      // Intervening gate via the monotonic order counter: any dispatch whose
-      // sequence number postdates this card's settle means the model did work
-      // in between (it saw the answer) — a same-intent re-ask is deliberate.
-      // Clock-free: same-millisecond collisions cannot flip the verdict.
-      const settledOrder = entry.settleOrder
-      if (settledOrder !== undefined && dispatches.some(order => order > settledOrder)) continue
-      // The ledger key carries the canonical arguments as a JSON STRING
-      // (signatureKey = JSON.stringify([tool, canonicalizeArguments(args)])),
-      // so recovering the arguments needs a second parse.
-      let oldArguments
-      try {
-        const parsedKey = JSON.parse(entry.key)
-        oldArguments = Array.isArray(parsedKey) ? parsedKey[1] : undefined
-        if (typeof oldArguments === 'string') oldArguments = JSON.parse(oldArguments)
-      } catch {
-        oldArguments = undefined
-      }
-      if (oldArguments === undefined || oldArguments === null || typeof oldArguments !== 'object') continue
-      const sim = textSimilarity(cardIntentText(oldArguments), newText)
-      if (sim < cardAnswerSimilarity) continue
-      const answered = parseAnsweredCard(entry)
-      if (answered === undefined || answered.labels.length === 0) continue
-      // Gate ④ — every chosen label must land on the new card's options.
-      // v1.3.0 'fuzzy' (default): map each chosen label onto the re-ask's
-      // rewritten options (unique clear best only) and replay the REWRITTEN
-      // answer, so a double-variant re-ask (question + labels) cannot force a
-      // second answer out of the user. 'off': v1.2.0 exact membership gate.
-      let replayValue = answered.value
-      let labelMapping = []
-      if (cardLabelMapping === 'fuzzy') {
-        const mapped = mapAnsweredCard(oldArguments, answered.value, exec.arguments,
-          { minSimilarity: cardLabelMapSimilarity })
-        if (mapped === undefined) continue
-        replayValue = mapped.value
-        labelMapping = mapped.mapping
-      } else if (!answered.labels.every(label => newLabels.includes(label))) {
-        continue
-      }
-      if (best === undefined || sim > best.sim) {
-        best = {
-          entry,
-          sim,
-          settledAt,
-          atIso: new Date(settledAt).toISOString(),
-          callId: entry.firstCallId,
-          value: replayValue,
-          mapping: labelMapping,
-        }
-      }
-    }
-    return best
-  }
-
   // -- Seam 1: tools/pre-execute -------------------------------------------
   // Delegate first (permission/ask/guard semantics of other listeners are
   // preserved), then deny on top of a downstream allow.
   ctx.on('tools/pre-execute', async (exec, next) => {
     const downstream = await next()
     // The recovery / turn_end tools are the plugin's own protocol channels:
-    // never enter any tool-name-filtered guard below (pending-card, destructive).
+    // never enter any tool-name-filtered guard below (pending-card).
     if (downstream.kind !== 'allow' || isProtocolTool(exec.name)) return downstream
     if (exec.agent === undefined) return downstream
 
@@ -746,40 +546,6 @@ export function apply(ctx, config) {
           kind: 'deny',
           reason: cardDenyReason(pending.tool, pending),
           info: { name: 'ToolLedgerGuardError', code: 'CARD_ALREADY_PENDING' },
-        }
-      }
-    }
-
-    // Destructive near-duplicate guard (shell tools only).
-    if (destructiveGuard !== 'off' && SHELL_TOOLS.has(exec.name)) {
-      const command = exec.arguments !== null && typeof exec.arguments === 'object'
-        ? exec.arguments.command
-        : undefined
-      if (typeof command === 'string' && command.length > 0) {
-        const norm = normalizeCommand(command)
-        if (isDestructiveText(norm)) {
-          const recent = state.destructive.get(exec.agent) ?? []
-          const now = Date.now()
-          const hit = recent.find(prior => now - prior.at <= destructiveWindowMs
-            && commandSimilarity(prior.norm, norm) >= destructiveSimilarity)
-          if (hit !== undefined && destructiveGuard === 'deny') {
-            log('warn', `destructive near-duplicate DENIED (${exec.callId}) vs ${hit.callId}`)
-            return {
-              kind: 'deny',
-              reason: [
-                `near-duplicate destructive command was executed ${Math.round((now - hit.at) / 1000)}s ago`,
-                `(call ${hit.callId}): "${previewArguments(hit.norm, argumentsPreviewChars)}".`,
-                'Variant replay of a destructive operation is suspected. If this repetition is',
-                'intentional, restate the command with an explicit difference (distinct target path,',
-                'or a preceding verification such as ls/stat of the target).',
-              ].join(' '),
-              info: { name: 'ToolLedgerGuardError', code: 'DESTRUCTIVE_NEAR_DUPLICATE' },
-            }
-          }
-          if (hit !== undefined) {
-            // annotate mode: stamp the warning onto the result post-execute.
-            state.annotateDestructive.set(exec, hit)
-          }
         }
       }
     }
@@ -805,31 +571,7 @@ export function apply(ctx, config) {
     const count = chain !== undefined && chain.key === key ? chain.count + 1 : 1
     const replayStreak = chain !== undefined && chain.key === key ? chain.replayStreak : 0
 
-    // P2-A: a variant re-ask of an already-ANSWERED card is the lost-answer
-    // loop signature (settle → straight re-ask, no work in between). Serve the
-    // user's actual answer from the ledger without re-prompting the user.
-    // 'annotate' falls through to the normal dispatch and only warns.
-    if (isCardTool(exec.name) && cardAnswerReplay !== 'off') {
-      const match = findAnsweredMatch(exec)
-      if (match !== undefined) {
-        if (cardAnswerReplay === 'annotate') {
-          state.annotateAnswered.set(exec, match)
-          log('info', `card near-duplicate annotated for ${exec.name} (${exec.callId}) vs ${match.callId} sim=${Math.round(match.sim * 100)}%`)
-        } else {
-          state.chains.set(exec.agent, { key, count: 1, replayStreak: 0 })
-          state.answeredReplayed.add(exec)
-          state.answerReplayInfo.set(exec, match)
-          noteActivity({
-            agent: agentTag(exec.agent), tool: exec.name, callId: exec.callId,
-            answeredReplay: true, original: match.callId, similarity: Math.round(match.sim * 100),
-          })
-          log('info', `answered-replay ${exec.name} (${exec.callId}) original=${match.callId} sim=${Math.round(match.sim * 100)}%`)
-          return { isError: false, value: match.value }
-        }
-      }
-    }
-
-    // Pending-card and destructive bookkeeping apply to REAL dispatches only,
+    // Pending-card bookkeeping applies to REAL dispatches only,
     // so decide replay eligibility first.
     const map = ledgerFor(exec.agent)
     const entry = map.get(key)
@@ -996,31 +738,6 @@ export function apply(ctx, config) {
       state.pendingCards.set(exec.agent, { tool: exec.name, key, callId: exec.callId, atIso: nowIso })
     }
 
-    // Destructive dispatch bookkeeping for the near-duplicate window.
-    if (destructiveGuard !== 'off' && SHELL_TOOLS.has(exec.name)
-      && exec.arguments !== null && typeof exec.arguments === 'object'
-      && typeof exec.arguments.command === 'string') {
-      const norm = normalizeCommand(exec.arguments.command)
-      if (isDestructiveText(norm)) {
-        const recent = state.destructive.get(exec.agent) ?? []
-        recent.push({ at: Date.now(), norm, callId: exec.callId })
-        while (recent.length > 16) recent.shift()
-        state.destructive.set(exec.agent, recent)
-      }
-    }
-
-    // P2-A intervening-activity ring: any fresh dispatch after a card settle
-    // means the model did work in between — it likely SAW its answer, and a
-    // later same-intent re-ask is deliberate rather than a lost-answer loop.
-    // Sequence numbers (not wall clock) make the ordering collision-proof.
-    {
-      state.order += 1
-      const times = state.dispatchTimes.get(exec.agent) ?? []
-      times.push(state.order)
-      while (times.length > 64) times.shift()
-      state.dispatchTimes.set(exec.agent, times)
-    }
-
     state.dispatched.add(exec)
     if (deferred !== undefined) {
       state.inFlightByExec.set(exec, { agentInFlight, key, deferred })
@@ -1064,18 +781,6 @@ export function apply(ctx, config) {
     if (exec.agent === undefined || isProtocolTool(exec.name)) return decision
     const nowIso = new Date().toISOString()
     const key = signatureKey(exec.name, exec.arguments)
-
-    if (state.answeredReplayed.has(exec)) {
-      // P2-A: the answer was served from an answered card's ledger entry.
-      // Stamp the answered-replay banner; record nothing (the original entry
-      // already holds the user's answer).
-      const info = state.answerReplayInfo.get(exec)
-      state.answeredReplayed.delete(exec)
-      state.answerReplayInfo.delete(exec)
-      const banner = answeredReplayBanner(info, nowIso)
-      log('info', `answered-replay result stamped (${exec.callId})`)
-      return stampDecision(decision, result, { prefix: [{ type: 'text', text: banner }] })
-    }
 
     if (state.sideEffectFolded.has(exec)) {
       // Feature F (v2.2.0): the duplicate side-effect call was folded to the
@@ -1152,35 +857,6 @@ export function apply(ctx, config) {
       if (line !== undefined) suffix.push({ type: 'text', text: line })
     }
 
-    // §6 annotate mode: warn on a near-duplicate destructive command.
-    const destructivePrior = state.annotateDestructive.get(exec)
-    state.annotateDestructive.delete(exec)
-    if (!finalIsError && destructivePrior !== undefined) {
-      const current = normalizeCommand(String(exec.arguments?.command ?? ''))
-      const percent = Math.round(commandSimilarity(destructivePrior.norm, current) * 100)
-      const seconds = Math.max(1, Math.round((Date.now() - destructivePrior.at) / 1000))
-      suffix.push({ type: 'text', text: [
-        `[destructive-near-duplicate] a ${percent}%-similar destructive command ran ${seconds}s ago`,
-        `(call ${destructivePrior.callId}). If this was a replay you did not intend,`,
-        'verify the target before continuing.',
-      ].join(' ') })
-    }
-
-    // P2-A annotate mode: warn that a same-intent card was already answered.
-    const answeredPrior = state.annotateAnswered.get(exec)
-    state.annotateAnswered.delete(exec)
-    if (answeredPrior !== undefined) {
-      const percent = Math.round(answeredPrior.sim * 100)
-      const seconds = Math.max(1, Math.round((Date.now() - answeredPrior.settledAt) / 1000))
-      suffix.push({ type: 'text', text: [
-        `[card-answer-near-duplicate] an intent-${percent}%-similar card was already answered`,
-        `${seconds}s ago (call ${answeredPrior.callId}); the user already chose`,
-        `${previewArguments(canonicalizeArguments(answeredPrior.value), argumentsPreviewChars)}.`,
-        'If this card re-issues because the earlier answer never reached you,',
-        'do not wait for a second answer — proceed from the earlier one.',
-      ].join(' ') })
-    }
-
     // Feature B annotate mode: this exact same-signature read already settled
     // inside the window — the fresh result above is almost certainly identical
     // to the earlier one. The call ran (annotate never replays), but the model
@@ -1204,41 +880,6 @@ export function apply(ctx, config) {
           'burn context; proceed with what you already have, or change the call',
           'materially if you genuinely need different data.',
         ].join(' ') })
-    }
-
-    // P2-A' stale-write hint: a FAILED fingerprint-tool call (edit reporting
-    // old_string-not-found is the classic shape) on a file this agent recently
-    // WROTE is the lost-write loop signature — the earlier write executed, its
-    // result never reached the model, and the model is now editing against a
-    // stale mental model. The ledger already holds that record; surface it so
-    // the failure becomes self-explanatory instead of a fight with memory.
-    if (staleWriteHint !== 'off' && finalIsError && isFingerprintTool(exec.name)) {
-      const failedTarget = resolveTargetPath(exec)
-      if (failedTarget !== undefined) {
-        const map = ledgerFor(exec.agent)
-        const now = Date.now()
-        let prior
-        for (const entry of map.values()) {
-          if (!isFingerprintTool(entry.tool) || entry.isError) continue
-          if (entry.targetPath === undefined || !sameTargetPath(entry.targetPath, failedTarget)) continue
-          if (entry.firstCallId === exec.callId) continue
-          const at = Date.parse(entry.firstAtIso)
-          if (!Number.isFinite(at) || now - at > staleWriteWindowMs) continue
-          if (prior === undefined || at > Date.parse(prior.firstAtIso)) prior = entry
-        }
-        if (prior !== undefined) {
-          const currentLine = fingerprintLine(failedTarget) ?? 'unknown'
-          suffix.push({ type: 'text', text: [
-            `[dsh-gateway-stabilizer] stale-write-suspected: this file was modified by your own`,
-            `earlier ${prior.tool} at ${prior.firstAtIso} (call ${prior.firstCallId});`,
-            'if that result never reached your context, your mental model of this file is',
-            'stale — read it back (read) before retrying the edit; do not keep editing',
-            'against memory.',
-            `prior_write_at: ${prior.firstAtIso} | prior_call_id: ${prior.firstCallId} | ${currentLine}`,
-          ].join(' ') })
-          log('info', `stale-write hint stamped (${exec.callId}) prior=${prior.firstCallId}`)
-        }
-      }
     }
 
     return stampDecision(decision, result, { suffix })
@@ -1733,7 +1374,7 @@ export function apply(ctx, config) {
     log('info', 'reminder: if @deepseek-ai/dsh-repeat-tool-reminder is active, add "turn_continue" and "turn_end" to its config.exclude to prevent false repeat warnings (see docs/DEPLOY.md)')
   }
 
-  log('info', `active: replayAfter=${replayAfter} mode=${replayMode} reanchorAfter=${reanchorAfter} destructiveGuard=${destructiveGuard} cardAnswerReplay=${cardAnswerReplay}@${cardAnswerSimilarity} labelMap=${cardLabelMapping}@${cardLabelMapSimilarity} staleWriteHint=${staleWriteHint} readReplay=${readReplayMode}@${readReplayWindowMs} receiptCheck=${receiptCheck}(operator-only) sideEffect=${sideEffectPolicy}@${sideEffectFoldWindowMs}ms turnEnd=on fallback=${fallbackEnabled}@${fallbackMaxPerTurn}/turn envDisable=${process.env.DGS_DISABLE === '1'}`)
+  log('info', `active: replayAfter=${replayAfter} mode=${replayMode} reanchorAfter=${reanchorAfter} readReplay=${readReplayMode}@${readReplayWindowMs} receiptCheck=${receiptCheck}(operator-only) sideEffect=${sideEffectPolicy}@${sideEffectFoldWindowMs}ms turnEnd=on fallback=${fallbackEnabled}@${fallbackMaxPerTurn}/turn envDisable=${process.env.DGS_DISABLE === '1'}`)
 }
 
 /**
@@ -1768,15 +1409,6 @@ function WildcardArray(value, fallback) {
   return sources.map(wildcardToRegExp)
 }
 
-/** Compile regex-source strings; falls back to the defaults only when unset. */
-function PatternArray(value, fallback) {
-  const sources = value === undefined ? fallback : value
-  if (!Array.isArray(sources) || sources.some(item => typeof item !== 'string')) {
-    throw new Error('dsh-gateway-stabilizer: expected an array of regex-source strings')
-  }
-  return sources.map(source => new RegExp(source, 'i'))
-}
-
 // ---------------------------------------------------------------------------
 // Public surface — re-exports of the extracted lib/ modules. Names and the
 // entry path are unchanged; every importer (tests, bundle) keeps importing
@@ -1788,11 +1420,6 @@ export {
   canonicalizeArguments, signatureKey, wildcardToRegExp,
   extractTargetPath, fingerprintFileSync, fingerprintLine,
 } from './lib/signature.js'
-export {
-  commandSimilarity, normalizeCommand, cardIntentText, textSimilarity,
-  optionLabelsOf, LABEL_MAP_AMBIGUITY_MARGIN,
-  mapSelectedLabel, mapAnsweredCard, parseAnsweredCard,
-} from './lib/card-similarity.js'
 export {
   previewArguments, foldSessionLedger, detectSettlementGaps,
   ESCALATION_AGING_LIMIT, receiptTimeIso,

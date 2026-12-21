@@ -16,8 +16,7 @@
  *   fixtures.mjs            — message/session fixtures, clean-view tripwires
  *   pure-helpers.mjs        — Tier A pure helper units
  *   native-pairing.mjs      — Tier B native dangling-pair repair
- *   pipeline-core.mjs       — Tier C integration C1-C11
- *   card-replay.mjs         — P2-A card-answer replay + fuzzy label mapping
+ *   pipeline-core.mjs       — Tier C integration C1-C6, C8-C11
  *   config-validation.mjs   — Tier D fail-loud validation
  *   receipt-fold.mjs        — operator watchdog fold/diff pure checks
  *   read-window-replay.mjs  — read-class window replay + side-effect fold C24-C30
@@ -30,7 +29,6 @@ await import('./regression/harness.mjs')
 await import('./regression/pure-helpers.mjs')
 await import('./regression/native-pairing.mjs')
 await import('./regression/pipeline-core.mjs')
-await import('./regression/card-replay.mjs')
 await import('./regression/config-validation.mjs')
 await import('./regression/receipt-fold.mjs')
 await import('./regression/read-window-replay.mjs')

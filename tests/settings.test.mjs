@@ -770,8 +770,8 @@ section('S8: package declaration and boot-time env facts')
         else process.env.DGS_DISABLE = prevOff
       }
     })())
-  check('version bumped to 4.0.0 for dual-exit turn_end tool using native concludeTurn',
-    pkg.version === '4.0.0' && pkg.description.includes('TURN_END') && pkg.description.includes('turn_end'))
+  check('version bumped to 4.0.1 after removing fuzzy heuristics',
+    pkg.version === '4.0.1' && pkg.description.includes('TURN_END') && pkg.description.includes('turn_end'))
 }
 
 // ---------------------------------------------------------------------------
