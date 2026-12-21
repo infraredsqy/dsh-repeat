@@ -243,3 +243,58 @@ section('Tier C: replay, freshness, fingerprint, pending cards, re-anchor')
   check('variant command result is normal', r2.isError === false && JSON.stringify(r2.content).includes('world'))
   rmSync(tmp, { recursive: true, force: true })
 }
+
+// C19 — deterministic stale-write hint: failed edit on a recently-written
+// file carries prior_call_id, read-back advice, and current on-disk fingerprint.
+{
+  section('C19: stale-write hint on failed edit of a recently-written file')
+  const tmp = mkdtempSync(join(tmpdir(), 'dgs-c19-'))
+  const ctx = stubCtx(tmp)
+  guard.apply(ctx, {})
+  const tools = makeTools(tmp)
+  let editRuns = 0
+  tools.set('edit', {
+    name: 'edit',
+    output: { render: (args) => [{ type: 'text', text: `edited ${args.file_path}` }] },
+    async execute(args) {
+      editRuns += 1
+      throw new Error(`old_string was not found in ${args.file_path}`)
+    },
+  })
+  const pipe = new MiniPipeline(ctx, tools)
+  const w = await pipe.run({ callId: 'x1', name: 'write', arguments: { file_path: 'g.txt', content: 'v1\n' }, agent })
+  check('write settles normally', w.isError === false)
+  const e = await pipe.run({ callId: 'x2', name: 'edit', arguments: { file_path: 'g.txt', old_string: 'ghost text' }, agent })
+  check('stale edit fails as expected', e.isError === true)
+  check('failed edit carries the stale-write hint',
+    e.content.some(block => block.type === 'text' && block.text.startsWith('[dsh-gateway-stabilizer] stale-write-suspected')))
+  check('hint names the prior write call and reads back advice',
+    e.content.some(block => block.type === 'text'
+      && block.text.includes('prior_call_id: x1') && block.text.includes('read it back')))
+  check('hint carries the CURRENT on-disk fingerprint',
+    e.content.some(block => block.type === 'text' && block.text.includes('[fingerprint]')))
+  const e2 = await pipe.run({ callId: 'x3', name: 'edit', arguments: { file_path: 'never-written.txt', old_string: 'ghost' }, agent })
+  check('failed edit on unwritten file has no stale-write hint',
+    e2.isError === true && !JSON.stringify(e2.content).includes('stale-write-suspected'))
+  rmSync(tmp, { recursive: true, force: true })
+}
+
+// C20 — stale-write hint off mode: failed edits carry no hint.
+{
+  section('C20: stale-write hint off mode is inert')
+  const tmp = mkdtempSync(join(tmpdir(), 'dgs-c20-'))
+  const ctx = stubCtx(tmp)
+  guard.apply(ctx, { staleWriteHint: 'off' })
+  const tools = makeTools(tmp)
+  tools.set('edit', {
+    name: 'edit',
+    output: { render: (args) => [{ type: 'text', text: `edited ${args.file_path}` }] },
+    async execute(args) { throw new Error(`old_string was not found in ${args.file_path}`) },
+  })
+  const pipe = new MiniPipeline(ctx, tools)
+  await pipe.run({ callId: 'y1', name: 'write', arguments: { file_path: 'h.txt', content: 'v1\n' }, agent })
+  const e = await pipe.run({ callId: 'y2', name: 'edit', arguments: { file_path: 'h.txt', old_string: 'ghost' }, agent })
+  check('off mode: failed edit has no stale-write hint',
+    e.isError === true && !JSON.stringify(e.content).includes('stale-write-suspected'))
+  rmSync(tmp, { recursive: true, force: true })
+}

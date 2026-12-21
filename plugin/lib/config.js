@@ -48,6 +48,17 @@ export const Config = z.object({
   /** Per-agent ledger entries retained (LRU eviction beyond this). */
   ledgerSize: z.number().default(256),
   /**
+   * Deterministic stale-write hint. A FAILED fingerprint-tool call (e.g. an
+   * edit reporting old_string-not-found) on a file this agent recently WROTE
+   * (exact normalized path match inside staleWriteWindowMs) may mean the
+   * earlier write's result never reached the model. 'annotate' appends the
+   * prior write's callId/timestamp and current on-disk fingerprint on the error
+   * result; 'off' disables the hint.
+   */
+  staleWriteHint: z.string().default('annotate'),
+  /** Window (ms) in which a prior write counts for the stale-write hint. */
+  staleWriteWindowMs: z.number().default(600000),
+  /**
    * Feature B (v2.0.0) — read-class windowed replay total switch.
    * 'replay' (default) serves a cached outcome to a same-signature call on a
    * read-only tool within the window WITHOUT re-executing (chain continuity

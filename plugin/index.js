@@ -1,7 +1,7 @@
 /**
  * dsh-gateway-stabilizer — per-agent gateway stabilizer with same-signature replay,
- * mutation fingerprints, pending user-card idempotency, and an escalated
- * re-anchor notice.
+ * mutation fingerprints, pending user-card idempotency, deterministic
+ * stale-write hints, and an escalated re-anchor notice.
  *
  * WHY THIS EXISTS (see dsh_repeat/PHENOMENON.md):
  * Upstream jitter can make a model re-issue a tool call whose result it never
@@ -184,6 +184,8 @@ export function apply(ctx, config) {
   const reanchorAfter = Number(cfg.reanchorAfter ?? 4)
   const argumentsPreviewChars = Number(cfg.argumentsPreviewChars ?? 300)
   const ledgerSize = Number(cfg.ledgerSize ?? 256)
+  const staleWriteHint = String(cfg.staleWriteHint ?? 'annotate')
+  const staleWriteWindowMs = Number(cfg.staleWriteWindowMs ?? 600000)
   // v3.6.0 — both read through readLive: they are volatile settings-page
   // fields now, and the boot snapshot must resolve the reference, not
   // stringify it (the fail-loud validation below still guards the value).
@@ -221,6 +223,12 @@ export function apply(ctx, config) {
   }
   if (!Number.isInteger(ledgerSize) || ledgerSize < 1) {
     throw new Error(`dsh-gateway-stabilizer: invalid ledgerSize ${ledgerSize} — must be an integer >= 1`)
+  }
+  if (!['off', 'annotate'].includes(staleWriteHint)) {
+    throw new Error(`dsh-gateway-stabilizer: invalid staleWriteHint "${staleWriteHint}" — must be off | annotate`)
+  }
+  if (!Number.isInteger(staleWriteWindowMs) || staleWriteWindowMs < 1000) {
+    throw new Error(`dsh-gateway-stabilizer: invalid staleWriteWindowMs ${staleWriteWindowMs} — must be an integer >= 1000`)
   }
   if (!['off', 'annotate', 'replay'].includes(readReplayMode)) {
     throw new Error(`dsh-gateway-stabilizer: invalid readReplayMode "${readReplayMode}" — must be off | annotate | replay`)
@@ -289,7 +297,6 @@ export function apply(ctx, config) {
     'destructiveGuard', 'destructivePatterns', 'destructiveSimilarity', 'destructiveWindowMs',
     'cardAnswerReplay', 'cardAnswerWindowMs', 'cardAnswerSimilarity',
     'cardLabelMapping', 'cardLabelMapSimilarity',
-    'staleWriteHint', 'staleWriteWindowMs',
   ]
   const foundLegacyKeys = REMOVED_LEGACY_KEYS.filter(key => Object.hasOwn(cfg, key) && cfg[key] !== undefined)
   if (foundLegacyKeys.length > 0) {
@@ -490,6 +497,16 @@ export function apply(ctx, config) {
     } catch {
       return undefined
     }
+  }
+
+  /** Exact normalized path equality (Windows folds slash direction and case). */
+  function sameTargetPath(a, b) {
+    if (a === b) return true
+    if (typeof a !== 'string' || typeof b !== 'string') return false
+    if (process.platform === 'win32') {
+      return pathNormalize(a).replace(/\//g, '\\').toLowerCase() === pathNormalize(b).replace(/\//g, '\\').toLowerCase()
+    }
+    return pathNormalize(a) === pathNormalize(b)
   }
 
   /** Record one fresh outcome in the agent's ledger (LRU-bounded). */
@@ -880,6 +897,39 @@ export function apply(ctx, config) {
           'burn context; proceed with what you already have, or change the call',
           'materially if you genuinely need different data.',
         ].join(' ') })
+    }
+
+    // Deterministic stale-write hint: a FAILED fingerprint-tool call on a file
+    // this agent recently WROTE (exact normalized path match inside the window)
+    // surfaces the prior write's callId/timestamp and current on-disk
+    // fingerprint — catches double-delivered edits and lost-write races.
+    if (staleWriteHint !== 'off' && finalIsError && isFingerprintTool(exec.name)) {
+      const failedTarget = resolveTargetPath(exec)
+      if (failedTarget !== undefined) {
+        const map = ledgerFor(exec.agent)
+        const now = Date.now()
+        let prior
+        for (const entry of map.values()) {
+          if (!isFingerprintTool(entry.tool) || entry.isError) continue
+          if (entry.targetPath === undefined || !sameTargetPath(entry.targetPath, failedTarget)) continue
+          if (entry.firstCallId === exec.callId) continue
+          const at = Date.parse(entry.firstAtIso)
+          if (!Number.isFinite(at) || now - at > staleWriteWindowMs) continue
+          if (prior === undefined || at > Date.parse(prior.firstAtIso)) prior = entry
+        }
+        if (prior !== undefined) {
+          const currentLine = fingerprintLine(failedTarget) ?? 'unknown'
+          suffix.push({ type: 'text', text: [
+            `[dsh-gateway-stabilizer] stale-write-suspected: this file was modified by your own`,
+            `earlier ${prior.tool} at ${prior.firstAtIso} (call ${prior.firstCallId});`,
+            'if that result never reached your context, your mental model of this file is',
+            'stale — read it back (read) before retrying the edit; do not keep editing',
+            'against memory.',
+            `prior_write_at: ${prior.firstAtIso} | prior_call_id: ${prior.firstCallId} | ${currentLine}`,
+          ].join(' ') })
+          log('info', `stale-write hint stamped (${exec.callId}) prior=${prior.firstCallId}`)
+        }
+      }
     }
 
     return stampDecision(decision, result, { suffix })
@@ -1374,7 +1424,7 @@ export function apply(ctx, config) {
     log('info', 'reminder: if @deepseek-ai/dsh-repeat-tool-reminder is active, add "turn_continue" and "turn_end" to its config.exclude to prevent false repeat warnings (see docs/DEPLOY.md)')
   }
 
-  log('info', `active: replayAfter=${replayAfter} mode=${replayMode} reanchorAfter=${reanchorAfter} readReplay=${readReplayMode}@${readReplayWindowMs} receiptCheck=${receiptCheck}(operator-only) sideEffect=${sideEffectPolicy}@${sideEffectFoldWindowMs}ms turnEnd=on fallback=${fallbackEnabled}@${fallbackMaxPerTurn}/turn envDisable=${process.env.DGS_DISABLE === '1'}`)
+  log('info', `active: replayAfter=${replayAfter} mode=${replayMode} reanchorAfter=${reanchorAfter} staleWriteHint=${staleWriteHint} readReplay=${readReplayMode}@${readReplayWindowMs} receiptCheck=${receiptCheck}(operator-only) sideEffect=${sideEffectPolicy}@${sideEffectFoldWindowMs}ms turnEnd=on fallback=${fallbackEnabled}@${fallbackMaxPerTurn}/turn envDisable=${process.env.DGS_DISABLE === '1'}`)
 }
 
 /**

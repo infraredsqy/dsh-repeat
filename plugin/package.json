@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-gateway-stabilizer",
-  "version": "4.0.1",
+  "version": "4.0.2",
   "private": true,
   "license": "MIT",
   "author": "Infrareds <infraredsaw@gmail.com>",

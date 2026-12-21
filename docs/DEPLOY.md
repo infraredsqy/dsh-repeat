@@ -64,7 +64,7 @@ ln -sfn <DSH_INSTALL_DIR>/node_modules/@deepseek-ai node_modules/@deepseek-ai
 
    （另有 `loader/volatile-update` 与 `dispose` 两个 Cordis 生命周期事件，以及 `systemPrompt.section` 服务。）
 3. 钩子都在 → 插件无需改动；事件改名或决策契约变 → 改 `plugin/index.js` 对应缝，重跑至绿。
-4. 运行态探针（每次重装/重启后，约 30 秒）：同参数 read 同一文件两次 → 第二次带 `[dsh-gateway-stabilizer] replayed:` 横幅且未重执行 = 重放路径在场。
+4. 运行态探针（每次重装/重启后，约 30 秒）：同参数 read 同一文件两次 → 第二次带 `[dsh-gateway-stabilizer] replayed:` 横幅且未重执行 = 重放路径在场；write 一个探针文件后对它发必失败的 edit → 错误带 `stale-write-suspected` = 失败写入提示路径在场。
 
 ## 内网边界（诚实清单）
 

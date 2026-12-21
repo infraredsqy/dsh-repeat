@@ -19,6 +19,8 @@ section('Tier D: config validation fails loud')
 check('replayAfter < 2 throws', throwsMatching({ replayAfter: 1 }, /invalid replayAfter/))
 check('replayMode bogus throws', throwsMatching({ replayMode: 'sometimes' }, /invalid replayMode/))
 check('reanchorAfter < 3 throws', throwsMatching({ reanchorAfter: 2 }, /invalid reanchorAfter/))
+check('staleWriteHint bogus throws', throwsMatching({ staleWriteHint: 'deny' }, /invalid staleWriteHint/))
+check('staleWriteWindowMs < 1000 throws', throwsMatching({ staleWriteWindowMs: 500 }, /invalid staleWriteWindowMs/))
 
 section('Tier D: v2.0.0 fail-loud validation')
 

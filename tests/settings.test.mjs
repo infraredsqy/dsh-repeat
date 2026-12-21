@@ -770,8 +770,8 @@ section('S8: package declaration and boot-time env facts')
         else process.env.DGS_DISABLE = prevOff
       }
     })())
-  check('version bumped to 4.0.1 after removing fuzzy heuristics',
-    pkg.version === '4.0.1' && pkg.description.includes('TURN_END') && pkg.description.includes('turn_end'))
+  check('version bumped to 4.0.2 restoring deterministic stale-write hint',
+    pkg.version === '4.0.2' && pkg.description.includes('TURN_END') && pkg.description.includes('turn_end'))
 }
 
 // ---------------------------------------------------------------------------
