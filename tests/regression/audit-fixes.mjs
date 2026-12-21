@@ -265,6 +265,68 @@ section('Audit: streams, turn-end isolation, volatile guards')
   check('wrapStreamForMarker drops trailing marker in delta-only stream before finish',
     recDeltaOnlyTail.hadMarker === true && deltaOnlyTailText === 'Done.\n')
 
+  const recTickClose = { hadMarker: false, hadToolCall: false }
+  const tickCloseRun = await drain(wrapStreamForMarker((async function* () {
+    yield { type: 'text-delta', index: 0, text: 'Done.\n`<<<TURN_END>>>`' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })(), recTickClose))
+  const tickCloseText = tickCloseRun.out.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+  check('wrapStreamForMarker strips trailing backtick-wrapped marker in delta-only stream',
+    recTickClose.hadMarker === true && tickCloseText === 'Done.\n')
+
+  const recTickThree = { hadMarker: false, hadToolCall: false }
+  const tickThreeRun = await drain(wrapStreamForMarker((async function* () {
+    yield { type: 'text-delta', index: 0, text: 'Done `' }
+    yield { type: 'text-delta', index: 0, text: '<<<TURN_END>>>' }
+    yield { type: 'text-delta', index: 0, text: '`' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })(), recTickThree))
+  const tickThreeText = tickThreeRun.out.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+  check('wrapStreamForMarker strips tick + marker + tick split without leaking orphan backtick',
+    recTickThree.hadMarker === true && tickThreeText === 'Done ')
+
+  const recTickChar = { hadMarker: false, hadToolCall: false }
+  const tickCharRun = await drain(wrapStreamForMarker((async function* () {
+    for (const ch of 'Done.\n`<<<TURN_END>>>`') yield { type: 'text-delta', index: 0, text: ch }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })(), recTickChar))
+  const tickCharText = tickCharRun.out.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+  check('wrapStreamForMarker strips backtick-wrapped marker streamed char by char',
+    recTickChar.hadMarker === true && tickCharText === 'Done.\n')
+
+  const recTickMid = { hadMarker: false, hadToolCall: false }
+  const tickMidRun = await drain(wrapStreamForMarker((async function* () {
+    yield { type: 'text-delta', index: 0, text: 'Done `' }
+    yield { type: 'text-delta', index: 0, text: '<<<TURN_END>>>' }
+    yield { type: 'text-delta', index: 0, text: '` more' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })(), recTickMid))
+  const tickMidText = tickMidRun.out.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+  check('wrapStreamForMarker preserves split backticked marker followed by more text',
+    recTickMid.hadMarker === false && tickMidText === 'Done `<<<TURN_END>>>` more')
+
+  const recTickMissingCloseEnd = { hadMarker: false, hadToolCall: false }
+  const tickMissingCloseEndRun = await drain(wrapStreamForMarker((async function* () {
+    yield { type: 'text-delta', index: 0, text: 'Done.\n`' }
+    yield { type: 'text-delta', index: 0, text: '<<<TURN_END>>>' }
+    yield { type: 'block-end', index: 0, block: { type: 'text', text: 'Done.\n`<<<TURN_END>>>`' } }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })(), recTickMissingCloseEnd))
+  const tickMissingCloseEndText = tickMissingCloseEndRun.out.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+  check('wrapStreamForMarker drops incomplete paired delta prefix when block-end confirms paired close',
+    recTickMissingCloseEnd.hadMarker === true
+    && tickMissingCloseEndText === 'Done.\n'
+    && tickMissingCloseEndRun.out.find((c) => c.type === 'block-end')?.block?.text === 'Done.\n')
+
+  const recUnmatchedTick = { hadMarker: false, hadToolCall: false }
+  const unmatchedTickRun = await drain(wrapStreamForMarker((async function* () {
+    yield { type: 'text-delta', index: 0, text: 'Done `<<<TURN_END>>>' }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })(), recUnmatchedTick))
+  const unmatchedTickText = unmatchedTickRun.out.filter((c) => c.type === 'text-delta').map((c) => c.text).join('')
+  check('wrapStreamForMarker strips bare marker after unmatched opening backtick and keeps hadMarker true',
+    recUnmatchedTick.hadMarker === true && unmatchedTickText === 'Done `')
+
   const recMismatch = { hadMarker: false, hadToolCall: false }
   const mismatchRun = await drain(wrapStreamForMarker((async function* () {
     yield { type: 'text-delta', index: 0, text: 'foo <<<TURN_END>>>' }
