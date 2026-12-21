@@ -295,9 +295,9 @@ section('S3c: recovery assembly failures retry via microtask/next pre-step and r
     check('the boot failure schedules exactly one microtask retry (it fails too, no self-spin)',
       attempts === 2 && ctx.tools.registered.some(def => def.name === RECOVERY_TOOL_NAME) === false)
     await recordStep(ctx, { turn: 1, step: 1 })
-    check('the next pre-step automatically retries registration and heals (tool declared, attempt 3)',
-      attempts === 3 && ctx.tools.registered.some(def => def.name === RECOVERY_TOOL_NAME) === true
-      && ctx.logs.some(line => line.includes('recovery tool registered (pre-step)')))
+    check('the next pre-step automatically retries registration and heals (both protocol tools declared, attempts 3+4)',
+      attempts === 4 && ctx.tools.registered.some(def => def.name === RECOVERY_TOOL_NAME) === true
+      && ctx.logs.some(line => line.includes('recovery tool registered (pre-step')))
   }
   {
     const ctx = stubCtx()
@@ -321,21 +321,21 @@ section('S3c: recovery assembly failures retry via microtask/next pre-step and r
     check('boot: recovery tool registered before any failure', ctx.tools.registered.some(def => def.name === RECOVERY_TOOL_NAME))
     updateVolatile(refs.fallbackContinue, createVolatile(false))
     emitVolatileUpdate(ctx, [['fallbackContinue']])
-    check('dispose throw: logged honestly, declaration may remain stale, unregistered line is NOT emitted',
+    check('dispose throw: logged honestly, failing tool remains stale, succeeding sibling is disposed once, unregistered line is NOT emitted',
       ctx.tools.registered.some(def => def.name === RECOVERY_TOOL_NAME) === true
-      && disposeAttempts === 1
+      && disposeAttempts === 2
       && ctx.logs.some(line => line.includes('recovery tool disposal failed') && line.includes('dispose boom'))
       && !ctx.logs.some(line => line.includes('recovery tool unregistered')))
     await tick()
-    check('the microtask retry succeeds before the next pre-step captures declarations (stale tool removed)',
-      disposeAttempts === 2
+    check('the microtask retry only retries the failing handle (stale tool removed, no double-dispose)',
+      disposeAttempts === 3
       && ctx.tools.registered.some(def => def.name === RECOVERY_TOOL_NAME) === false
-      && ctx.logs.some(line => line.includes('recovery tool unregistered (retry)')))
+      && ctx.logs.some(line => line.includes('recovery tool unregistered (retry')))
     await recordStep(ctx, { turn: 1, step: 1 })
     check('a healed disposal is not repeated by the next pre-step',
-      disposeAttempts === 2
+      disposeAttempts === 3
       && ctx.tools.registered.some(def => def.name === RECOVERY_TOOL_NAME) === false
-      && !ctx.logs.some(line => line.includes('recovery tool unregistered (pre-step)')))
+      && !ctx.logs.some(line => line.includes('recovery tool unregistered (pre-step')))
   }
 }
 
@@ -770,8 +770,8 @@ section('S8: package declaration and boot-time env facts')
         else process.env.DGS_DISABLE = prevOff
       }
     })())
-  check('version bumped to 3.7.1 for plain-text marker prompt and backtick-wrapped close handling',
-    pkg.version === '3.7.1' && pkg.description.includes('TURN_END'))
+  check('version bumped to 4.0.0 for dual-exit turn_end tool using native concludeTurn',
+    pkg.version === '4.0.0' && pkg.description.includes('TURN_END') && pkg.description.includes('turn_end'))
 }
 
 // ---------------------------------------------------------------------------

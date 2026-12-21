@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-gateway-stabilizer",
-  "version": "3.7.1",
+  "version": "4.0.0",
   "private": true,
   "license": "MIT",
   "author": "Infrareds <infraredsaw@gmail.com>",
@@ -8,7 +8,7 @@
     "legndy"
   ],
   "type": "module",
-  "description": "Clean-view gateway shock absorber for DeepSeek Harness: silent same-signature deduplication/replay/fold, write fingerprints, card idempotency, destructive near-duplicate guard, operator-only settlement gap watchdog on final llm/stream requests, and the always-on <<<TURN_END>>> protocol with turn_continue fallback continuation.",
+  "description": "Clean-view gateway shock absorber for DeepSeek Harness: silent same-signature deduplication/replay/fold, write fingerprints, card idempotency, destructive near-duplicate guard, operator-only settlement gap watchdog on final llm/stream requests, and the always-on <<<TURN_END>>> protocol with turn_continue fallback continuation and native concludeTurn-backed turn_end dual exit.",
   "exports": {
     ".": "./index.js",
     "./client": "./lib/client.js"

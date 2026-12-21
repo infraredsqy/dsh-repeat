@@ -72,11 +72,17 @@ import { V3_TURN_END_MARKER, endsWithClosingMarker } from './turn-end.js'
 /** The dedicated, side-effect-free recovery tool declared in every request. */
 export const RECOVERY_TOOL_NAME = 'turn_continue'
 
+/** The optional direct-closing tool (v4.0.0), offered only in `has-text` recovery. */
+export const TURN_END_TOOL_NAME = 'turn_end'
+
 /** Recognizable prefix of every synthesized call id. */
 export const RECOVERY_CALL_ID_PREFIX = 'dgs-continue-'
 
 /** Short marker that opens the recovery tool's model-visible result text. */
 export const RECOVERY_RESULT_MARKER = '[dgs-continue-turn]'
+
+/** Short marker that opens the direct-closing tool's model-visible result text. */
+export const TURN_END_RESULT_MARKER = '[dgs-turn-end]'
 
 /**
  * Hard cap for unconsumed callId -> closure-shape entries inside one session
@@ -153,6 +159,17 @@ export const RECOVERY_TOOL_DESCRIPTION =
   'Internal continuation-protocol handshake channel (system-invoked only). Do NOT call this tool yourself; it performs no action and changes no state.'
 
 /**
+ * Neutral description for `turn_end` (v4.0.0). Kept out of the system prompt so
+ * healthy turns continue closing with the plain-text marker; explains clearly
+ * what the tool does, when NOT to call it, and the same-batch hazard.
+ */
+export const TURN_END_TOOL_DESCRIPTION = [
+  'Immediately and unconditionally ends the current turn as soon as this call returns — you will NOT receive another step to write a reply or read any tool output.',
+  'Do NOT call this tool during normal turns, do NOT call it before the user has received your complete answer, and NEVER call it alongside other tools in the same batch (their outputs will go unread).',
+  `Only call this tool alone when a ${RECOVERY_TOOL_NAME} protocol reminder explicitly offers it because your answer was already delivered and you only need to close the turn.`,
+].join(' ')
+
+/**
  * Shape-aware protocol text carried by the recovery tool's result.
  *
  * Different incomplete closures put the model in very different traps, so one
@@ -186,7 +203,7 @@ export function recoveryProtocolText(shape) {
         'Protocol reminder: your previous message was delivered to the user, but it did not end with the plain-text closing line.',
         `Do NOT call ${RECOVERY_TOOL_NAME} directly.`,
         'Do NOT repeat, summarize, expand, or re-answer what you already wrote.',
-        `If your task is complete, reply with ONLY a single plain-text line containing ${V3_TURN_END_MARKER} (no backticks, quotes, code formatting, lead-in text, or colon).`,
+        `If your task is complete, either reply with ONLY a single plain-text line containing ${V3_TURN_END_MARKER} (no backticks, quotes, code formatting, lead-in text, or colon), or call ${TURN_END_TOOL_NAME} alone (no other tool calls, no extra text) to end this turn immediately.`,
         'If you still need tools, emit the required tool calls directly now; several calls may be emitted together in one batch.',
       ].join(' ')
     case 'no-text':
@@ -267,6 +284,61 @@ export function buildRecoveryToolDefinition(state) {
       },
       render(_args, value) {
         return [{ type: 'text', text: `${RECOVERY_RESULT_MARKER} ${recoveryProtocolText(value?.shape)}` }]
+      },
+    },
+  }
+}
+
+/**
+ * The direct-closing tool definition (v4.0.0): calls DSH's native
+ * `exec.concludeTurn()` so the turn ends immediately after this tool result
+ * commits — zero extra model round trip, no stream swallowing.
+ *
+ * When a runtime lacks `exec.concludeTurn`, returns `{ concluded: false }`
+ * and renders the plain-text marker instruction honestly instead of pretending
+ * the turn ended.
+ *
+ * @param {{ onConclude?: (sessionId: string) => void }} [options]
+ */
+export function buildTurnEndToolDefinition({ onConclude } = {}) {
+  return {
+    name: TURN_END_TOOL_NAME,
+    description: TURN_END_TOOL_DESCRIPTION,
+    parameters: { type: 'object', properties: {}, additionalProperties: false },
+    host: 'independent',
+    async execute(_args, exec) {
+      if (typeof exec?.concludeTurn !== 'function') {
+        return { concluded: false }
+      }
+      exec.concludeTurn()
+      const sessionId = exec?.agent?.session?.id
+      if (sessionId !== undefined && sessionId !== null && typeof onConclude === 'function') {
+        try {
+          onConclude(String(sessionId))
+        } catch {
+          // Bookkeeping must never turn a concluded call into a tool failure
+          // (DSH drops `concludesTurn` on ToolExecutionFailure).
+        }
+      }
+      return { concluded: true }
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          concluded: { type: 'boolean' },
+        },
+        required: ['concluded'],
+        additionalProperties: false,
+      },
+      render(_args, value) {
+        if (value?.concluded === true) {
+          return [{ type: 'text', text: `${TURN_END_RESULT_MARKER} Turn concluded. No further output is needed.` }]
+        }
+        return [{
+          type: 'text',
+          text: `${TURN_END_RESULT_MARKER} Direct turn conclusion is unavailable here; reply with ONLY a single plain-text line containing ${V3_TURN_END_MARKER} (no backticks, quotes, code formatting, lead-in text, or colon).`,
+        }]
       },
     },
   }

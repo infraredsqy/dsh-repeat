@@ -1,4 +1,4 @@
-/* @local/dsh-gateway-stabilizer — 设置页客户端半侧（v3.7.1）。
+/* @local/dsh-gateway-stabilizer — 设置页客户端半侧（v4.0.0）。
  *
  * 手写、免构建、零新增运行时依赖的 DSH client 模块：lazy-CJS factory 格式
  * （注册进 window.__ModuleLoader__，页面按需物化），React 取自 DSH 共享模块
@@ -50,7 +50,7 @@ const DEFAULT_EXCLUDE = [
   "wait_agent", "job_output", "job_list", "job_kill",
   "terminal_read", "terminal_send", "terminal_signal",
   "user_terminal_read", "ask_user_question",
-  "turn_continue",
+  "turn_continue", "turn_end",
 ];
 
 const DEFAULT_CFG = {

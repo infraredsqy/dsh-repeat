@@ -74,14 +74,18 @@ import {
 import { runPreStep } from './regression/fixtures.mjs'
 import {
   RECOVERY_TOOL_NAME,
+  TURN_END_TOOL_NAME,
   RECOVERY_CALL_ID_PREFIX,
   RECOVERY_RESULT_MARKER,
+  TURN_END_RESULT_MARKER,
   RECOVERY_TOOL_DESCRIPTION,
+  TURN_END_TOOL_DESCRIPTION,
   RECOVERY_SHAPES,
   MAX_PENDING_RECOVERY_SHAPES,
   V3_TURN_END_MARKER,
   MAX_FALLBACK_SESSIONS,
   buildRecoveryToolDefinition,
+  buildTurnEndToolDefinition,
   judgeStepClosure,
   recordLoopStep,
   recoveryProtocolText,
@@ -1018,6 +1022,131 @@ section('F16: shape-aware recovery prompts — distinct guidance, consume-once, 
   recordLoopStep(state, 'sess-cap', { turn: 2, step: 1 })
   check('turn boundary clears unconsumed pendingShapes immediately',
     shard.pendingShapes.size === 0)
+}
+
+section('F17: v4.0.0 dual-exit turn_end tool — concludeTurn, guard isolation, symmetric assembly, prompt discipline')
+{
+  const forbidden = /\b(try again|gateway|retry|retried|retries|attempt|fallback|upstream|network|swallow(?:ed)?|drop(?:ped)?|lost|cut off)\b/i
+
+  // Prompt & schema discipline: only has-text offers turn_end alongside the marker.
+  check('has-text offers both plain-text marker and turn_end alone',
+    recoveryProtocolText('has-text').includes(V3_TURN_END_MARKER)
+    && recoveryProtocolText('has-text').includes(`call ${TURN_END_TOOL_NAME} alone`))
+  for (const shape of ['no-text', 'missing-tool-call', 'missing-tool-call-with-text', undefined]) {
+    check(`prompt[${shape ?? 'default'}] does NOT mention ${TURN_END_TOOL_NAME}`,
+      !recoveryProtocolText(shape).includes(TURN_END_TOOL_NAME))
+  }
+  check('turn_end description warns against normal/premature/batched calls and uses no fault/retry nouns',
+    TURN_END_TOOL_DESCRIPTION.includes('Do NOT call this tool during normal turns')
+    && TURN_END_TOOL_DESCRIPTION.includes('NEVER call it alongside other tools in the same batch')
+    && TURN_END_TOOL_DESCRIPTION.includes(RECOVERY_TOOL_NAME)
+    && !forbidden.test(TURN_END_TOOL_DESCRIPTION))
+
+  // Registration & system-prompt cleanliness: registered with fallback, absent from V3_SECTION_TEXT.
+  const ctx = guardCtx()
+  const turnEndDefs = ctx.tools.registered.filter(def => def.name === TURN_END_TOOL_NAME)
+  check('turn_end registered exactly once when fallback is active, and NOT taught in V3_SECTION_TEXT',
+    turnEndDefs.length === 1
+    && turnEndDefs[0].description === TURN_END_TOOL_DESCRIPTION
+    && !ctx.systemPrompt.sections[0].text().includes(TURN_END_TOOL_NAME))
+
+  const offCtx = guardCtx({ fallbackContinue: false })
+  check('fallback off at boot: turn_end is NOT registered either',
+    offCtx.tools.registered.some(def => def.name === TURN_END_TOOL_NAME) === false)
+
+  // Execution semantics: native concludeTurn(), honest fallback when absent, error-proof onConclude.
+  let concludedCalls = 0
+  let onConcludeArg = null
+  const turnEndTool = buildTurnEndToolDefinition({ onConclude: (sid) => { onConcludeArg = sid } })
+  const okVal = await turnEndTool.execute({}, {
+    agent: { session: { id: 'sess-end' } },
+    concludeTurn() { concludedCalls += 1 },
+  })
+  const okText = turnEndTool.output.render({}, okVal).map(b => b.text).join('\n')
+  check('turn_end.execute calls exec.concludeTurn() and notifies onConclude with sessionId',
+    concludedCalls === 1 && okVal.concluded === true && onConcludeArg === 'sess-end'
+    && okText.startsWith(TURN_END_RESULT_MARKER) && !forbidden.test(okText))
+
+  const noApiVal = await turnEndTool.execute({}, { agent: { session: { id: 'sess-old' } } })
+  const noApiText = turnEndTool.output.render({}, noApiVal).map(b => b.text).join('\n')
+  check('turn_end.execute without exec.concludeTurn returns concluded=false and points back to marker',
+    noApiVal.concluded === false
+    && noApiText.includes(V3_TURN_END_MARKER)
+    && !noApiText.includes(`\`${V3_TURN_END_MARKER}\``)
+    && !forbidden.test(noApiText))
+
+  let throwingConcludeCalls = 0
+  const throwingHookTool = buildTurnEndToolDefinition({ onConclude: () => { throw new Error('hook boom') } })
+  const hookRes = await throwingHookTool.execute({}, {
+    agent: { session: { id: 'sess-hook' } },
+    concludeTurn() { throwingConcludeCalls += 1 },
+  })
+  check('onConclude throwing never fails turn_end (preserves concludesTurn)',
+    throwingConcludeCalls === 1 && hookRes.concluded === true)
+
+  // Guard isolation: forcing turn_end into every user list never replays or banners it.
+  const isoCtx = guardCtx({
+    replayInclude: [TURN_END_TOOL_NAME, '*'],
+    replayExclude: [],
+    fingerprintTools: [TURN_END_TOOL_NAME],
+    readReplayTools: [TURN_END_TOOL_NAME],
+    sideEffectTools: [TURN_END_TOOL_NAME],
+  })
+  const isoDef = isoCtx.tools.registered.find(def => def.name === TURN_END_TOOL_NAME)
+  const isoPipeline = new MiniPipeline(isoCtx, new Map([[TURN_END_TOOL_NAME, isoDef]]))
+  let isoConcludes = 0
+  const isoAgent = { id: 'agent-iso', session: { id: 'sess-iso-end' } }
+  const runIso = async (callId) => {
+    const origExec = isoDef.execute
+    isoDef.execute = async (args, exec) => origExec(args, { ...exec, concludeTurn() { isoConcludes += 1 } })
+    try {
+      return await isoPipeline.run({ callId, name: TURN_END_TOOL_NAME, arguments: {}, agent: isoAgent })
+    } finally {
+      isoDef.execute = origExec
+    }
+  }
+  const i1 = await runIso('te-1')
+  const i2 = await runIso('te-2')
+  check('turn_end bypasses replay/fold even when forced into every user tool list',
+    isoPipeline.bodyCount(TURN_END_TOOL_NAME) === 2
+    && isoConcludes === 2
+    && i1.content[0].text.startsWith(TURN_END_RESULT_MARKER)
+    && i2.content[0].text.startsWith(TURN_END_RESULT_MARKER)
+    && isoCtx.logs.every(line => !line.includes(`replay ${TURN_END_TOOL_NAME}`)))
+
+  // agent/turn-stopping accounting: concluded via turn_end logs clean stop, no compliance miss.
+  const stopCtx = guardCtx()
+  const stripper = stopCtx.listeners.get('llm/stream')[0]
+  await drain(stripper(loopRequest({ sessionId: 'sess-te-log' }), async function* inner() {
+    yield text(0, 'Here is your answer.')
+    yield textEnd(0, 'Here is your answer.')
+    yield stop()
+  }))
+  const stopTurnEnd = stopCtx.tools.registered.find(def => def.name === TURN_END_TOOL_NAME)
+  await stopTurnEnd.execute({}, {
+    agent: { session: { id: 'sess-te-log' } },
+    concludeTurn() {},
+  })
+  const stopListener = stopCtx.listeners.get('agent/turn-stopping')[0]
+  stopListener({ agent: { id: 'a-te', session: { id: 'sess-te-log' } }, turn: 9, signal: undefined })
+  check('agent/turn-stopping logs clean conclusion via turn_end and NOT compliance miss',
+    stopCtx.logs.some(line => line.includes(`concluded via ${TURN_END_TOOL_NAME}`) && line.includes('turn=9'))
+    && stopCtx.logs.every(line => !line.includes('compliance miss')))
+
+  // Partial registration rollback: if turn_end register throws, turn_continue is rolled back too.
+  const rbCtx = stubCtx()
+  rbCtx.systemPrompt = { sections: [], section() {} }
+  const realRegister = rbCtx.tools.register.bind(rbCtx.tools)
+  let rbDisposed = 0
+  rbCtx.tools.register = (def) => {
+    if (def.name === TURN_END_TOOL_NAME) throw new Error('turn_end register fail')
+    const dispose = realRegister(def)
+    return () => { rbDisposed += 1; dispose() }
+  }
+  guard.apply(rbCtx, {})
+  check('partial register failure rolls back turn_continue cleanly (neither tool remains registered)',
+    rbCtx.tools.registered.length === 0 && rbDisposed === 1
+    && rbCtx.logs.some(line => line.includes('turn_end register fail')))
 }
 
 // midPointExit exits 1 with the failure list when anything above failed;
