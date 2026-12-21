@@ -11,7 +11,7 @@ export const V3_SECTION_TEXT = [
   '- When you plan to END this turn without any further tool call, your reply MUST end with a final line containing exactly <<<TURN_END>>>.',
   '- Output the marker as plain text only; never wrap it in backticks, quotes, or any other code formatting.',
   '- When you plan to call a tool, do NOT emit the marker.',
-  '- The marker is machine-readable, stripped before the user sees it, and only means "this turn is complete".',
+  '- The marker is a machine-readable end-of-turn delimiter stripped before display, not part of your answer; emit it directly with no lead-in phrase, explanation, or trailing colon.',
 ].join('\n')
 
 /**

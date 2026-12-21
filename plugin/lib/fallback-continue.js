@@ -186,7 +186,7 @@ export function recoveryProtocolText(shape) {
         'Protocol reminder: your previous message was delivered to the user, but it did not end with the plain-text closing line.',
         `Do NOT call ${RECOVERY_TOOL_NAME} directly.`,
         'Do NOT repeat, summarize, expand, or re-answer what you already wrote.',
-        `If your task is complete, reply with ONLY a single plain-text line containing ${V3_TURN_END_MARKER} (no backticks, quotes, or code formatting).`,
+        `If your task is complete, reply with ONLY a single plain-text line containing ${V3_TURN_END_MARKER} (no backticks, quotes, code formatting, lead-in text, or colon).`,
         'If you still need tools, emit the required tool calls directly now; several calls may be emitted together in one batch.',
       ].join(' ')
     case 'no-text':
@@ -211,13 +211,13 @@ export function recoveryProtocolText(shape) {
         `Do NOT call ${RECOVERY_TOOL_NAME} directly.`,
         'Do NOT assume those calls ran, and do NOT repeat, summarize, expand, or re-answer the text already shown above.',
         'Emit the required tool calls directly now (several calls may be emitted together in one batch).',
-        `If no tools are actually needed, reply with ONLY a single plain-text line containing ${V3_TURN_END_MARKER} (no backticks, quotes, or code formatting).`,
+        `If no tools are actually needed, reply with ONLY a single plain-text line containing ${V3_TURN_END_MARKER} (no backticks, quotes, code formatting, lead-in text, or colon).`,
       ].join(' ')
     default:
       return [
         'Protocol reminder: the previous output ended without a valid closing — it did not end with the turn-end marker.',
         `Do NOT call ${RECOVERY_TOOL_NAME} directly.`,
-        `If the work is complete, any text already shown above has been delivered to the user — do not repeat, summarize, expand, or re-answer it; reply with only a single plain-text line containing ${V3_TURN_END_MARKER} (no backticks, quotes, or code formatting).`,
+        `If the work is complete, any text already shown above has been delivered to the user — do not repeat, summarize, expand, or re-answer it; reply with only a single plain-text line containing ${V3_TURN_END_MARKER} (no backticks, quotes, code formatting, lead-in text, or colon).`,
         'If tools are still needed, emit the required tool calls directly now; several calls may be emitted together in one batch.',
       ].join(' ')
   }
