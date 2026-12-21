@@ -139,9 +139,11 @@ export const RECOVERY_TOOL_DESCRIPTION =
 /**
  * The FIXED three-layer protocol text carried by the recovery tool's result:
  * (1) the previous output did not end with the turn-end marker; (2) do NOT
- * call turn_continue directly; (3) if the work is complete, print the marker
- * alone on its own final line as plain text (never backtick-wrapped); (4) if
- * tools are still needed, emit the needed calls directly, batching allowed.
+ * call turn_continue directly; (3) if the work is complete, treat any text
+ * already shown as delivered (do not repeat, summarize, expand, or re-answer
+ * it) and reply with only the marker as plain text (never backtick-wrapped);
+ * (4) if tools are still needed, emit the needed calls directly, batching
+ * allowed.
  * Wording freeze (docs spec): no "try again", no gateway/retry/attempt/
  * fallback counting, no infrastructure fault nouns.
  */
@@ -149,7 +151,7 @@ export function recoveryProtocolText() {
   return [
     'Protocol reminder: the previous output ended without a valid closing — it did not end with the turn-end marker.',
     `Do NOT call ${RECOVERY_TOOL_NAME} directly.`,
-    `If the work is complete, print ${V3_TURN_END_MARKER} alone on its own final line, as plain text — never wrapped in backticks or code formatting.`,
+    `If the work is complete, any text already shown above has been delivered to the user — do not repeat, summarize, expand, or re-answer it; reply with only a single plain-text line containing ${V3_TURN_END_MARKER} (no backticks, quotes, or code formatting).`,
     'If tools are still needed, emit the required tool calls directly now; several calls may be emitted together in one batch.',
   ].join(' ')
 }

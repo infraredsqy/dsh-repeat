@@ -805,6 +805,12 @@ section('F13: user list overrides cannot pull the recovery tool into any guard')
     ctx.logs.every(line => !line.includes(`replay ${RECOVERY_TOOL_NAME}`)
       && !line.includes('replay result stamped')
       && !line.includes('side-effect fold')))
+  const protoText = recoveryProtocolText()
+  check('recovery protocol text instructs not to repeat delivered text and keeps plain-text marker only',
+    protoText.includes('already shown above has been delivered')
+    && protoText.includes('do not repeat, summarize, expand, or re-answer it')
+    && protoText.includes(`a single plain-text line containing ${V3_TURN_END_MARKER}`)
+    && !protoText.includes(`\`${V3_TURN_END_MARKER}\``))
 }
 
 section('F14: capacity eviction is LRU-by-touch and spares the live request session')
