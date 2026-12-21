@@ -1,4 +1,4 @@
-/* @local/dsh-gateway-stabilizer — 设置页客户端半侧（v4.0.2）。
+/* @local/dsh-gateway-stabilizer — 设置页客户端半侧（v4.1.0）。
  *
  * 手写、免构建、零新增运行时依赖的 DSH client 模块：lazy-CJS factory 格式
  * （注册进 window.__ModuleLoader__，页面按需物化），React 取自 DSH 共享模块
@@ -55,7 +55,8 @@ const DEFAULT_EXCLUDE = [
 
 const DEFAULT_CFG = {
   fallbackContinue: true,
-  fallbackMaxPerTurn: 3,
+  fallbackMaxConsecutive: 5,
+  fallbackSilentRetryDelayMs: 500,
   replayMode: "all",
   replayAfter: 2,
   readReplayMode: "replay",
@@ -199,7 +200,7 @@ function deriveGroups(value, userLayer, opts) {
     userObj,
     ["replayMode", "replayAfter", "readReplayMode", "sideEffectPolicy"],
   );
-  const fallbackOverrides = countCustomFields(value, userObj, ["fallbackMaxPerTurn"]);
+  const fallbackOverrides = countCustomFields(value, userObj, ["fallbackMaxConsecutive", "fallbackSilentRetryDelayMs"]);
   const advancedOverrides = countCustomFields(value, userObj, ["receiptCheck", "replayExclude"]);
 
   const replayTag = replayAnnotateOnly
@@ -313,14 +314,25 @@ function deriveGroups(value, userLayer, opts) {
           : null,
         controls: [
           {
-            field: "fallbackMaxPerTurn",
+            field: "fallbackMaxConsecutive",
             kind: "number",
             min: 1,
             unit: "次",
-            value: pick(value && value.fallbackMaxPerTurn, 3),
-            label: "每回合上限",
+            value: pick(value && value.fallbackMaxConsecutive, 5),
+            label: "连续恢复上限",
             tag: null,
-            desc: "单回合最多注入次数，超限后报错并交由人工处理。",
+            desc: "单段连续失败最多挽救次数（第 1 次注入 turn_continue，其余原样重发；成功后归零，不限整轮总次数）。",
+            disabled: locked || !fallbackOn,
+          },
+          {
+            field: "fallbackSilentRetryDelayMs",
+            kind: "number",
+            min: 0,
+            unit: "毫秒",
+            value: pick(value && value.fallbackSilentRetryDelayMs, 500),
+            label: "隐式重发间隔",
+            tag: null,
+            desc: "连续第 2 次起原样重发前的等待时间（独立于 DSH 退避；0 为立即重发）。",
             disabled: locked || !fallbackOn,
           },
         ],

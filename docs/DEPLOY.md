@@ -11,7 +11,7 @@
 
 ## 必配：避免 `repeat-tool-reminder` 误报 `turn_continue` / `turn_end`
 
-启用残缺续走（默认 `fallbackContinue: true`）后，若 profile 同时装有 DSH 基础包的 `@deepseek-ai/dsh-repeat-tool-reminder`，请把 `turn_continue` 和 `turn_end` 都加入它的 `config.exclude`（默认阈值 `[3, 5, 8]` 与插件默认 `fallbackMaxPerTurn: 3` 撞点，连救 3 次会注入误导性的重复调用警告；`turn_end` 也可能在多轮收尾时被计入重复提示）。
+启用残缺续走（默认 `fallbackContinue: true`）后，若 profile 同时装有 DSH 基础包的 `@deepseek-ai/dsh-repeat-tool-reminder`，请把 `turn_continue` 和 `turn_end` 都加入它的 `config.exclude`（长回合多段独立残缺或 `turn_end` 多轮收尾仍可能撞上重复提示默认阈值 `[3, 5, 8]`，注入误导性的重复调用警告）。
 
 - **必须先读现有配置再整块回写**：DSH 的 `cordis.patch.yml` 对 `config` 做**浅层整块替换**，不是数组追加。安装 agent 或操作者必须先读取当前生效的 `repeat-tool-reminder` 配置，保留既有 `thresholds`、`exclude`、`restartCountAfter`、`argumentsPreviewChars`，仅向 `exclude` 追加 `turn_continue` 与 `turn_end`（若缺失字段再回落到当前 DSH 基础包默认值）：
 
@@ -49,7 +49,7 @@ ln -sfn <DSH_INSTALL_DIR>/node_modules/@deepseek-ai node_modules/@deepseek-ai
 ## 升级循环（DSH 升级后，全程约 10 分钟）
 
 1. 跑回归（命令见根 `REPRODUCE.md`，唯一测试入口）→ 绿 = 无需动作。
-2. 红 = 按稳定锚文本在新版安装树重定位插件挂的 **8 个事件（共 10 个 `ctx.on` 钩子）**：
+2. 红 = 按稳定锚文本在新版安装树重定位插件挂的 **9 个事件（共 11 个 `ctx.on` 钩子）**：
 
    ```sh
    NM="$DSH_INSTALL_DIR/node_modules/@deepseek-ai"   # 源码 checkout 则指到 packages 下同名包
@@ -59,6 +59,7 @@ ln -sfn <DSH_INSTALL_DIR>/node_modules/@deepseek-ai node_modules/@deepseek-ai
    grep -rn "'tools/result'"         "$NM/dsh-tools/src/"
    grep -rn "'agent/pre-step'"       "$NM/dsh-agent-loop/src/"
    grep -rn "'agent/turn-stopping'"  "$NM/dsh-agent-loop/src/"
+   grep -rn "'agent/request-error'"  "$NM/dsh-agent-loop/src/"
    grep -rn "'llm/stream'"           "$NM/"
    ```
 

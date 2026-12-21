@@ -156,10 +156,10 @@ section('S1: volatile projection set (what the settings page may edit)')
   const projected = Object.keys(dict).filter(key => dict[key]?.meta?.volatile === true).sort()
   const expected = [
     'envLockDisable',
-    'fallbackContinue', 'fallbackMaxPerTurn', 'readReplayMode', 'receiptCheck',
+    'fallbackContinue', 'fallbackMaxConsecutive', 'fallbackSilentRetryDelayMs', 'readReplayMode', 'receiptCheck',
     'replayAfter', 'replayExclude', 'replayMode', 'sideEffectPolicy',
   ].sort()
-  check('exactly the 8 exposed switches + 1 env-fact diagnostic are volatile', JSON.stringify(projected) === JSON.stringify(expected))
+  check('exactly the 9 exposed switches + 1 env-fact diagnostic are volatile', JSON.stringify(projected) === JSON.stringify(expected))
   check('non-exposed knobs stay ordinary config (no auto form fields)',
     ['replayInclude', 'fingerprintTools', 'cardTools', 'reanchorAfter']
       .every(key => dict[key]?.meta?.volatile !== true))
@@ -200,7 +200,7 @@ section('S2: DGS_DISABLE boot-level precedence')
 
 section('S3: fallback continue hot off/on (volatile refs, no remount)')
 {
-  const refs = live({ fallbackContinue: true, fallbackMaxPerTurn: 3 })
+  const refs = live({ fallbackContinue: true, fallbackMaxConsecutive: 3, fallbackSilentRetryDelayMs: 0 })
   const ctx = guardCtx(refs)
   await recordStep(ctx, { turn: 1, step: 1 })
   const r1 = await runFallback(ctx, loopRequest(), incomplete)
@@ -227,14 +227,21 @@ section('S3: fallback continue hot off/on (volatile refs, no remount)')
   check('switch back ON in-process: the recovery tool re-registers (back in the declarations)',
     ctx.tools.registered.some(def => def.name === RECOVERY_TOOL_NAME) === true)
 
-  updateVolatile(refs.fallbackMaxPerTurn, createVolatile(1))
-  emitVolatileUpdate(ctx, [['fallbackMaxPerTurn']])
+  updateVolatile(refs.fallbackMaxConsecutive, createVolatile(1))
+  emitVolatileUpdate(ctx, [['fallbackMaxConsecutive']])
   await recordStep(ctx, { turn: 2, step: 1 })
   await runFallback(ctx, loopRequest(), incomplete)
   await recordStep(ctx, { turn: 2, step: 2 })
   const r5 = await runFallback(ctx, loopRequest(), incomplete)
-  check('per-turn budget reads live (1): the second incomplete step ends the turn with the error',
+  check('consecutive cap reads live (1): the second consecutive incomplete step ends the turn with the error',
     r5.error instanceof Error && r5.error.message.includes('fallback budget'))
+  updateVolatile(refs.fallbackSilentRetryDelayMs, createVolatile(250))
+  emitVolatileUpdate(ctx, [['fallbackSilentRetryDelayMs']])
+  check('silent retry delay update is logged as volatile config updated',
+    ctx.logs.some(line => line.includes('volatile config updated: fallbackSilentRetryDelayMs')))
+  const legacyCtx = guardCtx({ fallbackMaxPerTurn: 3 })
+  check('legacy fallbackMaxPerTurn warns as deprecated config key',
+    legacyCtx.logs.some(line => line.includes('deprecated config key') && line.includes('fallbackMaxPerTurn')))
 }
 
 // ---------------------------------------------------------------------------
@@ -243,7 +250,7 @@ section('S3: fallback continue hot off/on (volatile refs, no remount)')
 
 section('S3b: boot-off fallback assembles on a runtime flip (no remount)')
 {
-  const refs = live({ fallbackContinue: false, fallbackMaxPerTurn: 3 })
+  const refs = live({ fallbackContinue: false, fallbackMaxConsecutive: 5, fallbackSilentRetryDelayMs: 500 })
   const ctx = guardCtx(refs)
   check('boot off: no recovery tool registered; the always-on TURN_END protocol section still renders',
     ctx.tools.registered.some(def => def.name === RECOVERY_TOOL_NAME) === false
@@ -316,7 +323,7 @@ section('S3c: recovery assembly failures retry via microtask/next pre-step and r
         dispose()
       }
     }
-    const refs = live({ fallbackContinue: true, fallbackMaxPerTurn: 3 })
+    const refs = live({ fallbackContinue: true, fallbackMaxConsecutive: 3, fallbackSilentRetryDelayMs: 0 })
     guard.apply(ctx, refs)
     check('boot: recovery tool registered before any failure', ctx.tools.registered.some(def => def.name === RECOVERY_TOOL_NAME))
     updateVolatile(refs.fallbackContinue, createVolatile(false))
@@ -495,7 +502,7 @@ section('S7: client module registers the settings.section and writes via configF
   let slotSpec
   let slotComponent
   let snapValue = {
-    fallbackContinue: false, fallbackMaxPerTurn: 3,
+    fallbackContinue: false, fallbackMaxConsecutive: 5, fallbackSilentRetryDelayMs: 500,
     replayMode: 'all', replayAfter: 2, replayExclude: ['wait_agent', 'job_output'],
     readReplayMode: 'replay', sideEffectPolicy: 'fold',
     receiptCheck: 'annotate', envLockDisable: false,
@@ -607,9 +614,10 @@ section('S7: client module registers the settings.section and writes via configF
   const controlByLabel = controlMapOf(expandedTree)
   check('expanding reveals all 3 card bodies',
     collect(expandedTree, el => typeof el?.props?.className === 'string' && el.props.className.includes('dgs-card-body')).length === 3)
-  check('fallbackContinue off disables the per-turn cap control and shows quiet note',
+  check('fallbackContinue off disables both fallback controls and shows quiet note',
     controlByLabel.get('启用续走')?.props?.checked === false
-    && controlByLabel.get('每回合上限')?.props?.disabled === true
+    && controlByLabel.get('连续恢复上限')?.props?.disabled === true
+    && controlByLabel.get('隐式重发间隔')?.props?.disabled === true
     && collect(expandedTree, el => el?.props?.className === 'dgs-card-note')
       .some(el => String(el.props?.children).includes('turn_continue')))
   const excludeBox = controlByLabel.get('排除名单')
@@ -709,13 +717,14 @@ section('S7: client module registers the settings.section and writes via configF
     && model.groups.every(group =>
       (group.master === null || group.master.disabled === true)
       && group.controls.every(control => control.disabled === true)))
-  check('sub-control dependencies: fallback off disables cap, replay chain off disables trigger, all replay off disables master',
-    client.deriveGroups({ fallbackContinue: false }).groups[1].controls[0].disabled === true
+  check('sub-control dependencies: fallback off disables cap & delay, replay chain off disables trigger, all replay off disables master',
+    client.deriveGroups({ fallbackContinue: false }).groups[1].controls.every(c => c.disabled === true)
+    && client.deriveGroups({ fallbackContinue: true }).groups[1].controls.find(c => c.field === 'fallbackSilentRetryDelayMs')?.min === 0
     && client.deriveGroups({ replayMode: 'off' }).groups[0].controls[1].disabled === true
     && client.deriveGroups({ replayMode: 'off', readReplayMode: 'off', sideEffectPolicy: 'off' }).groups[0].master.checked === false)
   check('tool-list parsing: one name per line, blanks dropped',
     JSON.stringify(client.parseToolList(' a\n\nb \nc\n')) === JSON.stringify(['a', 'b', 'c'])
-    && client.isIntAtLeast(2, 2) && !client.isIntAtLeast(1.5, 1) && !client.isIntAtLeast(0, 1))
+    && client.isIntAtLeast(2, 2) && client.isIntAtLeast(0, 0) && !client.isIntAtLeast(1.5, 1) && !client.isIntAtLeast(0, 1))
   check('unchanged-list decision: parsed == current effective value stays silent, any difference writes',
     client.textListEquals(['a', 'b'], ['a', 'b']) === true
     && client.textListEquals(['a', 'b'], ['b', 'a']) === false
@@ -770,8 +779,8 @@ section('S8: package declaration and boot-time env facts')
         else process.env.DGS_DISABLE = prevOff
       }
     })())
-  check('version bumped to 4.0.2 restoring deterministic stale-write hint',
-    pkg.version === '4.0.2' && pkg.description.includes('TURN_END') && pkg.description.includes('turn_end'))
+  check('version bumped to 4.1.0 for independent consecutive silent retries',
+    pkg.version === '4.1.0' && pkg.description.includes('TURN_END') && pkg.description.includes('turn_end') && pkg.description.includes('agent/request-error'))
 }
 
 // ---------------------------------------------------------------------------

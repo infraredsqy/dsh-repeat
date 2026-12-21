@@ -107,9 +107,13 @@ import {
 import {
   RECOVERY_TOOL_NAME,
   TURN_END_TOOL_NAME,
+  SILENT_RETRY_ERROR_CODE,
+  DEFAULT_FALLBACK_MAX_CONSECUTIVE,
+  DEFAULT_SILENT_RETRY_DELAY_MS,
   buildRecoveryToolDefinition,
   buildTurnEndToolDefinition,
   recordLoopStep,
+  waitAbortableDelay,
   wrapStreamForFallback,
 } from './lib/fallback-continue.js'
 
@@ -119,7 +123,7 @@ export const name = 'dsh-gateway-stabilizer'
 export const inject = ['tools']
 
 // ---------------------------------------------------------------------------
-// Plugin apply — the entire harness glue (10 ctx.on registrations)
+// Plugin apply — the entire harness glue (11 ctx.on registrations)
 // ---------------------------------------------------------------------------
 
 /** The replay banner prepended to a cached result's content. */
@@ -200,10 +204,14 @@ export function apply(ctx, config) {
 
   // Incomplete-output fallback continuation switches (default on).
   const fallbackContinue = readLive(cfg.fallbackContinue, true) !== false
-  const fallbackMaxPerTurnRaw = readLive(cfg.fallbackMaxPerTurn, undefined)
-  const fallbackMaxPerTurn = Number.isInteger(fallbackMaxPerTurnRaw) && fallbackMaxPerTurnRaw >= 1
-    ? fallbackMaxPerTurnRaw
-    : 3
+  const fallbackMaxConsecutiveRaw = readLive(cfg.fallbackMaxConsecutive, undefined)
+  const fallbackMaxConsecutive = Number.isInteger(fallbackMaxConsecutiveRaw) && fallbackMaxConsecutiveRaw >= 1
+    ? fallbackMaxConsecutiveRaw
+    : DEFAULT_FALLBACK_MAX_CONSECUTIVE
+  const fallbackSilentRetryDelayMsRaw = readLive(cfg.fallbackSilentRetryDelayMs, undefined)
+  const fallbackSilentRetryDelayMs = Number.isInteger(fallbackSilentRetryDelayMsRaw) && fallbackSilentRetryDelayMsRaw >= 0
+    ? fallbackSilentRetryDelayMsRaw
+    : DEFAULT_SILENT_RETRY_DELAY_MS
 
   // Fail-loud validation (mirrors repeat-tool-reminder's contract).
   if (!Number.isInteger(replayAfter) || replayAfter < 2) {
@@ -287,9 +295,13 @@ export function apply(ctx, config) {
     }
   }
 
-  if (fallbackMaxPerTurnRaw !== undefined
-    && (!Number.isInteger(fallbackMaxPerTurnRaw) || fallbackMaxPerTurnRaw < 1)) {
-    log('warn', `fallbackMaxPerTurn "${fallbackMaxPerTurnRaw}" invalid — falling back to ${fallbackMaxPerTurn} (must be an integer >= 1)`)
+  if (fallbackMaxConsecutiveRaw !== undefined
+    && (!Number.isInteger(fallbackMaxConsecutiveRaw) || fallbackMaxConsecutiveRaw < 1)) {
+    log('warn', `fallbackMaxConsecutive "${fallbackMaxConsecutiveRaw}" invalid — falling back to ${fallbackMaxConsecutive} (must be an integer >= 1)`)
+  }
+  if (fallbackSilentRetryDelayMsRaw !== undefined
+    && (!Number.isInteger(fallbackSilentRetryDelayMsRaw) || fallbackSilentRetryDelayMsRaw < 0)) {
+    log('warn', `fallbackSilentRetryDelayMs "${fallbackSilentRetryDelayMsRaw}" invalid — falling back to ${fallbackSilentRetryDelayMs} (must be an integer >= 0)`)
   }
   const REMOVED_LEGACY_KEYS = [
     'v3Mode', 'v3MaxSteers', 'autoNudge', 'observe',
@@ -297,6 +309,7 @@ export function apply(ctx, config) {
     'destructiveGuard', 'destructivePatterns', 'destructiveSimilarity', 'destructiveWindowMs',
     'cardAnswerReplay', 'cardAnswerWindowMs', 'cardAnswerSimilarity',
     'cardLabelMapping', 'cardLabelMapSimilarity',
+    'fallbackMaxPerTurn',
   ]
   const foundLegacyKeys = REMOVED_LEGACY_KEYS.filter(key => Object.hasOwn(cfg, key) && cfg[key] !== undefined)
   if (foundLegacyKeys.length > 0) {
@@ -367,7 +380,8 @@ export function apply(ctx, config) {
   const liveReplayMode = enumReader(cfg.replayMode, replayMode, ['all', 'mutating', 'off'], 'replayMode')
   const liveReceiptCheck = enumReader(cfg.receiptCheck, receiptCheck, ['off', 'annotate'], 'receiptCheck')
   const liveFallbackContinue = boolReader(cfg.fallbackContinue, fallbackContinue, 'fallbackContinue')
-  const liveFallbackMaxPerTurn = intReader(cfg.fallbackMaxPerTurn, fallbackMaxPerTurn, 1, 'fallbackMaxPerTurn')
+  const liveFallbackMaxConsecutive = intReader(cfg.fallbackMaxConsecutive, fallbackMaxConsecutive, 1, 'fallbackMaxConsecutive')
+  const liveFallbackSilentRetryDelayMs = intReader(cfg.fallbackSilentRetryDelayMs, fallbackSilentRetryDelayMs, 0, 'fallbackSilentRetryDelayMs')
   const liveReplayAfter = intReader(cfg.replayAfter, replayAfter, 2, 'replayAfter')
   // The whole same-signature family reads live from the settings page.
   const liveReadReplayMode = enumReader(cfg.readReplayMode, readReplayMode, ['off', 'annotate', 'replay'], 'readReplayMode')
@@ -1275,6 +1289,7 @@ export function apply(ctx, config) {
   let fallbackToolDispose = undefined
   let fallbackTurnEndToolDispose = undefined
   let fallbackWrapperReady = true
+  let fallbackRequestErrorReady = true
   /** Whether the injection machinery was installed at all (structural). */
   const fallbackStructuralOk = () => v3SectionReady && v3StripperReady && fallbackWrapperReady
   /**
@@ -1359,6 +1374,11 @@ export function apply(ctx, config) {
         return
       }
       fallbackEnabled = false
+      for (const shard of state.fallbackSessions.values()) {
+        shard.streak = 0
+        shard.silentRetries = 0
+        shard.pendingSilentRetry = null
+      }
       fallbackAssemblyError = null
       fallbackAssemblyFailureLogged = null
       log('info', `fallback: recovery tool unregistered (${trigger}) [${RECOVERY_TOOL_NAME}, ${TURN_END_TOOL_NAME}] — absent from subsequent requests; no recording, no injection`)
@@ -1382,11 +1402,33 @@ export function apply(ctx, config) {
     })
   }
   try {
+    ctx.on('agent/request-error', async ({ agent, turn, step, failure, signal }, next) => {
+      if (failure?.code !== SILENT_RETRY_ERROR_CODE) return next()
+      const sid = agent?.session?.id !== undefined && agent?.session?.id !== null
+        ? String(agent.session.id)
+        : null
+      const shard = sid !== null ? state.fallbackSessions.get(sid) : undefined
+      const token = shard?.pendingSilentRetry
+      if (token === null || token === undefined || token.turn !== turn || token.step !== step) {
+        return next()
+      }
+      shard.pendingSilentRetry = null
+      if (signal?.aborted === true || !liveFallbackEngaged()) return undefined
+      const waited = await waitAbortableDelay(token.delayMs, signal)
+      if (!waited || signal?.aborted === true || !liveFallbackEngaged()) return undefined
+      log('info', `fallback: silent retry dispatched (turn=${turn} step=${step} streak=${token.streak} retry=#${token.silentRetry})`)
+      return { kind: 'retry' }
+    })
+  } catch (error) {
+    fallbackRequestErrorReady = false
+    log('warn', `fallback: agent/request-error listener install suppressed (${error instanceof Error ? error.message : String(error)}) — silent retries degraded to explicit injection`)
+  }
+  try {
     ctx.on('llm/stream', (options, next) => {
       // v3.5.0 — the engagement gates read live: TURN_END switched off and/or
       // the switch switched off stops recording AND injecting from the next
-      // stream on; the per-turn budget reads live too. v3.6.0 — turning the
-      // switch ON again at runtime works as well: the tool re-registers via
+      // stream on; the consecutive cap & delay read live too. v3.6.0 — turning
+      // the switch ON again at runtime works as well: the tool re-registers via
       // the volatile-update listener and this wrapper re-engages live.
       if (!liveFallbackEngaged()) return next()
       return wrapStreamForFallback(next(), {
@@ -1397,7 +1439,9 @@ export function apply(ctx, config) {
         sessionId: options?.sessionId ? String(options.sessionId) : null,
         signal: options?.signal,
         declaredTools: Array.isArray(options?.tools) ? options.tools.map(tool => tool?.name) : [],
-        maxPerTurn: liveFallbackMaxPerTurn(),
+        maxConsecutive: liveFallbackMaxConsecutive(),
+        silentRetryDelayMs: liveFallbackSilentRetryDelayMs(),
+        canSilentRetry: fallbackRequestErrorReady,
       })
     })
   } catch (error) {
@@ -1424,7 +1468,7 @@ export function apply(ctx, config) {
     log('info', 'reminder: if @deepseek-ai/dsh-repeat-tool-reminder is active, add "turn_continue" and "turn_end" to its config.exclude to prevent false repeat warnings (see docs/DEPLOY.md)')
   }
 
-  log('info', `active: replayAfter=${replayAfter} mode=${replayMode} reanchorAfter=${reanchorAfter} staleWriteHint=${staleWriteHint} readReplay=${readReplayMode}@${readReplayWindowMs} receiptCheck=${receiptCheck}(operator-only) sideEffect=${sideEffectPolicy}@${sideEffectFoldWindowMs}ms turnEnd=on fallback=${fallbackEnabled}@${fallbackMaxPerTurn}/turn envDisable=${process.env.DGS_DISABLE === '1'}`)
+  log('info', `active: replayAfter=${replayAfter} mode=${replayMode} reanchorAfter=${reanchorAfter} staleWriteHint=${staleWriteHint} readReplay=${readReplayMode}@${readReplayWindowMs} receiptCheck=${receiptCheck}(operator-only) sideEffect=${sideEffectPolicy}@${sideEffectFoldWindowMs}ms turnEnd=on fallback=${fallbackEnabled}@${fallbackMaxConsecutive}/streak:${fallbackSilentRetryDelayMs}ms envDisable=${process.env.DGS_DISABLE === '1'}`)
 }
 
 /**
@@ -1479,9 +1523,10 @@ export { V3_TURN_END_MARKER } from './lib/turn-end.js'
 export {
   RECOVERY_TOOL_NAME, TURN_END_TOOL_NAME, RECOVERY_CALL_ID_PREFIX,
   RECOVERY_RESULT_MARKER, TURN_END_RESULT_MARKER,
+  SILENT_RETRY_ERROR_CODE, DEFAULT_FALLBACK_MAX_CONSECUTIVE, DEFAULT_SILENT_RETRY_DELAY_MS,
   RECOVERY_TOOL_DESCRIPTION, TURN_END_TOOL_DESCRIPTION,
   RECOVERY_SHAPES, MAX_PENDING_RECOVERY_SHAPES,
   recoveryProtocolText, buildRecoveryToolDefinition, buildTurnEndToolDefinition,
-  MAX_FALLBACK_SESSIONS, recordLoopStep, touchFallbackSession,
-  judgeStepClosure, synthesizeRecoveryCall, wrapStreamForFallback,
+  MAX_FALLBACK_SESSIONS, recordLoopStep, touchFallbackSession, resetRecoveryStreak,
+  waitAbortableDelay, judgeStepClosure, synthesizeRecoveryCall, wrapStreamForFallback,
 } from './lib/fallback-continue.js'

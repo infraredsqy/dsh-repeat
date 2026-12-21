@@ -84,13 +84,18 @@ import {
   MAX_PENDING_RECOVERY_SHAPES,
   V3_TURN_END_MARKER,
   MAX_FALLBACK_SESSIONS,
+  SILENT_RETRY_ERROR_CODE,
+  DEFAULT_FALLBACK_MAX_CONSECUTIVE,
+  DEFAULT_SILENT_RETRY_DELAY_MS,
   buildRecoveryToolDefinition,
   buildTurnEndToolDefinition,
   judgeStepClosure,
   recordLoopStep,
   recoveryProtocolText,
+  resetRecoveryStreak,
   synthesizeRecoveryCall,
   touchFallbackSession,
+  waitAbortableDelay,
   wrapStreamForFallback,
   createGuardState,
 } from '../plugin/index.js'
@@ -218,11 +223,11 @@ section('F1: incomplete closures judged (three classes, one injection each)')
     && r5.out.length === truncated.length
     && r5.out.every((chunk, at) => chunk === truncated[at]))
 
-  check('every injection leaves one operator log naming tool, call id, position, and budget',
+  check('every injection leaves one operator log naming tool, call id, position, and streak budget',
     ctx.logs.filter(line => line.includes('fallback: injected')
       && line.includes(RECOVERY_TOOL_NAME)
       && line.includes(RECOVERY_CALL_ID_PREFIX)
-      && line.includes('/3 this turn')
+      && line.includes(`streak 1/${DEFAULT_FALLBACK_MAX_CONSECUTIVE}`)
       && line.includes('original output preserved')).length === 4)
 }
 
@@ -277,27 +282,65 @@ section('F2: healthy shapes never trigger')
 // 2. Budget — plugin injections only, per turn; exhaustion ends the turn.
 // ---------------------------------------------------------------------------
 
-section('F3: fallback budget counts injections only and errors the turn when exhausted')
+section('F3: consecutive streak budget — 1 explicit turn_continue, 2nd..N silent retry, reset on progress')
 {
-  const ctx = guardCtx()
+  const ctx = guardCtx({ fallbackMaxConsecutive: 3, fallbackSilentRetryDelayMs: 0 })
   const incomplete = [text(0, 'still going'), stop()]
   const healthyCall = [...realToolCall(0, 'call-biz'), stop()]
+  const reqErr = ctx.listeners.get('agent/request-error')[0]
 
+  // 1st segment: fail (turn_continue #1) -> business tool call (resets streak!) -> fail (fresh turn_continue #2)
   await recordStep(ctx, { turn: 7, step: 1 })
-  await runFallback(ctx, loopRequest(), incomplete)
-  await recordStep(ctx, { turn: 7, step: 2 })
-  await runFallback(ctx, loopRequest(), healthyCall) // business call: no add, no reset
-  await recordStep(ctx, { turn: 7, step: 3 })
-  await runFallback(ctx, loopRequest(), incomplete)
-  await recordStep(ctx, { turn: 7, step: 4 })
-  await runFallback(ctx, loopRequest(), incomplete)
-  check('business tool call neither adds to nor resets the count (2nd injection still reports 2/3)',
-    ctx.logs.some(line => line.includes('turn=7 step=3') && line.includes('(2/3 this turn'))
-    && ctx.logs.filter(line => line.includes('fallback: injected') && line.includes('turn=7')).length === 3)
+  const s1 = await runFallback(ctx, loopRequest(), incomplete)
+  check('1st incomplete step in streak injects explicit turn_continue (streak 1/3)',
+    s1.error === undefined && s1.out.slice(incomplete.length).filter(isSyntheticBlock).length === 1
+    && ctx.logs.some(line => line.includes('turn=7 step=1') && line.includes('streak 1/3')))
 
-  await recordStep(ctx, { turn: 7, step: 5 })
+  await recordStep(ctx, { turn: 7, step: 2 })
+  await runFallback(ctx, loopRequest(), healthyCall) // real business call: resets streak to 0!
+
+  await recordStep(ctx, { turn: 7, step: 3 })
+  const s3 = await runFallback(ctx, loopRequest(), incomplete)
+  check('after a business tool call, streak resets — next incomplete gets a fresh explicit turn_continue (1/3)',
+    s3.error === undefined && s3.out.slice(incomplete.length).filter(isSyntheticBlock).length === 1
+    && ctx.logs.some(line => line.includes('turn=7 step=3') && line.includes('streak 1/3')))
+
+  // Now stay stuck on step 4: 2nd incomplete (silent retry #1) -> 3rd incomplete (silent retry #2) -> 4th (exhausted!)
+  await recordStep(ctx, { turn: 7, step: 4 })
+  const r2 = await runFallback(ctx, loopRequest(), incomplete)
+  const f2 = r2.out.find(c => c.type === 'finish')
+  check('2nd consecutive incomplete (even with has-text): NO duplicate turn_continue, emits single DGS_INCOMPLETE_RETRY finish',
+    r2.error === undefined
+    && r2.out.filter(isSyntheticBlock).length === 0
+    && r2.out.filter(c => c.type === 'finish').length === 1
+    && f2?.reason?.kind === 'error'
+    && f2.reason.failure?.code === SILENT_RETRY_ERROR_CODE)
+  let nextCalled = false
+  const a2 = await reqErr({
+    agent: { id: 'a', session: { id: SID } }, turn: 7, step: 4,
+    failure: f2.reason.failure, signal: new AbortController().signal,
+  }, async () => { nextCalled = true; return undefined })
+  check('agent/request-error consumes token and returns { kind: "retry" } without calling next()',
+    a2?.kind === 'retry' && nextCalled === false)
+
+  // Retry of same step 4 (no pre-step fired!) still counts as 3rd consecutive incomplete -> silent retry #2.
+  const r3 = await runFallback(ctx, loopRequest(), [text(0, 'no marker again'), stop()])
+  const f3 = r3.out.find(c => c.type === 'finish')
+  check('3rd consecutive incomplete on SAME step (no new pre-step): queues silent retry #2 (streak 3/3)',
+    r3.error === undefined
+    && r3.out.filter(isSyntheticBlock).length === 0
+    && f3?.reason?.kind === 'error'
+    && f3.reason.failure?.code === SILENT_RETRY_ERROR_CODE
+    && ctx.logs.some(line => line.includes('streak 3/3, retry #2')))
+  const a3 = await reqErr({
+    agent: { id: 'a', session: { id: SID } }, turn: 7, step: 4,
+    failure: f3.reason.failure, signal: new AbortController().signal,
+  }, async () => { throw new Error('must not delegate') })
+  check('agent/request-error dispatches silent retry #2', a3?.kind === 'retry')
+
+  // 4th consecutive incomplete (after 1 turn_continue + 2 silent retries = 3/3): EXHAUSTED!
   const exhausted = await runFallback(ctx, loopRequest(), incomplete)
-  check('4th incomplete step: no injection, wrapper throws a DSH-visible turn error',
+  check('4th consecutive incomplete: throws FallbackBudgetExhaustedError, emits original stop finish (NO finish:error)',
     exhausted.error instanceof Error
     && exhausted.error.message.includes('fallback budget')
     && exhausted.error.message.includes('turn=7')
@@ -308,28 +351,49 @@ section('F3: fallback budget counts injections only and errors the turn when exh
 
   await recordStep(ctx, { turn: 8, step: 1 })
   const freshTurn = await runFallback(ctx, loopRequest(), incomplete)
-  check('a new turn resets the budget (fresh injection, 1/3)',
+  check('a new turn resets the streak (fresh explicit turn_continue, 1/3)',
     freshTurn.error === undefined && freshTurn.out.length === incomplete.length + 3
-    && ctx.logs.some(line => line.includes('turn=8 step=1') && line.includes('(1/3 this turn')))
+    && ctx.logs.some(line => line.includes('turn=8 step=1') && line.includes('streak 1/3')))
 }
 
-section('F4: budget bound is configurable; one injection per step')
+section('F4: budget bound is configurable; one injection per step; no total cap across separate streaks')
 {
-  const ctx = guardCtx({ fallbackMaxPerTurn: 1 })
+  const ctx = guardCtx({ fallbackMaxConsecutive: 1, fallbackSilentRetryDelayMs: 0 })
   const incomplete = [text(0, 'go'), stop()]
   await recordStep(ctx, { turn: 1, step: 1 })
-  await runFallback(ctx, loopRequest(), incomplete)
+  const first1 = await runFallback(ctx, loopRequest(), incomplete)
   await recordStep(ctx, { turn: 1, step: 2 })
   const second = await runFallback(ctx, loopRequest(), incomplete)
-  check('fallbackMaxPerTurn=1: the second incomplete step ends the turn with the error',
-    second.error instanceof Error && second.error.message.includes('fallback budget'))
+  check('fallbackMaxConsecutive=1: 1st injects turn_continue, 2nd consecutive ends turn with error (0 silent retries)',
+    first1.error === undefined && first1.out.filter(isSyntheticBlock).length === 1
+    && second.error instanceof Error && second.error.message.includes('fallback budget'))
 
-  const ctx2 = guardCtx()
+  const ctx2 = guardCtx({ fallbackMaxConsecutive: 3, fallbackSilentRetryDelayMs: 0 })
   await recordStep(ctx2, { sessionId: SID, turn: 3, step: 4 })
   const first = await runFallback(ctx2, loopRequest(), incomplete)
-  const again = await runFallback(ctx2, loopRequest(), incomplete)
-  check('same step streamed twice: at most one injection (per-step dedupe)',
-    first.out.length === incomplete.length + 3 && again.out.length === incomplete.length && again.error === undefined)
+  const secondSameStep = await runFallback(ctx2, loopRequest(), incomplete)
+  check('same step streamed twice after injection: 2nd queues silent retry instead of duplicate turn_continue',
+    first.out.filter(isSyntheticBlock).length === 1
+    && secondSameStep.out.filter(isSyntheticBlock).length === 0
+    && secondSameStep.out.find(c => c.type === 'finish')?.reason?.failure?.code === SILENT_RETRY_ERROR_CODE)
+
+  // Many separate streaks in ONE turn (10 separate failures each followed by a healthy step) never hit a turn cap.
+  const ctxMany = guardCtx({ fallbackMaxConsecutive: 2, fallbackSilentRetryDelayMs: 0 })
+  let stepCursor = 0
+  let anyErr = false
+  let explicitInjections = 0
+  for (let i = 0; i < 10; i += 1) {
+    stepCursor += 1
+    await recordStep(ctxMany, { turn: 9, step: stepCursor })
+    const r = await runFallback(ctxMany, loopRequest(), incomplete)
+    if (r.error) anyErr = true
+    explicitInjections += r.out.filter(isSyntheticBlock).length
+    stepCursor += 1
+    await recordStep(ctxMany, { turn: 9, step: stepCursor })
+    await runFallback(ctxMany, loopRequest(), [text(0, 'done\n<<<TURN_END>>>'), stop()])
+  }
+  check('10 separate streaks in ONE turn never exhaust (no per-turn total cap; every streak gets its own 1st turn_continue)',
+    !anyErr && explicitInjections === 10)
 
   const ctx3 = guardCtx()
   const unpositioned = await runFallback(ctx3, loopRequest(), incomplete)
@@ -606,7 +670,9 @@ section('F9: bounded session table — churn keeps budgets, dedupe, and other sh
       sessionId,
       signal: undefined,
       declaredTools: [RECOVERY_TOOL_NAME],
-      maxPerTurn: 3,
+      maxConsecutive: 3,
+      silentRetryDelayMs: 0,
+      canSilentRetry: true,
     }
   }
   const stream = () => (async function* inner() {
@@ -626,25 +692,27 @@ section('F9: bounded session table — churn keeps budgets, dedupe, and other sh
     for (let stepNo = 1; stepNo <= 3; stepNo += 1) {
       await drain(wrapStreamForFallback(stream(), directEnv(state, logs, { turn: 1000, step: stepNo })))
     }
-    check('three incomplete steps burned the live turn budget to 3/3',
-      logs.filter(line => line.includes('fallback: injected') && line.includes('(3/3 this turn')).length === 1)
+    check('three consecutive incomplete steps burned the live streak to 3/3 (1 inject + 2 silent retries)',
+      logs.filter(line => line.includes('fallback: injected') && line.includes('streak 1/3')).length === 1
+      && logs.filter(line => line.includes('fallback: silent retry queued') && line.includes('streak 3/3')).length === 1)
     for (let i = 0; i < 50; i += 1) recordLoopStep(state, `churn-${i}`, { turn: i, step: 1 }) // eviction pressure
     const run = await drain(wrapStreamForFallback(stream(), directEnv(state, logs, { turn: 1000, step: 4 })))
-    check('after churn the 4th incomplete step still errors — the spent budget was never reset (no whole-table clear exists)',
+    check('after churn the 4th consecutive incomplete step still errors — the spent streak was never reset (no whole-table clear exists)',
       run.error instanceof Error && run.error.message.includes('fallback budget')
       && run.out.length === incomplete.length)
     check('churn kept the live session and the bounded cap (eviction touched only least-recently-touched junk)',
       state.fallbackSessions.has(SID) && state.fallbackSessions.size === MAX_FALLBACK_SESSIONS)
   }
 
-  // B — this step was already injected once; churn must not un-dedupe it.
+  // B — this step was already injected once with canSilentRetry=false; churn must not un-dedupe it.
   {
     const state = createGuardState()
     junkSessions(state, MAX_FALLBACK_SESSIONS)
     const logs = []
-    const first = await drain(wrapStreamForFallback(stream(), directEnv(state, logs, { turn: 7, step: 2 })))
-    const again = await drain(wrapStreamForFallback(stream(), directEnv(state, logs, { turn: 7, step: 2 })))
-    check('full table: the same step streamed twice stays deduped — one injection total',
+    const envNoSilent = (step) => ({ ...directEnv(state, logs, { turn: 7, step }), canSilentRetry: false })
+    const first = await drain(wrapStreamForFallback(stream(), envNoSilent(2)))
+    const again = await drain(wrapStreamForFallback(stream(), envNoSilent(2)))
+    check('full table: the same step streamed twice stays deduped when silent retry is disabled — one injection total',
       first.error === undefined && first.out.length === incomplete.length + 3
       && again.error === undefined && again.out.length === incomplete.length
       && again.out.every((chunk, at) => JSON.stringify(chunk) === JSON.stringify(incomplete[at])))
@@ -784,11 +852,12 @@ section('F13: user list overrides cannot pull the recovery tool into any guard')
   const r1 = await runFallback(ctx, loopRequest(), incomplete)
   await recordStep(ctx, { turn: 11, step: 2 })
   const r2 = await runFallback(ctx, loopRequest(), incomplete)
-  check('two consecutive incomplete steps: each injects its own recovery call (2/3 budget intact)',
+  check('two consecutive incomplete steps: 1st injects recovery call, 2nd queues silent retry (no duplicate turn_continue)',
     r1.error === undefined && r2.error === undefined
     && r1.out.slice(incomplete.length).filter(isSyntheticBlock).length === 1
-    && r2.out.slice(incomplete.length).filter(isSyntheticBlock).length === 1
-    && ctx.logs.filter(line => line.includes('fallback: injected') && line.includes('turn=11')).length === 2)
+    && r2.out.filter(isSyntheticBlock).length === 0
+    && r2.out.find(c => c.type === 'finish')?.reason?.failure?.code === SILENT_RETRY_ERROR_CODE
+    && ctx.logs.filter(line => line.includes('fallback: injected') && line.includes('turn=11')).length === 1)
 
   // Each synthesized call, when DSH executes it, runs the BODY and renders
   // exactly the fixed protocol text — no replay banner, no fingerprint, no
@@ -851,12 +920,14 @@ section('F14: capacity eviction is LRU-by-touch and spares the live request sess
     sessionId: 'sess-live',
     signal: undefined,
     declaredTools: [RECOVERY_TOOL_NAME],
-    maxPerTurn: 3,
+    maxConsecutive: 3,
+    silentRetryDelayMs: 0,
+    canSilentRetry: true,
   }))
-  check('the live session injects over the full table (one synthetic call, fresh budget)',
+  check('the live session injects over the full table (one synthetic call, fresh streak)',
     run.error === undefined
     && run.out.filter(isSyntheticBlock).length === 1
-    && logs.some(line => line.includes('fallback: injected') && line.includes('(1/3 this turn')))
+    && logs.some(line => line.includes('fallback: injected') && line.includes('streak 1/3')))
 }
 
 section('F15: a new turn resets only that session; other sessions are untouched')
@@ -881,7 +952,9 @@ section('F15: a new turn resets only that session; other sessions are untouched'
     sessionId,
     signal: undefined,
     declaredTools: [RECOVERY_TOOL_NAME],
-    maxPerTurn: 3,
+    maxConsecutive: 3,
+    silentRetryDelayMs: 0,
+    canSilentRetry: true,
   })
   const incomplete = [text(0, 'post-reset'), stop()]
   const stream = () => (async function* inner() {
@@ -891,12 +964,12 @@ section('F15: a new turn resets only that session; other sessions are untouched'
   const rB1 = await drain(wrapStreamForFallback(stream(), env('sessB')))
   recordLoopStep(state, 'sessB', { turn: 5, step: 3 }) // B advances its own step
   const rB2 = await drain(wrapStreamForFallback(stream(), env('sessB')))
-  check('A injects fresh after the reset (1/3); B counts its own injections (2/3)',
+  check('A injects fresh after the reset (1/3); B enters silent retry on 2nd consecutive (streak 2/3)',
     rA.error === undefined && rA.out.filter(isSyntheticBlock).length === 1
     && rB1.error === undefined && rB1.out.filter(isSyntheticBlock).length === 1
-    && rB2.error === undefined && rB2.out.filter(isSyntheticBlock).length === 1
-    && logs.some(line => line.includes('dgs-continue-2-1-1') && line.includes('(1/3 this turn'))
-    && logs.some(line => line.includes('dgs-continue-5-3-2') && line.includes('(2/3 this turn')))
+    && rB2.error === undefined && rB2.out.filter(isSyntheticBlock).length === 0
+    && logs.some(line => line.includes('dgs-continue-2-1-1') && line.includes('streak 1/3'))
+    && logs.some(line => line.includes('fallback: silent retry queued') && line.includes('turn=5 step=3') && line.includes('streak 2/3')))
   check('every state update keeps one bounded table with no timer-based or whole-table reset',
     state.fallbackSessions.size === 2
     && typeof MAX_FALLBACK_SESSIONS === 'number' && MAX_FALLBACK_SESSIONS === 512)
@@ -963,8 +1036,8 @@ section('F16: shape-aware recovery prompts — distinct guidance, consume-once, 
 
   const rNoText = await runStream('sess-a', 1, 1, pureThinking)
   const rHasText = await runStream('sess-b', 2, 1, withText)
-  const rLostNoText = await runStream('sess-a', 1, 2, lostToolsNoText)
-  const rLostWithText = await runStream('sess-b', 2, 2, lostToolsWithText)
+  const rLostNoText = await runStream('sess-c', 3, 1, lostToolsNoText)
+  const rLostWithText = await runStream('sess-d', 4, 1, lostToolsWithText)
 
   const idNoText = syntheticIdOf(rNoText)
   const idHasText = syntheticIdOf(rHasText)
@@ -993,8 +1066,8 @@ section('F16: shape-aware recovery prompts — distinct guidance, consume-once, 
 
   const resNoText = await pipeline.run({ callId: idNoText, name: RECOVERY_TOOL_NAME, arguments: {}, agent: { id: 'agent-a', session: { id: 'sess-a' } } })
   const resHasText = await pipeline.run({ callId: idHasText, name: RECOVERY_TOOL_NAME, arguments: {}, agent: { id: 'agent-b', session: { id: 'sess-b' } } })
-  const resLostNoText = await pipeline.run({ callId: idLostNoText, name: RECOVERY_TOOL_NAME, arguments: {}, agent: { id: 'agent-a', session: { id: 'sess-a' } } })
-  const resLostWithText = await pipeline.run({ callId: idLostWithText, name: RECOVERY_TOOL_NAME, arguments: {}, agent: { id: 'agent-b', session: { id: 'sess-b' } } })
+  const resLostNoText = await pipeline.run({ callId: idLostNoText, name: RECOVERY_TOOL_NAME, arguments: {}, agent: { id: 'agent-c', session: { id: 'sess-c' } } })
+  const resLostWithText = await pipeline.run({ callId: idLostWithText, name: RECOVERY_TOOL_NAME, arguments: {}, agent: { id: 'agent-d', session: { id: 'sess-d' } } })
   check('each synthesized call renders its exact shape-specific protocol text',
     bodyOf(resNoText) === `${RECOVERY_RESULT_MARKER} ${recoveryProtocolText('no-text')}`
     && bodyOf(resHasText) === `${RECOVERY_RESULT_MARKER} ${recoveryProtocolText('has-text')}`
@@ -1012,9 +1085,10 @@ section('F16: shape-aware recovery prompts — distinct guidance, consume-once, 
   const shard = state.fallbackSessions.get('sess-cap')
   for (let i = 1; i <= MAX_PENDING_RECOVERY_SHAPES + 4; i += 1) {
     recordLoopStep(state, 'sess-cap', { turn: 1, step: i })
+    resetRecoveryStreak(shard) // each call models a separate streak injecting its own shape
     await drain(wrapStreamForFallback((async function* () { yield stop() })(), {
       state, log: () => {}, isLoopRequest: true, sessionId: 'sess-cap',
-      signal: undefined, declaredTools: [RECOVERY_TOOL_NAME], maxPerTurn: 100,
+      signal: undefined, declaredTools: [RECOVERY_TOOL_NAME], maxConsecutive: 100,
     }))
   }
   check('pendingShapes map is capped at MAX_PENDING_RECOVERY_SHAPES',
@@ -1147,6 +1221,139 @@ section('F17: v4.0.0 dual-exit turn_end tool — concludeTurn, guard isolation, 
   check('partial register failure rolls back turn_continue cleanly (neither tool remains registered)',
     rbCtx.tools.registered.length === 0 && rbDisposed === 1
     && rbCtx.logs.some(line => line.includes('turn_end register fail')))
+}
+
+section('F18: v4.1.0 silent consecutive retry — llm-retry independence (normal & always), delay abort, protocol guard')
+{
+  const incomplete = [text(0, 'no closing'), stop()]
+
+  // Verify DGS_INCOMPLETE_RETRY is NOT in DSH DEFAULT_RETRYABLE_CODES (checked via dsh-llm export).
+  const dshLlm = await import('@deepseek-ai/dsh-llm')
+  check('SILENT_RETRY_ERROR_CODE is absent from DSH RETRY_CODE_CHOICES',
+    !dshLlm.RETRY_CODE_CHOICES.includes(SILENT_RETRY_ERROR_CODE))
+
+  // Simulate outer llm-retry (normal mode) wrapping our plugin's agent/request-error listener.
+  const ctxNorm = guardCtx({ fallbackMaxConsecutive: 4, fallbackSilentRetryDelayMs: 0 })
+  const pluginReqErr = ctxNorm.listeners.get('agent/request-error')[0]
+  let dshRetries = 0
+  const llmRetryNormal = async (payload) => {
+    const retryableCodes = ['EMPTY_RESPONSE', 'INVALID_TOOL_ARGUMENTS', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT']
+    if (!retryableCodes.includes(payload.failure.code)) {
+      return pluginReqErr(payload, async () => undefined)
+    }
+    dshRetries += 1
+    return { kind: 'retry' }
+  }
+  await recordStep(ctxNorm, { turn: 1, step: 1 })
+  await runFallback(ctxNorm, loopRequest(), incomplete) // streak 1: explicit turn_continue
+  await recordStep(ctxNorm, { turn: 1, step: 2 })
+  const r2 = await runFallback(ctxNorm, loopRequest(), incomplete) // streak 2: silent retry
+  const f2 = r2.out.find(c => c.type === 'finish')
+  const dNorm = await llmRetryNormal({
+    agent: { id: 'a', session: { id: SID } }, turn: 1, step: 2,
+    failure: f2.reason.failure, signal: new AbortController().signal,
+  })
+  check('outer llm-retry (normal mode): delegates straight through, 0 DSH retries consumed, plugin returns retry',
+    dNorm?.kind === 'retry' && dshRetries === 0)
+
+  // Real gateway error passes straight through our listener to next().
+  let gatewayDelegated = false
+  const gwAction = await pluginReqErr({
+    agent: { id: 'a', session: { id: SID } }, turn: 1, step: 2,
+    failure: { code: 'TRANSPORT', message: 'connection reset' }, signal: new AbortController().signal,
+  }, async () => { gatewayDelegated = true; return { kind: 'retry' } })
+  check('real gateway error bypasses plugin request-error handler and delegates to next()',
+    gatewayDelegated === true && gwAction?.kind === 'retry')
+
+  // Simulate outer llm-retry (always mode): delegates first; passes our retry through without counting.
+  let alwaysFallbackCount = 0
+  const llmRetryAlways = async (payload) => {
+    const downstream = await pluginReqErr(payload, async () => undefined)
+    if (downstream?.kind === 'retry') return downstream
+    alwaysFallbackCount += 1
+    return { kind: 'retry' }
+  }
+  const r3 = await runFallback(ctxNorm, loopRequest(), incomplete) // streak 3: silent retry
+  const f3 = r3.out.find(c => c.type === 'finish')
+  const dAlways = await llmRetryAlways({
+    agent: { id: 'a', session: { id: SID } }, turn: 1, step: 2,
+    failure: f3.reason.failure, signal: new AbortController().signal,
+  })
+  check('outer llm-retry (always mode): passes plugin retry straight through, 0 DSH retries consumed',
+    dAlways?.kind === 'retry' && alwaysFallbackCount === 0)
+
+  // Direct hallucinated turn_continue call does NOT reset streak; turn_end and max-tokens behave strictly.
+  const r4 = await runFallback(ctxNorm, loopRequest(), incomplete) // streak 4: silent retry
+  await llmRetryAlways({
+    agent: { id: 'a', session: { id: SID } }, turn: 1, step: 2,
+    failure: r4.out.find(c => c.type === 'finish').reason.failure, signal: new AbortController().signal,
+  })
+  const directTc = [
+    { type: 'block-start', index: 0, blockType: 'tool-call' },
+    { type: 'tool-call-delta', index: 0, id: 'model-tc', name: RECOVERY_TOOL_NAME, argumentsDelta: '{}' },
+    { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'model-tc', name: RECOVERY_TOOL_NAME, arguments: '{}' } },
+    stop(),
+  ]
+  await runFallback(ctxNorm, loopRequest(), directTc)
+  const afterDirectTc = await runFallback(ctxNorm, loopRequest(), incomplete)
+  check('hallucinated direct turn_continue does NOT reset streak (next incomplete still exhausts at 4/4)',
+    afterDirectTc.error instanceof Error && afterDirectTc.error.message.includes('fallback budget')
+    && afterDirectTc.out.every(c => c.type !== 'finish' || c.reason?.kind !== 'error'))
+
+  // max-tokens passes through untouched without resetting or incrementing streak.
+  const ctxMt = guardCtx({ fallbackMaxConsecutive: 2, fallbackSilentRetryDelayMs: 0 })
+  await recordStep(ctxMt, { turn: 2, step: 1 })
+  await runFallback(ctxMt, loopRequest(), incomplete) // streak 1
+  await recordStep(ctxMt, { turn: 2, step: 2 })
+  await runFallback(ctxMt, loopRequest(), [text(0, 'cut'), { type: 'finish', reason: { kind: 'max-tokens' } }])
+  await recordStep(ctxMt, { turn: 2, step: 3 })
+  const afterMt = await runFallback(ctxMt, loopRequest(), incomplete)
+  check('max-tokens neither increments nor resets streak (next incomplete is streak 2/2 silent retry)',
+    afterMt.error === undefined && afterMt.out.find(c => c.type === 'finish')?.reason?.failure?.code === SILENT_RETRY_ERROR_CODE)
+
+  // turn_end tool call resets streak cleanly.
+  const turnEndCall = [
+    { type: 'block-start', index: 0, blockType: 'tool-call' },
+    { type: 'tool-call-delta', index: 0, id: 'te-ok', name: TURN_END_TOOL_NAME, argumentsDelta: '{}' },
+    { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'te-ok', name: TURN_END_TOOL_NAME, arguments: '{}' } },
+    stop(),
+  ]
+  await recordStep(ctxMt, { turn: 2, step: 4 })
+  await runFallback(ctxMt, loopRequest(), turnEndCall)
+  await recordStep(ctxMt, { turn: 2, step: 5 })
+  const afterTurnEnd = await runFallback(ctxMt, loopRequest(), incomplete)
+  check('turn_end tool call resets streak (next incomplete gets fresh turn_continue 1/2)',
+    afterTurnEnd.error === undefined && afterTurnEnd.out.filter(isSyntheticBlock).length === 1)
+
+  // waitAbortableDelay honors AbortSignal immediately.
+  const ac = new AbortController()
+  const started = Date.now()
+  const pendingWait = waitAbortableDelay(5000, ac.signal)
+  setTimeout(() => ac.abort(), 15)
+  const waitOk = await pendingWait
+  check('waitAbortableDelay cancels promptly on AbortSignal',
+    waitOk === false && Date.now() - started < 1000)
+
+  // 0ms delay resolves true immediately.
+  check('waitAbortableDelay(0) resolves true',
+    (await waitAbortableDelay(0, new AbortController().signal)) === true)
+
+  // Degraded mode when agent/request-error install throws: stays safe without emitting DGS_INCOMPLETE_RETRY.
+  const noReqErrCtx = stubCtx()
+  noReqErrCtx.systemPrompt = { sections: [], section() {} }
+  const origOn = noReqErrCtx.on.bind(noReqErrCtx)
+  noReqErrCtx.on = (event, handler) => {
+    if (event === 'agent/request-error') throw new Error('no request-error seam')
+    origOn(event, handler)
+  }
+  guard.apply(noReqErrCtx, { fallbackMaxConsecutive: 3 })
+  await recordStep(noReqErrCtx, { turn: 1, step: 1 })
+  await runFallback(noReqErrCtx, loopRequest(), incomplete)
+  await recordStep(noReqErrCtx, { turn: 1, step: 2 })
+  const deg = await runFallback(noReqErrCtx, loopRequest(), incomplete)
+  check('if agent/request-error fails to register, 2nd consecutive degrades to explicit injection (no unhandled DGS_INCOMPLETE_RETRY)',
+    deg.error === undefined && deg.out.filter(isSyntheticBlock).length === 1
+    && noReqErrCtx.logs.some(line => line.includes('silent retry unavailable')))
 }
 
 // midPointExit exits 1 with the failure list when anything above failed;

@@ -55,14 +55,17 @@ export function createGuardState() {
      */
     gapAging: new WeakMap(),
     /**
-     * v3.4.0 fallback continuation — the ONE bounded per-session state table:
-     * sessionId -> { turn, step, injections, judgedSteps:Set, pendingShapes:Map } for the
+     * v4.1.0 fallback continuation — the ONE bounded per-session state table:
+     * sessionId -> { turn, step, injections, streak, silentRetries,
+     * judgedSteps:Set, pendingShapes:Map, pendingSilentRetry } for the
      * session's CURRENT turn only. Map insertion order is the LRU touch
      * order (refreshed by touchFallbackSession on every update). Capacity is
      * MAX_FALLBACK_SESSIONS (lib/fallback-continue.js): eviction happens
      * only before a new registration, least-recently-touched first; a turn
-     * boundary resets the shard in place. No TTL sweep, no timer, no
-     * whole-table clear — and no reset ever touches another session's shard.
+     * boundary resets the shard in place; a valid step (business tool call or
+     * valid closing) resets the consecutive streak immediately. No TTL sweep,
+     * no timer, no whole-table clear — and no reset ever touches another
+     * session's shard.
      */
     fallbackSessions: new Map(),
   }

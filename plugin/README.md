@@ -8,7 +8,7 @@ DSH（DeepSeek Harness）profile 级插件：按 agent 记录工具调用与结�
 - **其他护栏**：写文件变更指纹、卡片待决防双发、re-anchor 升级告警、失败写入 `stale-write-suspected` 提示（精确路径与时间窗匹配；全部规则严格确定性，不含任何自然语言或相似度阈值匹配）。
 - **缺口看门狗（干净视角）**：以最终 `llm/stream` 请求的 `options.messages` 为唯一对照面判定已结算结果是否缺失；**零上下文写入**，只做操作者侧日志与连续老化告警。
 - **`<<<TURN_END>>>` 协议（常驻）**：系统提示词注册中性收尾约定，`llm/stream` 跨 chunk 剥除标记，`agent/turn-stopping` 只记录遵从率（不发 user-role steer）。
-- **残缺续走（`turn_continue`）与双出口收尾（`turn_end`）**：步收口明确残缺（无工具调用且无 `TURN_END`、声称有调用但未装配）时，在输出流尾合成一次 `turn_continue` 工具调用，按残缺形态返回中性协议提示拉起下一步；正文已交付但缺收尾标记（`has-text`）时，额外允许模型单独调用 `turn_end`（底层走 DSH 原生 `exec.concludeTurn()`，零额外往返收束回合；不写入系统提示词）。显式 `max-tokens` 截断交还 DSH 原生处理，不被拉起。按回合限次（默认 3），耗尽后以 DSH 错误收场。两个协议工具均硬隔离于所有按工具名筛选的护栏之外，会话状态存于有界 LRU 表（512 会话）。设计见 `../docs/CLEAN-VIEW-WATCHDOG.md`；**安装必配**：把 `turn_continue` 与 `turn_end` 合并进 `@deepseek-ai/dsh-repeat-tool-reminder` 的 `config.exclude`（合并方式见 `../docs/DEPLOY.md`）。
+- **残缺续走（`turn_continue`）与双出口收尾（`turn_end`）**：步收口明确残缺（无工具调用且无 `TURN_END`、声称有调用但未装配）时，每段连续失败的第 1 次在输出流尾合成一次 `turn_continue` 工具调用，按残缺形态返回中性协议提示拉起下一步；紧随其后的第 2..N 次连续残缺改为通过 `agent/request-error`（非 retryable 码 `DGS_INCOMPLETE_RETRY`，不吃 DSH `llm-retry` 配额）原样重发，避免上下文与界面堆叠重复 `turn_continue`。正文已交付但缺收尾标记（`has-text`）时，额外允许模型单独调用 `turn_end`（底层走 DSH 原生 `exec.concludeTurn()`，零额外往返收束回合；不写入系统提示词）。显式 `max-tokens` 截断交还 DSH 原生处理，不被拉起。不做会话或回合总上限，只限制**连续失败串**（`fallbackMaxConsecutive` 默认 5 = 1 次 `turn_continue` + 4 次隐式重发；任意真实业务工具调用或合法收尾即归零），耗尽后以 DSH 错误收场。两个协议工具均硬隔离于所有按工具名筛选的护栏之外，会话状态存于有界 LRU 表（512 会话）。设计见 `../docs/CLEAN-VIEW-WATCHDOG.md`；**安装必配**：把 `turn_continue` 与 `turn_end` 合并进 `@deepseek-ai/dsh-repeat-tool-reminder` 的 `config.exclude`（合并方式见 `../docs/DEPLOY.md`）。
 
 ## 操作者侧信号
 
@@ -28,7 +28,7 @@ DSH（DeepSeek Harness）profile 级插件：按 agent 记录工具调用与结�
 界面采用 3 张默认折叠的卡片（主开关置顶，有覆盖项时头部显示「已自定义 N 项」）：
 
 1. **重复调用去重**（主开关一键启停三项策略）：展开后可细调链式重放（`all` / `mutating` / `off`）、触发次数（整数 ≥ 2，仅作用于链式重放）、读类窗口回放（`replay` / `annotate` / `off`）、副作用折叠（`fold` / `off`）。
-2. **残缺续走**（标有 `TURN_END 协议常驻`）：主开关控制 `fallbackContinue`（默认 `true`；关闭即注销 `turn_continue` 与 `turn_end`，打开即重新注册）；展开后可调每回合上限（`fallbackMaxPerTurn`，整数 ≥ 1）。
+2. **残缺续走**（标有 `TURN_END 协议常驻`）：主开关控制 `fallbackContinue`（默认 `true`；关闭即注销 `turn_continue` 与 `turn_end`，打开即重新注册）；展开后可调连续恢复上限（`fallbackMaxConsecutive`，整数 ≥ 1，默认 5）与隐式重发间隔（`fallbackSilentRetryDelayMs`，整数 ≥ 0，默认 500ms）。
 3. **高级**（默认收起）：看门狗遥测（`annotate` / `off`）与排除名单（每行一个工具名，作用于三项去重策略；误删 `turn_continue`、`turn_end` 或轮询工具可能影响正常流程）。
 
 `DGS_DISABLE=1` 为启动级总开关，生效时整页停用并显示横幅（`cordis.patch.yml` 的 `envLockDisable` 启动表达式负责把该事实传给页面，不要手改）。

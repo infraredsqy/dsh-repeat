@@ -125,6 +125,8 @@ export const Config = z.object({
    * re-registers without a remount.
    */
   fallbackContinue: z.boolean().default(true).volatile(),
-  /** Fallback injections allowed per turn before ending through DSH's error terminal. */
-  fallbackMaxPerTurn: z.number().step(1).min(1).default(3).volatile(),
+  /** Consecutive recovery attempts allowed in one uninterrupted incomplete streak (1st is turn_continue, 2nd..N are silent retries). Resets immediately on any valid step; no per-turn or session total cap. */
+  fallbackMaxConsecutive: z.number().step(1).min(1).default(5).volatile(),
+  /** Delay (ms) before each silent retry on the 2nd..Nth consecutive incomplete step. 0 retries immediately; independent of DSH backoff. */
+  fallbackSilentRetryDelayMs: z.number().step(1).min(0).default(500).volatile(),
 })

@@ -85,6 +85,21 @@ export const RECOVERY_RESULT_MARKER = '[dgs-continue-turn]'
 export const TURN_END_RESULT_MARKER = '[dgs-turn-end]'
 
 /**
+ * Dedicated failure code emitted on the 2nd..Nth consecutive incomplete step so
+ * DSH's `agent/request-error` seam retries the exact same request surface
+ * without appending a duplicate `turn_continue` pair to model history.
+ * Deliberately NOT in DSH's DEFAULT_RETRYABLE_CODES so `@deepseek-ai/dsh-llm-retry`
+ * delegates straight through without sleeping backoff or consuming DSH quota.
+ */
+export const SILENT_RETRY_ERROR_CODE = 'DGS_INCOMPLETE_RETRY'
+
+/** Default consecutive recovery cap (1 explicit turn_continue + 4 silent retries). */
+export const DEFAULT_FALLBACK_MAX_CONSECUTIVE = 5
+
+/** Default abortable delay (ms) before dispatching each silent retry. */
+export const DEFAULT_SILENT_RETRY_DELAY_MS = 500
+
+/**
  * Hard cap for unconsumed callId -> closure-shape entries inside one session
  * shard. Entries are deleted on execute() and cleared on turn boundaries; this
  * cap guarantees bounded memory even if a synthesized call never executes.
@@ -134,8 +149,14 @@ export function recordLoopStep(state, sessionId, { turn, step }) {
   if (existing !== undefined) {
     if (existing.turn !== turn) {
       existing.injections = 0
+      existing.streak = 0
+      existing.silentRetries = 0
       existing.judgedSteps.clear() // old-turn judged steps die with the turn
       existing.pendingShapes?.clear() // drop any unconsumed shapes from the old turn
+      existing.pendingSilentRetry = null
+    } else if (existing.step !== step) {
+      // A retry token belongs strictly to the step that queued it.
+      existing.pendingSilentRetry = null
     }
     existing.turn = turn
     existing.step = step
@@ -148,7 +169,16 @@ export function recordLoopStep(state, sessionId, { turn, step }) {
     if (oldest === undefined) break
     sessions.delete(oldest)
   }
-  sessions.set(sessionId, { turn, step, injections: 0, judgedSteps: new Set(), pendingShapes: new Map() })
+  sessions.set(sessionId, {
+    turn,
+    step,
+    injections: 0,
+    streak: 0,
+    silentRetries: 0,
+    judgedSteps: new Set(),
+    pendingShapes: new Map(),
+    pendingSilentRetry: null,
+  })
 }
 
 /**
@@ -439,13 +469,52 @@ function hasClosingTurnEndMarker(textByIndex) {
   return endsWithClosingMarker(lastText)
 }
 
+/**
+ * Abortable fixed delay helper for plugin-owned silent retries. Resolves `true`
+ * after `delayMs`, or `false` immediately when `signal` aborts.
+ *
+ * @param {number} delayMs
+ * @param {AbortSignal | undefined} signal
+ * @returns {Promise<boolean>}
+ */
+export function waitAbortableDelay(delayMs, signal) {
+  if (signal?.aborted === true) return Promise.resolve(false)
+  if (!(delayMs > 0)) return Promise.resolve(true)
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.('abort', onAbort)
+      resolve(true)
+    }, delayMs)
+    function onAbort() {
+      clearTimeout(timer)
+      resolve(false)
+    }
+    if (signal !== undefined && signal !== null && typeof signal.addEventListener === 'function') {
+      signal.addEventListener('abort', onAbort, { once: true })
+    }
+  })
+}
+
+/**
+ * Reset the consecutive recovery streak for a session shard (called when a
+ * step succeeds with a real tool call or a valid closing).
+ */
+export function resetRecoveryStreak(shard) {
+  if (shard === undefined) return
+  shard.streak = 0
+  shard.silentRetries = 0
+  shard.pendingSilentRetry = null
+}
+
 export async function* wrapStreamForFallback(inner, env) {
   const { state, log } = env
-  // Pass-through recording. Text is accumulated per block index (delta-only
-  // protocols included); block-end text replaces its index's buffer as the
-  // authoritative full text, exactly like DSH's own marker stripper treats it.
+  // Pass-through recording (no text buffering — Option A). Only the terminal
+  // `finish` chunk is held so a 2nd+ consecutive incomplete step can replace
+  // it with a single non-retryable error finish (DGS_INCOMPLETE_RETRY) instead
+  // of emitting duplicate finish chunks or stacking extra turn_continue calls.
   const textByIndex = new Map()
   const toolCallIndexes = new Set()
+  const toolCallNamesByIndex = new Map()
   let finishChunk
   let sawFinish = false
   let maxIndex = -1
@@ -459,8 +528,12 @@ export async function* wrapStreamForFallback(inner, env) {
         }
         break
       case 'block-end':
-        if (chunk.block?.type === 'tool-call') toolCallIndexes.add(index)
-        else if (chunk.block?.type === 'text' && typeof chunk.block.text === 'string') {
+        if (chunk.block?.type === 'tool-call') {
+          toolCallIndexes.add(index)
+          if (typeof chunk.block.name === 'string' && chunk.block.name.length > 0) {
+            toolCallNamesByIndex.set(index, chunk.block.name)
+          }
+        } else if (chunk.block?.type === 'text' && typeof chunk.block.text === 'string') {
           textByIndex.set(index, chunk.block.text)
         }
         break
@@ -469,35 +542,57 @@ export async function* wrapStreamForFallback(inner, env) {
         break
       case 'tool-call-delta':
         toolCallIndexes.add(index)
+        if (typeof chunk.name === 'string' && chunk.name.length > 0) {
+          toolCallNamesByIndex.set(index, chunk.name)
+        }
         break
       case 'finish':
         sawFinish = true
         finishChunk = chunk
-        break
+        continue // hold terminal finish until closure judgment completes
       default:
         break
     }
     yield chunk
   }
+  const hasAnyToolCall = toolCallIndexes.size > 0
+  // Any tool call other than turn_continue counts as clearing the recovery
+  // hurdle (turn_end IS a valid close and resets the streak).
+  const hasProgressToolCall = [...toolCallIndexes].some((idx) => {
+    const toolName = toolCallNamesByIndex.get(idx)
+    return toolName !== RECOVERY_TOOL_NAME
+  })
+  // Decide the terminal action inside try/catch (fails soft except budget
+  // exhaustion), then yield chunks outside so consumer errors propagate cleanly.
+  let action = { kind: 'passthrough' }
   try {
     if (!env.isLoopRequest || env.sessionId === null) return
     if (typeof env.isEngaged === 'function' && !env.isEngaged()) return // switched off mid-stream
-    if (env.signal?.aborted === true) return // user cancel/abort: never injected
+    if (env.signal?.aborted === true) return // user cancel/abort: never injected or retried
     const finishKind = finishChunk?.reason?.kind
-    if (finishKind === 'error' || finishKind === 'aborted') return // DSH retry path
+    if (finishKind === 'error' || finishKind === 'aborted') return // DSH retry/abort path
     const hasVisibleText = hasAnyVisibleText(textByIndex)
+    const endMarker = hasClosingTurnEndMarker(textByIndex)
     const verdict = judgeStepClosure({
       finishKind,
       sawFinish,
-      hasToolCall: toolCallIndexes.size > 0,
-      endMarker: hasClosingTurnEndMarker(textByIndex),
+      hasToolCall: hasAnyToolCall,
+      endMarker,
       hasVisibleText,
     })
-    if (verdict === undefined) return
-    // The per-session shard recorded by the pre-step seam for THIS session:
-    // latest step position, this turn's injection count, this turn's judged
-    // steps. No shard ⇒ the pre-step never pinned a position ⇒ skip.
     const shard = state?.fallbackSessions?.get(env.sessionId)
+    if (verdict === undefined) {
+      // Healthy step: reset consecutive streak only on genuine progress
+      // (a real tool call / turn_end / valid closing marker), NOT max-tokens
+      // and NOT a bare direct turn_continue call.
+      if (shard !== undefined && (endMarker || hasProgressToolCall)) {
+        resetRecoveryStreak(shard)
+      }
+      return
+    }
+    // The per-session shard recorded by the pre-step seam for THIS session:
+    // latest step position, consecutive streak, turn_continue injections,
+    // judged steps. No shard ⇒ the pre-step never pinned a position ⇒ skip.
     if (shard === undefined) {
       log('warn', 'fallback skipped: no loop step context recorded for this request (operator-only; model context untouched)')
       return
@@ -509,39 +604,107 @@ export async function* wrapStreamForFallback(inner, env) {
     // Judging a continuation stream is a touch: refresh the LRU order before
     // any per-shard decision.
     touchFallbackSession(state, env.sessionId)
-    if (shard.judgedSteps.has(shard.step)) return // at most one injection per step
-    const used = shard.injections
-    if (used >= env.maxPerTurn) {
-      // Budget exhausted: stop injecting, end the turn through DSH's error
-      // path. Throwing after the original chunks streamed keeps them in the
-      // durable assistant/attempt record and surfaces `agent/error` +
-      // `turn/end { kind: 'error' }` to the operator — no fourth prompt, no
-      // model-facing failure narrative.
+    const maxConsecutive = Number.isInteger(env.maxConsecutive) && env.maxConsecutive >= 1
+      ? env.maxConsecutive
+      : DEFAULT_FALLBACK_MAX_CONSECUTIVE
+    const silentRetryDelayMs = Number.isInteger(env.silentRetryDelayMs) && env.silentRetryDelayMs >= 0
+      ? env.silentRetryDelayMs
+      : DEFAULT_SILENT_RETRY_DELAY_MS
+    const streak = shard.streak ?? 0
+
+    if (streak === 0) {
+      // First incomplete step in this streak: ALWAYS inject the single visible
+      // turn_continue call (all shapes).
+      if (shard.judgedSteps.has(shard.step)) return // at most one injection per step
       shard.judgedSteps.add(shard.step)
-      log('warn', `fallback budget exhausted (${used}/${env.maxPerTurn} injections this turn, turn=${shard.turn}) — ending the turn with an error for the operator; no further injection`)
-      throw new FallbackBudgetExhaustedError(`[dsh-gateway-stabilizer] turn ended by fallback budget: ${used} incomplete steps this turn received the continuation protocol and still closed without a valid ending; operator attention required (turn=${shard.turn}, last step=${shard.step})`)
+      shard.injections = (shard.injections ?? 0) + 1
+      shard.streak = 1
+      shard.silentRetries = 0
+      shard.pendingSilentRetry = null
+      const callId = `${RECOVERY_CALL_ID_PREFIX}${shard.turn}-${shard.step}-${shard.injections}`
+      if (!(shard.pendingShapes instanceof Map)) shard.pendingShapes = new Map()
+      while (shard.pendingShapes.size >= MAX_PENDING_RECOVERY_SHAPES) {
+        const oldestCallId = shard.pendingShapes.keys().next().value
+        if (oldestCallId === undefined) break
+        shard.pendingShapes.delete(oldestCallId)
+      }
+      shard.pendingShapes.set(callId, verdict.shape)
+      log('warn', `fallback: injected ${RECOVERY_TOOL_NAME} (${callId}) at turn=${shard.turn} step=${shard.step} — ${verdict.reason} [shape=${verdict.shape}] (streak 1/${maxConsecutive}; original output preserved)`)
+      action = { kind: 'inject', callId }
+    } else if (streak >= maxConsecutive) {
+      // Budget exhausted: stop injecting and stop retrying — NEVER emit a
+      // synthetic error finish (prevents llm-retry `always` mode from looping).
+      shard.pendingSilentRetry = null
+      shard.judgedSteps.add(shard.step)
+      log('warn', `fallback budget exhausted (${streak}/${maxConsecutive} consecutive attempts, turn=${shard.turn} step=${shard.step}) — ending the turn with an error for the operator; no further injection or retry`)
+      action = {
+        kind: 'exhausted',
+        error: new FallbackBudgetExhaustedError(`[dsh-gateway-stabilizer] turn ended by fallback budget: ${streak} consecutive incomplete recovery attempts failed without a valid ending; operator attention required (turn=${shard.turn}, last step=${shard.step})`),
+      }
+    } else if (env.canSilentRetry === false) {
+      // Defensive degradation if the request-error listener could not register:
+      // preserve the prior explicit-injection path instead of emitting an
+      // unhandled DGS_INCOMPLETE_RETRY finish.
+      if (shard.judgedSteps.has(shard.step)) return
+      shard.judgedSteps.add(shard.step)
+      shard.injections = (shard.injections ?? 0) + 1
+      shard.streak = streak + 1
+      const callId = `${RECOVERY_CALL_ID_PREFIX}${shard.turn}-${shard.step}-${shard.injections}`
+      if (!(shard.pendingShapes instanceof Map)) shard.pendingShapes = new Map()
+      while (shard.pendingShapes.size >= MAX_PENDING_RECOVERY_SHAPES) {
+        const oldestCallId = shard.pendingShapes.keys().next().value
+        if (oldestCallId === undefined) break
+        shard.pendingShapes.delete(oldestCallId)
+      }
+      shard.pendingShapes.set(callId, verdict.shape)
+      log('warn', `fallback: injected ${RECOVERY_TOOL_NAME} (${callId}) at turn=${shard.turn} step=${shard.step} — ${verdict.reason} [shape=${verdict.shape}] (streak ${shard.streak}/${maxConsecutive}; silent retry unavailable)`)
+      action = { kind: 'inject', callId }
+    } else {
+      // 2nd..Nth consecutive incomplete step: keep model context and UI clean —
+      // queue an independent plugin-owned retry via agent/request-error.
+      const nextStreak = streak + 1
+      const nextSilentRetry = (shard.silentRetries ?? 0) + 1
+      shard.streak = nextStreak
+      shard.silentRetries = nextSilentRetry
+      shard.pendingSilentRetry = {
+        turn: shard.turn,
+        step: shard.step,
+        streak: nextStreak,
+        silentRetry: nextSilentRetry,
+        delayMs: silentRetryDelayMs,
+      }
+      log('warn', `fallback: silent retry queued at turn=${shard.turn} step=${shard.step} — ${verdict.reason} [shape=${verdict.shape}] (streak ${nextStreak}/${maxConsecutive}, retry #${nextSilentRetry}, delay=${silentRetryDelayMs}ms; no duplicate ${RECOVERY_TOOL_NAME})`)
+      action = {
+        kind: 'silent-retry',
+        failure: {
+          code: SILENT_RETRY_ERROR_CODE,
+          message: `[dsh-gateway-stabilizer] incomplete continuation retry (${nextStreak}/${maxConsecutive}, turn=${shard.turn}, step=${shard.step})`,
+        },
+      }
     }
-    shard.judgedSteps.add(shard.step)
-    shard.injections = used + 1
-    const callId = `${RECOVERY_CALL_ID_PREFIX}${shard.turn}-${shard.step}-${shard.injections}`
-    if (!(shard.pendingShapes instanceof Map)) shard.pendingShapes = new Map()
-    while (shard.pendingShapes.size >= MAX_PENDING_RECOVERY_SHAPES) {
-      const oldestCallId = shard.pendingShapes.keys().next().value
-      if (oldestCallId === undefined) break
-      shard.pendingShapes.delete(oldestCallId)
+  } catch (error) {
+    log('warn', `fallback wrapper suppressed: ${error instanceof Error ? error.message : String(error)}`)
+  } finally {
+    if (action.kind === 'passthrough' && finishChunk !== undefined) {
+      yield finishChunk
     }
-    shard.pendingShapes.set(callId, verdict.shape)
-    log('warn', `fallback: injected ${RECOVERY_TOOL_NAME} (${callId}) at turn=${shard.turn} step=${shard.step} — ${verdict.reason} [shape=${verdict.shape}] (${shard.injections}/${env.maxPerTurn} this turn; original output preserved)`)
+  }
+
+  if (action.kind === 'inject') {
+    if (finishChunk !== undefined) yield finishChunk
     for (const chunk of synthesizeRecoveryCall({
       blockIndex: maxIndex + 1,
-      callId,
+      callId: action.callId,
     })) {
       yield chunk
     }
-  } catch (error) {
-    // The budget-exhausted throw is the control flow; anything else fails
-    // soft — the fallback must never corrupt a stream it watched.
-    if (error instanceof FallbackBudgetExhaustedError) throw error
-    log('warn', `fallback wrapper suppressed: ${error instanceof Error ? error.message : String(error)}`)
+  } else if (action.kind === 'silent-retry') {
+    yield {
+      type: 'finish',
+      reason: { kind: 'error', failure: action.failure },
+    }
+  } else if (action.kind === 'exhausted') {
+    if (finishChunk !== undefined) yield finishChunk
+    throw action.error
   }
 }

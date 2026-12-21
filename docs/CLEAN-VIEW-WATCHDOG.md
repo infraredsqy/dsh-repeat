@@ -25,9 +25,9 @@
 ### 2. `<<<TURN_END>>>` 协议 + `turn_continue` 兜底
 
 - **封条常驻**：系统提示词注册 `<<<TURN_END>>>` 收尾约定（仅要求裸纯文本，不带代码格式；剥除与判定防御性接受单层反引号包裹结尾），`llm/stream` 跨 chunk 剥除标记，`agent/turn-stopping` 只记录遵从率，不向会话注入 `user`-role steer。
-- **残缺续走（兼容折中）**：步收口明确残缺——无工具调用且无 `TURN_END`（含纯 thinking / 空收尾）、结束原因声称有调用但装配结果没有——在输出流收口、assistant 消息提交前合成一次专用恢复工具 `turn_continue` 调用；DSH 按真实模型动作执行，工具结果以固定三层中性协议文案回到下一请求。正常工具调用、带 END、用户取消、error/aborted 收口，以及显式 `max-tokens` 截断（交还 DSH 原生粘性上限语义，绝不覆写为 `stop`）均不触发。
-- **护栏隔离与动态开关**：`turn_continue` 硬隔离于所有按工具名筛选的护栏之外；`fallbackContinue` 开关（默认 `true`）双向热生效，关闭即注销工具声明与注入，打开即重新注册；结构性前提（协议段服务或 `llm/stream` 剥除器不可用）损坏时如实 warn 降级，注册/注销失败按微任务 → 后续 pre-step 自动重试。
-- **预算与状态**：只计插件注入的 fallback（`fallbackMaxPerTurn` 默认 3/回合），按会话分片存于有界 LRU 表（512 会话，新回合立即清旧预算，无定时器、无整表清空）。耗尽后不再注入，下一残缺步以 DSH error 收场交操作者。
+- **残缺续走（兼容折中）**：步收口明确残缺——无工具调用且无 `TURN_END`（含纯 thinking / 空收尾）、结束原因声称有调用但装配结果没有——每段连续失败的第 1 次在输出流尾合成一次专用恢复工具 `turn_continue` 调用；紧随其后的第 2..N 次连续残缺不再叠加 `turn_continue`，而是改写终结 `finish` 为非 `retryableCodes` 专用码 `DGS_INCOMPLETE_RETRY`，由插件自有的 `agent/request-error` 监听者按可配固定延迟（`fallbackSilentRetryDelayMs`，默认 500ms）原样重发（落 `assistant/attempt`，对模型不可见且不吃 DSH `llm-retry` 配额）。正常工具调用、带 END、`turn_end`、用户取消、error/aborted 收口，以及显式 `max-tokens` 截断（交还 DSH 原生粘性上限语义，绝不覆写为 `stop`）均不触发。
+- **护栏隔离与动态开关**：`turn_continue` 与 `turn_end` 硬隔离于所有按工具名筛选的护栏之外；`fallbackContinue` 开关（默认 `true`）双向热生效，关闭即注销工具声明与注入，打开即重新注册；结构性前提（协议段服务或 `llm/stream` 剥除器不可用）损坏时如实 warn 降级，注册/注销失败按微任务 → 后续 pre-step 自动重试。
+- **预算与状态**：不做会话级或回合级总上限，只限制**连续失败串**（`fallbackMaxConsecutive` 默认 5 = 1 次显式 `turn_continue` + 4 次隐式重发）；任意真实业务工具调用、合法收尾或新回合立即归零。按会话分片存于有界 LRU 表（512 会话，无定时器、无整表清空）。耗尽后直接抛 DSH error 收场交操作者，绝不发射 `finish: error`（防止 `always` 模式下被 `llm-retry` 无限重试）。
 
 ## 非目标与不变量
 
