@@ -9,17 +9,17 @@
 - 停用：`set_plugin target=include:dsh-gateway-stabilizer enabled=false`（不必卸载）；卸载：`remove_bundle`
 - 全部配置键与默认值见 **`plugin/lib/config.js`**
 
-## 必配：避免 `repeat-tool-reminder` 误报 `turn_continue`
+## 必配：避免 `repeat-tool-reminder` 误报 `turn_continue` / `turn_end`
 
-启用残缺续走（默认 `fallbackContinue: true`）后，若 profile 同时装有 DSH 基础包的 `@deepseek-ai/dsh-repeat-tool-reminder`，请把 `turn_continue` 加入它的 `config.exclude`（默认阈值 `[3, 5, 8]` 与插件默认 `fallbackMaxPerTurn: 3` 撞点，连救 3 次会注入误导性的重复调用警告）。
+启用残缺续走（默认 `fallbackContinue: true`）后，若 profile 同时装有 DSH 基础包的 `@deepseek-ai/dsh-repeat-tool-reminder`，请把 `turn_continue` 和 `turn_end` 都加入它的 `config.exclude`（默认阈值 `[3, 5, 8]` 与插件默认 `fallbackMaxPerTurn: 3` 撞点，连救 3 次会注入误导性的重复调用警告；`turn_end` 也可能在多轮收尾时被计入重复提示）。
 
-- **必须先读现有配置再整块回写**：DSH 的 `cordis.patch.yml` 对 `config` 做**浅层整块替换**，不是数组追加。安装 agent 或操作者必须先读取当前生效的 `repeat-tool-reminder` 配置，保留既有 `thresholds`、`exclude`、`restartCountAfter`、`argumentsPreviewChars`，仅向 `exclude` 追加 `turn_continue`（若缺失字段再回落到当前 DSH 基础包默认值）：
+- **必须先读现有配置再整块回写**：DSH 的 `cordis.patch.yml` 对 `config` 做**浅层整块替换**，不是数组追加。安装 agent 或操作者必须先读取当前生效的 `repeat-tool-reminder` 配置，保留既有 `thresholds`、`exclude`、`restartCountAfter`、`argumentsPreviewChars`，仅向 `exclude` 追加 `turn_continue` 与 `turn_end`（若缺失字段再回落到当前 DSH 基础包默认值）：
 
   ```yaml
   - id: repeat-tool-reminder
     config:
       thresholds: [3, 5, 8] # 保留用户/base 现值
-      exclude: [todo_write, team_task_update, update_goal, turn_continue]
+      exclude: [todo_write, team_task_update, update_goal, turn_continue, turn_end]
       restartCountAfter: [wait_agent, job_output, ask_user_question] # 保留现值
       argumentsPreviewChars: 500 # 保留现值
   ```
