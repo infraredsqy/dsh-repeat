@@ -1,0 +1,18 @@
+# @local/dsh-wire-sanitizer bundle layer.
+# Starts a local 127.0.0.1 HTTP proxy tied to DSH's lifecycle.
+# Set `upstream` to your real gateway URL (or env DWS_UPSTREAM),
+# then point the affected provider's `baseURL` at http://127.0.0.1:18789.
+- insert:
+    - id: dsh-wire-sanitizer
+      name: '@local/dsh-wire-sanitizer'
+      config:
+        enabled: true
+        upstream: ''
+        host: '127.0.0.1'
+        port: 18789
+        stripThinking: true
+        stripTextWithTools: true
+        normalizeTurnContinue: true
+        emptyOpenAiContent: 'null'
+        emptyReasoningContent: false
+        log: true

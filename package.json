@@ -1,0 +1,31 @@
+{
+  "name": "@local/dsh-wire-sanitizer",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "author": "Infrareds <infraredsaw@gmail.com>",
+  "type": "module",
+  "description": "Local transparent HTTP proxy (usable as a DSH plugin or standalone CLI) that sanitizes outgoing Anthropic Messages and OpenAI Chat Completions requests so historical tool-call turns carry only tool calls, while keeping streaming UI and session logs untouched.",
+  "exports": {
+    ".": "./index.js"
+  },
+  "bin": {
+    "dsh-wire-sanitizer": "./cli.js"
+  },
+  "files": [
+    "index.js",
+    "cli.js",
+    "lib",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
