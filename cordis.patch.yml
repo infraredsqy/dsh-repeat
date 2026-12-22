@@ -1,0 +1,11 @@
+# @local/dsh-thinking-pruner bundle layer.
+# Zero extra dependencies; safe to load alongside other llm/stream plugins.
+- insert:
+    - id: dsh-thinking-pruner
+      name: '@local/dsh-thinking-pruner'
+      config:
+        enabled: true
+        onlyWithThinking: true
+        providers: []
+        models: []
+        log: true

@@ -1,0 +1,27 @@
+{
+  "name": "@local/dsh-thinking-pruner",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "author": "Infrareds <infraredsaw@gmail.com>",
+  "type": "module",
+  "description": "Minimal DeepSeek Harness plugin that strips finish replayState on thinking turns so historical thinking blocks are omitted from subsequent requests while keeping current-turn chain-of-thought enabled.",
+  "exports": {
+    ".": "./index.js"
+  },
+  "files": [
+    "index.js",
+    "lib",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
