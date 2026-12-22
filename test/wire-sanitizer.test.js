@@ -7,7 +7,7 @@ import {
   rewriteAnthropicBody,
   rewriteOpenAiBody,
 } from '../lib/rewrite.js'
-import { createWireSanitizerProxy } from '../lib/proxy.js'
+import { createWireSanitizerProxy, startWireSanitizerProxyWithRetry } from '../lib/proxy.js'
 
 test('detectProtocol recognizes Anthropic and OpenAI endpoints with query strings', () => {
   assert.equal(detectProtocol('/v1/messages'), 'anthropic')
@@ -404,4 +404,74 @@ test('proxy returns 502 on dead upstream and 413 on oversized body', async () =>
   } finally {
     await deadProxy.close()
   }
+})
+
+test('startWireSanitizerProxyWithRetry recovers from transient EADDRINUSE and respects dispose', async () => {
+  const blocker = http.createServer((_req, res) => res.end('ok'))
+  await new Promise((r) => blocker.listen(0, '127.0.0.1', r))
+  const busyPort = blocker.address().port
+  const retries = []
+
+  const releaseTimer = setTimeout(() => {
+    blocker.closeAllConnections?.()
+    blocker.close()
+  }, 40)
+
+  let proxy = null
+  try {
+    proxy = await startWireSanitizerProxyWithRetry(
+      { upstream: 'http://127.0.0.1:9', port: busyPort },
+      {
+        retryDelaysMs: [30, 60, 120],
+        onRetry: (info) => retries.push(info),
+      },
+    )
+    assert.ok(proxy)
+    assert.ok(retries.length >= 1)
+    assert.equal(retries[0].err.code, 'EADDRINUSE')
+  } finally {
+    clearTimeout(releaseTimer)
+    if (proxy) await proxy.close()
+    blocker.closeAllConnections?.()
+    await new Promise((r) => blocker.close(() => r()))
+  }
+
+  // Disposed during retry stops cleanly and returns null
+  let attempts = 0
+  let disposed = false
+  const abortedResult = await startWireSanitizerProxyWithRetry(
+    { upstream: 'http://127.0.0.1:9', port: 0 },
+    {
+      retryDelaysMs: [20, 20],
+      isDisposed: () => disposed,
+      startFn: async () => {
+        attempts++
+        disposed = true
+        const err = new Error('busy')
+        err.code = 'EADDRINUSE'
+        throw err
+      },
+    },
+  )
+  assert.equal(abortedResult, null)
+  assert.equal(attempts, 1)
+
+  // Non-EADDRINUSE fails immediately without retrying
+  let nonBusyAttempts = 0
+  await assert.rejects(
+    () => startWireSanitizerProxyWithRetry(
+      { upstream: 'http://127.0.0.1:9', port: 0 },
+      {
+        retryDelaysMs: [10, 10],
+        startFn: async () => {
+          nonBusyAttempts++
+          const err = new Error('bad url')
+          err.code = 'EINVAL'
+          throw err
+        },
+      },
+    ),
+    /bad url/,
+  )
+  assert.equal(nonBusyAttempts, 1)
 })

@@ -11,7 +11,7 @@
  */
 
 import z from '@deepseek-ai/schemastery'
-import { createWireSanitizerProxy } from './lib/proxy.js'
+import { createWireSanitizerProxy, startWireSanitizerProxyWithRetry } from './lib/proxy.js'
 import { readLive } from './lib/rewrite.js'
 
 export const name = 'dsh-wire-sanitizer'
@@ -65,7 +65,7 @@ export function apply(ctx, config) {
   let disposed = false
   let proxyInstance = null
 
-  const startPromise = createWireSanitizerProxy({
+  const startPromise = startWireSanitizerProxyWithRetry({
     upstream,
     host,
     port,
@@ -90,13 +90,27 @@ export function apply(ctx, config) {
     onError: (err) => {
       ctx.logger?.warn?.(`[dsh-wire-sanitizer] proxy error: ${err?.message || String(err)}`)
     },
+  }, {
+    isDisposed: () => disposed,
+    onRetry: ({ attempt, maxRetries, delayMs }) => {
+      ctx.logger?.warn?.(
+        `[dsh-wire-sanitizer] port ${host}:${port} is in use (EADDRINUSE); retrying in ${delayMs}ms (${attempt}/${maxRetries})`,
+      )
+    },
   }).then((proxy) => {
+    if (!proxy) return
     if (disposed) {
       return proxy.close()
     }
     proxyInstance = proxy
     ctx.logger?.info?.(`[dsh-wire-sanitizer] listening at ${proxy.url} -> ${proxy.upstream}`)
   }).catch((err) => {
+    if (err?.code === 'EADDRINUSE') {
+      ctx.logger?.error?.(
+        `[dsh-wire-sanitizer] port ${host}:${port} is still in use (EADDRINUSE); proxy NOT started and will not retry automatically — free the port and re-enable the plugin (or change config.port)`,
+      )
+      return
+    }
     ctx.logger?.error?.(`[dsh-wire-sanitizer] failed to start proxy: ${err?.message || String(err)}`)
   })
 
@@ -109,7 +123,7 @@ export function apply(ctx, config) {
   }
 }
 
-export { createWireSanitizerProxy } from './lib/proxy.js'
+export { createWireSanitizerProxy, startWireSanitizerProxyWithRetry } from './lib/proxy.js'
 export {
   detectProtocol,
   emptyStats,
